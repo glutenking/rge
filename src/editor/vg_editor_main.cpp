@@ -1,3 +1,4 @@
+#include "vg/vg_animation_clip.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -220,6 +221,12 @@ int main() {
     vg::VG_RigidBodySystem rigid_bodies;
     rigid_bodies.reserve(64);
     vg::VG_CaptureRecorder capture_recorder;
+    vg::VG_AnimationClip anim_clip;
+    bool anim_recording = false;
+    bool anim_playing_back = false;
+    int32_t anim_cursor = 0;
+    vg::VG_Real anim_time_sec = 0.0f;
+    std::string export_status_msg;
     buildInitialEditorScene(scene, particles, solver, rigid_bodies);
 
     int32_t vp_width = 960;
@@ -274,7 +281,7 @@ int main() {
             }
         }
 
-        if (is_playing) {
+        if (is_playing && !anim_playing_back) {
             accumulator_sec += frame_dt_sec;
             while (accumulator_sec >= fixed_dt_sec) {
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
@@ -285,7 +292,20 @@ int main() {
                 }
                 accumulator_sec -= fixed_dt_sec;
                 ++physics_steps;
+                if (anim_recording) {
+                    anim_clip.recordFrame(anim_time_sec, physics_steps, scene, particles, rigid_bodies);
+                    anim_cursor = static_cast<int32_t>(anim_clip.frameCount()) - 1;
+                    anim_time_sec += fixed_dt_sec;
+                }
                 capture_recorder.recordPhysicsStep(physics_steps, 5, particles, rigid_bodies);
+            }
+        } else if (anim_playing_back && anim_clip.frameCount() > 0) {
+            static vg::VG_Real pb_accum = 0.0f;
+            pb_accum += frame_dt_sec;
+            while (pb_accum >= fixed_dt_sec) {
+                pb_accum -= fixed_dt_sec;
+                anim_cursor = (anim_cursor + 1) % static_cast<int32_t>(anim_clip.frameCount());
+                anim_clip.applyFrame(static_cast<vg::VG_Size>(anim_cursor), scene, particles, rigid_bodies);
             }
         }
 
@@ -677,10 +697,115 @@ int main() {
         }
         ImGui::End();
 
-        // Panel Timeline (base para feat/timeline-playback)
+        // Panel Timeline + Exportación de animaciones físicas para Clysm
         if (ImGui::Begin("Timeline")) {
-            ImGui::Text("Simulation Step: %llu", static_cast<unsigned long long>(physics_steps));
-            ImGui::TextDisabled("Grabacion de keyframes en RAM -> Hito 9");
+            if (ImGui::Button(anim_recording ? "Stop Rec" : "Rec Keyframes")) {
+                if (!anim_recording) {
+                    anim_clip.clear();
+                    anim_time_sec = 0.0f;
+                    anim_cursor = 0;
+                    anim_playing_back = false;
+                    is_playing = true;
+                    anim_recording = true;
+                } else {
+                    anim_recording = false;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(anim_playing_back ? "Stop Playback" : "Playback")) {
+                if (anim_clip.frameCount() > 0) {
+                    anim_recording = false;
+                    anim_playing_back = !anim_playing_back;
+                    if (anim_playing_back) {
+                        is_playing = false;
+                    }
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Clear Clip")) {
+                anim_recording = false;
+                anim_playing_back = false;
+                anim_clip.clear();
+                anim_cursor = 0;
+                anim_time_sec = 0.0f;
+            }
+            ImGui::SameLine();
+                if (ImGui::Button("Import .jton...")) {
+                    ImGui::OpenPopup("ImportJtonPopup");
+                }
+                if (ImGui::BeginPopup("ImportJtonPopup")) {
+                    namespace fs = std::filesystem;
+                    ImGui::TextDisabled("Selecciona un clip .jton en exports/");
+                    ImGui::Separator();
+                    bool found_any = false;
+                    if (fs::exists("exports") && fs::is_directory("exports")) {
+                        for (const auto& entry : fs::directory_iterator("exports")) {
+                            if (!entry.is_regular_file()) continue;
+                            const std::string ext = entry.path().extension().string();
+                            if (ext != ".jton" && ext != ".json") continue;
+                            found_any = true;
+                            const std::string rel = entry.path().generic_string();
+                            const std::string fname = entry.path().filename().string();
+                            if (ImGui::Selectable(fname.c_str())) {
+                                if (anim_clip.importJson(rel)) {
+                                    anim_recording = false;
+                                    anim_playing_back = false;
+                                    is_playing = false;
+                                    anim_cursor = 0;
+                                    anim_clip.applyFrame(0, scene, particles, rigid_bodies);
+                                    export_status_msg = "Importado: " + rel;
+                                } else {
+                                    export_status_msg = "Error al leer: " + rel;
+                                }
+                                ImGui::CloseCurrentPopup();
+                            }
+                        }
+                    }
+                    if (!found_any) {
+                        ImGui::TextDisabled("No hay archivos .jton en exports/");
+                    }
+                    ImGui::EndPopup();
+                }
+            ImGui::SameLine();
+            ImGui::Text("  |  Step: %llu  |  Frames: %zu",
+                static_cast<unsigned long long>(physics_steps),
+                anim_clip.frameCount());
+
+            if (anim_clip.frameCount() > 0) {
+                const int32_t max_frame = static_cast<int32_t>(anim_clip.frameCount()) - 1;
+                if (ImGui::SliderInt("Scrub Frame", &anim_cursor, 0, max_frame)) {
+                    anim_recording = false;
+                    anim_playing_back = false;
+                    is_playing = false;
+                    anim_clip.applyFrame(static_cast<vg::VG_Size>(anim_cursor), scene, particles, rigid_bodies);
+                }
+
+                if (ImGui::Button("Export .jton (Clysm)")) {
+                    namespace fs = std::filesystem;
+                    fs::create_directories("exports");
+                    char path_buf[128];
+                    for (int idx = 1; idx < 10000; ++idx) {
+                        std::snprintf(path_buf, sizeof(path_buf), "exports/clysm_anim_%03d.jton", idx);
+                        if (!fs::exists(path_buf)) break;
+                    }
+                    if (anim_clip.exportJson(path_buf, true)) {
+                        export_status_msg = std::string("Exportado: ") + path_buf;
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Export CSV")) {
+                    std::filesystem::create_directories("exports");
+                    if (anim_clip.exportCsv("exports/clysm_anim.csv")) {
+                        export_status_msg = "Exportado: exports/clysm_anim.csv";
+                    }
+                }
+                if (!export_status_msg.empty()) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s", export_status_msg.c_str());
+                }
+            } else {
+                ImGui::TextDisabled("Pulsa 'Rec Keyframes' para grabar la simulacion en RAM.");
+            }
         }
         ImGui::End();
 

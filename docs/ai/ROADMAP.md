@@ -50,6 +50,6 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/inspector-panel`: panel *Inspector* para editar en vivo transformaciones, materiales XPBD (`compliance`, fricción, masa) y estado de cuerpos rígidos/blandos.
 - [x] `feat/asset-browser-serialization`: panel *Assets* (carga de `.obj`/mallas) y guardado/carga de escenas en formato JSON.
 
-## Hito 9: Pipeline de Animación para Clysm (Actual)
-- [ ] `feat/timeline-playback`: controles Play / Pause / Step / Reset de simulación y línea de tiempo (*Timeline*) con grabación de keyframes físicos en RAM.
-- [ ] `feat/animation-export`: exportación de las trayectorias/deformaciones simuladas a un formato reutilizable por Clysm (ej. JSON/CSV de transforms o caché de vértices).
+## Hito 9: Pipeline de Animación para Clysm (Completado)
+- [x] `feat/timeline-playback`: controles Play / Pause / Step / Reset de simulación y línea de tiempo (*Timeline*) con grabación de keyframes físicos en RAM.
+- [x] `feat/animation-export`: exportación/importación de las trayectorias/deformaciones simuladas a formato **`.jton`** (JSON interno) y CSV para Clysm.
