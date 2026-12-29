@@ -7,6 +7,8 @@ namespace vg {
 
 void VG_XpbdSolver::initBroadphase(VG_Size max_particles, VG_Size table_size) {
     m_spatial_grid.init(m_particle_radius_m * 2.5f, table_size, max_particles);
+    m_collision_deltas.assign(max_particles, VG_Vec3(0.0f));
+    m_collision_counts.assign(max_particles, 0);
 }
 
 void VG_XpbdSolver::reserveConstraints(VG_Size capacity) {
@@ -285,63 +287,91 @@ void VG_XpbdSolver::solveVolumeConstraints(VG_ParticleSystem& particles, VG_Real
 
 void VG_XpbdSolver::solveSphereCollisions(VG_ParticleSystem& particles) {
     const VG_Size count = particles.size();
+    if (count == 0) {
+        return;
+    }
+
     const VG_Real min_dist = m_particle_radius_m * 2.0f;
     const VG_Real min_dist_sq = min_dist * min_dist;
 
     m_spatial_grid.build(particles.m_positions);
 
-    for (VG_Size i = 0; i < count; ++i) {
-        const VG_Real w_i = particles.m_inv_masses[i];
-        const VG_Vec3 p_i = particles.m_positions[i];
-        const VG_SignedIndex cx = m_spatial_grid.toCellCoord(p_i.x);
-        const VG_SignedIndex cy = m_spatial_grid.toCellCoord(p_i.y);
-        const VG_SignedIndex cz = m_spatial_grid.toCellCoord(p_i.z);
+    // Asegurar buffers Jacobi pre-alocados (no reasigna si count <= max_particles)
+    if (m_collision_deltas.size() < count) {
+        m_collision_deltas.resize(count, VG_Vec3(0.0f));
+        m_collision_counts.resize(count, 0);
+    }
 
-        for (VG_SignedIndex dz = -1; dz <= 1; ++dz) {
-            for (VG_SignedIndex dy = -1; dy <= 1; ++dy) {
-                for (VG_SignedIndex dx = -1; dx <= 1; ++dx) {
-                    m_spatial_grid.forEachInCell(cx + dx, cy + dy, cz + dz, [&](VG_Index j) {
-                        if (j <= i) {
-                            return;
+    // 1. Detección y acumulación paralela estilo Jacobi (cada hilo escribe solo en su índice i)
+    m_job_system.parallelFor(count, 64, [&](VG_Size begin, VG_Size end) {
+        for (VG_Size i = begin; i < end; ++i) {
+            VG_Vec3 total_delta(0.0f);
+            VG_Index hit_count = 0;
+
+            const VG_Real w_i = particles.m_inv_masses[i];
+            if (w_i > 0.0f) {
+                const VG_Vec3 x_i = particles.m_positions[i];
+                const VG_Vec3 prev_i = particles.m_prev_positions[i];
+                const VG_SignedIndex cx = m_spatial_grid.toCellCoord(x_i.x);
+                const VG_SignedIndex cy = m_spatial_grid.toCellCoord(x_i.y);
+                const VG_SignedIndex cz = m_spatial_grid.toCellCoord(x_i.z);
+
+                for (VG_SignedIndex dz = -1; dz <= 1; ++dz) {
+                    for (VG_SignedIndex dy = -1; dy <= 1; ++dy) {
+                        for (VG_SignedIndex dx = -1; dx <= 1; ++dx) {
+                            m_spatial_grid.forEachInCell(cx + dx, cy + dy, cz + dz, [&](VG_Index j) {
+                                if (j == i) {
+                                    return;
+                                }
+
+                                const VG_Real w_j = particles.m_inv_masses[j];
+                                const VG_Real w_sum = w_i + w_j;
+                                if (w_sum <= 0.0f) {
+                                    return;
+                                }
+
+                                const VG_Vec3 x_j = particles.m_positions[j];
+                                const VG_Vec3 diff = x_j - x_i;
+                                const VG_Real dist_sq = glm::dot(diff, diff);
+
+                                if (dist_sq >= min_dist_sq || dist_sq <= 1e-12f) {
+                                    return;
+                                }
+
+                                const VG_Real dist = std::sqrt(dist_sq);
+                                const VG_Vec3 normal = diff / dist;
+                                const VG_Real penetration = min_dist - dist;
+                                const VG_Vec3 corr = (penetration / w_sum) * normal;
+
+                                // Fricción tangencial básica usando desplazamiento del substep
+                                const VG_Vec3 rel_disp =
+                                    (x_j - particles.m_prev_positions[j]) -
+                                    (x_i - prev_i);
+                                const VG_Vec3 tang = rel_disp - glm::dot(rel_disp, normal) * normal;
+                                const VG_Vec3 fric = (m_collision_friction / w_sum) * tang;
+
+                                total_delta += w_i * (fric - corr);
+                                ++hit_count;
+                            });
                         }
-
-                        const VG_Real w_j = particles.m_inv_masses[j];
-                        const VG_Real w_sum = w_i + w_j;
-                        if (w_sum <= 0.0f) {
-                            return;
-                        }
-
-                        VG_Vec3& x_i = particles.m_positions[i];
-                        VG_Vec3& x_j = particles.m_positions[j];
-                        const VG_Vec3 diff = x_j - x_i;
-                        const VG_Real dist_sq = glm::dot(diff, diff);
-
-                        if (dist_sq >= min_dist_sq || dist_sq <= 1e-12f) {
-                            return;
-                        }
-
-                        const VG_Real dist = std::sqrt(dist_sq);
-                        const VG_Vec3 normal = diff / dist;
-                        const VG_Real penetration = min_dist - dist;
-                        const VG_Vec3 corr = (penetration / w_sum) * normal;
-
-                        x_i -= w_i * corr;
-                        x_j += w_j * corr;
-
-                        // Fricción tangencial básica usando desplazamiento del substep
-                        const VG_Vec3 rel_disp =
-                            (x_j - particles.m_prev_positions[j]) -
-                            (x_i - particles.m_prev_positions[i]);
-                        const VG_Vec3 tang = rel_disp - glm::dot(rel_disp, normal) * normal;
-                        const VG_Vec3 fric = (m_collision_friction / w_sum) * tang;
-
-                        x_i += w_i * fric;
-                        x_j -= w_j * fric;
-                    });
+                    }
                 }
             }
+
+            m_collision_deltas[i] = total_delta;
+            m_collision_counts[i] = hit_count;
         }
-    }
+    });
+
+    // 2. Aplicación paralela promediada (evita sobre-correcciones en apilamientos densos)
+    m_job_system.parallelFor(count, 256, [&](VG_Size begin, VG_Size end) {
+        for (VG_Size i = begin; i < end; ++i) {
+            const VG_Index hits = m_collision_counts[i];
+            if (hits > 0) {
+                particles.m_positions[i] += m_collision_deltas[i] / static_cast<VG_Real>(hits);
+            }
+        }
+    });
 }
 
 void VG_XpbdSolver::solveVertexTriangleCollisions(VG_ParticleSystem& particles) {
