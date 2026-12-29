@@ -1,0 +1,55 @@
+# Hoja de Ruta — motorvg
+
+Guía incremental para construir el motor desde cero. Cada hito debe compilar y verificarse visualmente antes de pasar al siguiente.
+
+## Hito 0: Cimientos y Entorno (Completado)
+- [x] Configurar proyecto CMake con C++20.
+- [x] Separar `core_physics` (librería estática) de `app` (ejecutable).
+- [x] Integrar `GLM` (matemáticas) y una librería ligera de ventana/debug (Raylib).
+- [x] Validar el bucle de *Fixed Timestep* en pantalla.
+
+## Hito 1: Núcleo XPBD Básico (Partículas y Resortes) (Completado)
+- [x] Implementar `ParticleSystem` con arquitectura SoA.
+- [x] Implementar gravedad e integración con *substeps*.
+- [x] Añadir plano de suelo infinito ($y = 0$) con colisión y fricción básica.
+- [x] Implementar `DistanceConstraint` con `compliance` (XPBD real).
+- [x] **Prueba de validación:** Simular una cadena/cuerda y un cubo deformable (8 vértices conectados por vigas y diagonales) cayendo y rebotando.
+
+## Hito 2: Soft-Body 3D Real (Tetraedros) (Completado)
+- [x] Implementar `VolumeConstraint` para evitar que los cuerpos blandos colapsen (se aplasten como papel).
+- [x] Cargar una malla 3D simple (un cubo tetraédrico).
+- [x] Añadir visualización de mapa de calor de tensión en las aristas (verde = reposo, rojo = estrés máximo).
+
+## Hito 3: Colisiones y Broadphase (Completado)
+- [x] Implementar `SpatialHashGrid` para detección rápida de pares cercanos.
+- [x] Implementar colisión esfera-esfera y partícula-plano.
+- [x] Añadir resolución de colisiones con fricción estática y dinámica dentro del solver XPBD.
+
+## Hito 4: Rendimiento y Escalabilidad (Completado)
+- [x] Perfilar tiempos de ejecución en `step()` (objetivo: $< 2\text{ ms}$ para 10,000 restricciones en 1 hilo).
+- [x] Paralelizar la resolución de restricciones usando *Graph Coloring* (para evitar condiciones de carrera sin mutexes) y un *Job System* simple (base de coloreado lista).
+
+## Hito 5: Optimización, Debug Renderer y Mallas Cerradas (Completado)
+- [x] `feat/parallel-collisions`: paralelizar `solveSphereCollisions()` con `VG_JobSystem` (estilo Jacobi sin mutexes) para acelerar la escena `11.5K`.
+- [x] `feat/debug-renderer`: extraer el renderizado de depuración de `main.cpp` a `src/debug_renderer/` con soporte para caras sólidas/translúcidas.
+- [x] `feat/volume-obj`: añadir restricciones de volumen automáticas a mallas `.obj` cerradas para que no colapsen.
+
+## Hito 6: Interacción, Materiales y Cuerpos Rígidos (Completado)
+- [x] `feat/mouse-picking`: agarrar y arrastrar/lanzar partículas en tiempo real con el ratón (raycast).
+- [x] `feat/material-tuning`: presets de material (gelatina, goma, rígido) y ajuste preciso en vivo de `compliance`, `volume_compliance`, `friction` y `damping`.
+- [x] `feat/rigid-body`: base de cuerpos rígidos XPBD (`VG_RigidBodySystem`) con orientación por cuaternión, colisión OBB-OBB (SAT 15 ejes + manifold), *Split-Impulse* y *Sleep*.
+
+## Hito 7: Acoplamiento Rígido-Blando y Tests Automáticos (Completado)
+- [x] `feat/rigid-picking`: agarrar, arrastrar y lanzar cajas rígidas con el ratón en **`[5]`** (despertándolas del *Sleep* por islas).
+- [x] `feat/rigid-soft-coupling`: colisión y acoplamiento entre cuerpos rígidos y partículas/soft-bodies en la misma escena.
+- [x] `feat/unit-tests`: tests unitarios headless con `ctest` (deriva cero, no-explosión, conservación de volumen).
+
+## Hito 8: Base del Editor Visual (Estilo Unity) (Actual)
+- [ ] `feat/editor-imgui-docking`: integrar Dear ImGui (docking) + rlImGui en un target `vg_editor` con Viewport 3D embebido en un `RenderTexture`.
+- [ ] `feat/scene-entities`: sistema ligero de Escena y Entidades (`VG_Scene`, `VG_Entity`) con jerarquía, selección en viewport y panel *Hierarchy*.
+- [ ] `feat/inspector-panel`: panel *Inspector* para editar en vivo transformaciones, materiales XPBD (`compliance`, fricción, masa) y estado de cuerpos rígidos/blandos.
+- [ ] `feat/asset-browser-serialization`: panel *Assets* (carga de `.obj`/mallas) y guardado/carga de escenas en formato JSON.
+
+## Hito 9: Pipeline de Animación para Clysm
+- [ ] `feat/timeline-playback`: controles Play / Pause / Step / Reset de simulación y línea de tiempo (*Timeline*) con grabación de keyframes físicos en RAM.
+- [ ] `feat/animation-export`: exportación de las trayectorias/deformaciones simuladas a un formato reutilizable por Clysm (ej. JSON/CSV de transforms o caché de vértices).
