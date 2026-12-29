@@ -1,0 +1,52 @@
+cmake_minimum_required(VERSION 3.20)
+project(MotorVG VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Opciones de compilación y optimización SIMD según compilador
+if(MSVC)
+    add_compile_options(/W4 /arch:AVX2 /fp:fast)
+else()
+    add_compile_options(-Wall -Wextra -Wpedantic -mavx2 -mfma -ffast-math)
+endif()
+
+# Dependencias externas (FetchContent)
+include(FetchContent)
+
+FetchContent_Declare(
+    glm
+    GIT_REPOSITORY https://github.com/g-truc/glm.git
+    GIT_TAG 1.0.1
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(glm)
+
+FetchContent_Declare(
+    raylib
+    GIT_REPOSITORY https://github.com/raysan5/raylib.git
+    GIT_TAG 5.5
+    GIT_SHALLOW TRUE
+)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(raylib)
+
+# 1. Librería estática del núcleo físico (desacoplada del render)
+add_library(vg_engine STATIC
+    src/core/vg_core.cpp
+    src/physics/vg_xpbd_solver.cpp
+)
+
+target_include_directories(vg_engine PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(vg_engine PUBLIC glm::glm)
+
+# 2. Ejecutable Sandbox para pruebas y depuración visual
+add_executable(vg_sandbox
+    src/main.cpp
+)
+
+target_link_libraries(vg_sandbox PRIVATE vg_engine raylib)
