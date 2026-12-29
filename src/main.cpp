@@ -260,11 +260,24 @@ int main() {
     vg::VG_Real cam_pitch_rad = 0.35f;
     vg::VG_Real cam_distance_m = 8.2f;
 
-    // Estado de picking con ratón (clic izquierdo para agarrar y lanzar partículas)
+    // Estado de picking con ratón (clic izquierdo para agarrar y lanzar partículas / cajas rígidas)
     vg::VG_SignedIndex grabbed_idx = -1;
     vg::VG_Real grabbed_inv_mass = 0.0f;
     vg::VG_Real grabbed_depth_m = 0.0f;
     vg::VG_Vec3 grabbed_prev_pos{0.0f};
+
+    vg::VG_SignedIndex grabbed_rigid_idx = -1;
+    vg::VG_Real grabbed_rigid_inv_mass = 0.0f;
+    vg::VG_Vec3 grabbed_rigid_inv_inertia{0.0f};
+    vg::VG_Real grabbed_rigid_depth_m = 0.0f;
+    vg::VG_Vec3 grabbed_rigid_offset{0.0f};
+    vg::VG_Vec3 grabbed_rigid_prev_pos{0.0f};
+    vg::VG_Vec3 grabbed_rigid_vel{0.0f};
+
+    auto resetGrab = [&]() {
+        grabbed_idx = -1;
+        grabbed_rigid_idx = -1;
+    };
 
     // Ajuste en vivo de parámetros de material
     vg::VG_Real mat_dist_compliance = 0.0008f;
@@ -283,14 +296,14 @@ int main() {
 
     while (!WindowShouldClose()) {
         if (IsKeyPressed(KEY_ONE)) {
-            grabbed_idx = -1;
+            resetGrab();
             scene_mode = 1;
             stress_mode = false;
             buildScene(particles, solver);
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_TWO)) {
-            grabbed_idx = -1;
+            resetGrab();
             scene_mode = 2;
             stress_mode = true;
             stress_dim = 10;
@@ -298,7 +311,7 @@ int main() {
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_THREE)) {
-            grabbed_idx = -1;
+            resetGrab();
             scene_mode = 3;
             stress_mode = true;
             stress_dim = 16;
@@ -306,14 +319,14 @@ int main() {
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_FOUR)) {
-            grabbed_idx = -1;
+            resetGrab();
             scene_mode = 4;
             stress_mode = false;
             buildObjScene(particles, solver);
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_FIVE)) {
-            grabbed_idx = -1;
+            resetGrab();
             scene_mode = 5;
             stress_mode = false;
             particles.clear();
@@ -374,7 +387,7 @@ int main() {
             applyMaterialToSolver();
         }
         if (IsKeyPressed(KEY_R)) {
-            grabbed_idx = -1;
+            resetGrab();
             if (scene_mode == 5) {
                 buildRigidScene(rigid_bodies);
             } else if (scene_mode == 4) {
@@ -413,41 +426,144 @@ int main() {
             camera.target.z + cam_distance_m * std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
         };
 
-        // Picking de partículas con clic izquierdo (arrastrar y lanzar)
+        // Picking con clic izquierdo (cajas rígidas OBB en [5], partículas en el resto)
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !stress_mode) {
             const Ray ray = GetScreenToWorldRay(GetMousePosition(), camera);
             const vg::VG_Vec3 ray_origin{ray.position.x, ray.position.y, ray.position.z};
             const vg::VG_Vec3 ray_dir = glm::normalize(vg::VG_Vec3{ray.direction.x, ray.direction.y, ray.direction.z});
 
-            vg::VG_Real best_dist = 0.28f;
-            vg::VG_SignedIndex best_idx = -1;
-            vg::VG_Real best_depth = 0.0f;
+            if (scene_mode == 5) {
+                vg::VG_Real best_t = 1e30f;
+                vg::VG_SignedIndex best_idx = -1;
 
-            for (vg::VG_Size i = 0; i < particles.size(); ++i) {
-                if (particles.m_inv_masses[i] <= 0.0f) {
-                    continue;
+                for (vg::VG_Size i = 0; i < rigid_bodies.size(); ++i) {
+                    if (rigid_bodies.m_inv_masses[i] <= 0.0f) {
+                        continue;
+                    }
+                    const vg::VG_Quat q_inv = glm::conjugate(rigid_bodies.m_orientations[i]);
+                    const vg::VG_Vec3 local_orig = q_inv * (ray_origin - rigid_bodies.m_positions[i]);
+                    const vg::VG_Vec3 local_dir = q_inv * ray_dir;
+                    const vg::VG_Vec3 he = rigid_bodies.m_half_extents[i];
+
+                    vg::VG_Real t_min = 0.0f;
+                    vg::VG_Real t_max = best_t;
+                    bool hit = true;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const vg::VG_Real orig_a = local_orig[axis];
+                        const vg::VG_Real dir_a = local_dir[axis];
+                        if (std::abs(dir_a) < 1e-6f) {
+                            if (orig_a < -he[axis] || orig_a > he[axis]) {
+                                hit = false;
+                                break;
+                            }
+                        } else {
+                            const vg::VG_Real inv_d = 1.0f / dir_a;
+                            vg::VG_Real t1 = (-he[axis] - orig_a) * inv_d;
+                            vg::VG_Real t2 = ( he[axis] - orig_a) * inv_d;
+                            if (t1 > t2) std::swap(t1, t2);
+                            t_min = std::max(t_min, t1);
+                            t_max = std::min(t_max, t2);
+                            if (t_min > t_max) {
+                                hit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (hit && t_min < best_t) {
+                        best_t = t_min;
+                        best_idx = static_cast<vg::VG_SignedIndex>(i);
+                    }
                 }
-                const vg::VG_Vec3 to_p = particles.m_positions[i] - ray_origin;
-                const vg::VG_Real t = glm::dot(to_p, ray_dir);
-                if (t < 0.0f) {
-                    continue;
+
+                if (best_idx >= 0) {
+                    const vg::VG_Size idx = static_cast<vg::VG_Size>(best_idx);
+                    const vg::VG_Vec3 hit_pt = ray_origin + ray_dir * best_t;
+                    rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(idx));
+                    grabbed_rigid_idx = best_idx;
+                    grabbed_rigid_inv_mass = rigid_bodies.m_inv_masses[idx];
+                    grabbed_rigid_inv_inertia = rigid_bodies.m_inv_inertias[idx];
+                    grabbed_rigid_depth_m = best_t;
+                    grabbed_rigid_offset = rigid_bodies.m_positions[idx] - hit_pt;
+                    grabbed_rigid_prev_pos = rigid_bodies.m_positions[idx];
+                    grabbed_rigid_vel = vg::VG_Vec3(0.0f);
+                    rigid_bodies.m_inv_masses[idx] = 0.0f;
+                    rigid_bodies.m_inv_inertias[idx] = vg::VG_Vec3(0.0f);
+                    rigid_bodies.m_linear_velocities[idx] = vg::VG_Vec3(0.0f);
+                    rigid_bodies.m_angular_velocities[idx] = vg::VG_Vec3(0.0f);
                 }
-                const vg::VG_Vec3 closest = ray_origin + ray_dir * t;
-                const vg::VG_Real d = glm::length(particles.m_positions[i] - closest);
-                if (d < best_dist) {
-                    best_dist = d;
-                    best_idx = static_cast<vg::VG_SignedIndex>(i);
-                    best_depth = t;
+            } else {
+                vg::VG_Real best_dist = 0.28f;
+                vg::VG_SignedIndex best_idx = -1;
+                vg::VG_Real best_depth = 0.0f;
+
+                for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+                    if (particles.m_inv_masses[i] <= 0.0f) {
+                        continue;
+                    }
+                    const vg::VG_Vec3 to_p = particles.m_positions[i] - ray_origin;
+                    const vg::VG_Real t = glm::dot(to_p, ray_dir);
+                    if (t < 0.0f) {
+                        continue;
+                    }
+                    const vg::VG_Vec3 closest = ray_origin + ray_dir * t;
+                    const vg::VG_Real d = glm::length(particles.m_positions[i] - closest);
+                    if (d < best_dist) {
+                        best_dist = d;
+                        best_idx = static_cast<vg::VG_SignedIndex>(i);
+                        best_depth = t;
+                    }
+                }
+
+                if (best_idx >= 0) {
+                    grabbed_idx = best_idx;
+                    grabbed_inv_mass = particles.m_inv_masses[static_cast<vg::VG_Size>(best_idx)];
+                    grabbed_depth_m = best_depth;
+                    grabbed_prev_pos = particles.m_positions[static_cast<vg::VG_Size>(best_idx)];
+                    particles.m_inv_masses[static_cast<vg::VG_Size>(best_idx)] = 0.0f;
                 }
             }
+        }
 
-            if (best_idx >= 0) {
-                grabbed_idx = best_idx;
-                grabbed_inv_mass = particles.m_inv_masses[static_cast<vg::VG_Size>(best_idx)];
-                grabbed_depth_m = best_depth;
-                grabbed_prev_pos = particles.m_positions[static_cast<vg::VG_Size>(best_idx)];
-                particles.m_inv_masses[static_cast<vg::VG_Size>(best_idx)] = 0.0f;
+        if (grabbed_rigid_idx >= 0 && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+            const Ray ray = GetScreenToWorldRay(GetMousePosition(), camera);
+            const vg::VG_Vec3 ray_origin{ray.position.x, ray.position.y, ray.position.z};
+            const vg::VG_Vec3 ray_dir = glm::normalize(vg::VG_Vec3{ray.direction.x, ray.direction.y, ray.direction.z});
+            const vg::VG_Size idx = static_cast<vg::VG_Size>(grabbed_rigid_idx);
+            vg::VG_Vec3 target_pos = ray_origin + ray_dir * grabbed_rigid_depth_m + grabbed_rigid_offset;
+            // Calcular la semialtura vertical real de la caja rotada para que ninguna esquina atraviese el suelo
+            const glm::mat3 rot = glm::mat3_cast(rigid_bodies.m_orientations[idx]);
+            const vg::VG_Vec3 he = rigid_bodies.m_half_extents[idx];
+            const vg::VG_Real support_y =
+                std::abs(rot[0].y) * he.x +
+                std::abs(rot[1].y) * he.y +
+                std::abs(rot[2].y) * he.z;
+            const vg::VG_Real min_y = solver.m_ground_y_m + support_y;
+            if (target_pos.y < min_y) {
+                target_pos.y = min_y;
             }
+            grabbed_rigid_prev_pos = rigid_bodies.m_positions[idx];
+            rigid_bodies.m_positions[idx] = target_pos;
+            rigid_bodies.m_prev_positions[idx] = target_pos;
+            if (frame_dt_sec > 1e-5f) {
+                const vg::VG_Vec3 inst_vel = (target_pos - grabbed_rigid_prev_pos) / frame_dt_sec;
+                grabbed_rigid_vel = 0.5f * grabbed_rigid_vel + 0.5f * inst_vel;
+            }
+            rigid_bodies.m_linear_velocities[idx] = grabbed_rigid_vel;
+            // Despertar solo si la caja arrastrada roza o impacta otra isla (margen ajustado de 2 cm)
+            rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(idx), 0.02f);
+        }
+
+        if (grabbed_rigid_idx >= 0 && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+            const vg::VG_Size idx = static_cast<vg::VG_Size>(grabbed_rigid_idx);
+            rigid_bodies.m_inv_masses[idx] = grabbed_rigid_inv_mass;
+            rigid_bodies.m_inv_inertias[idx] = grabbed_rigid_inv_inertia;
+            const vg::VG_Real speed = glm::length(grabbed_rigid_vel);
+            if (speed > 18.0f) {
+                grabbed_rigid_vel = grabbed_rigid_vel * (18.0f / speed);
+            }
+            rigid_bodies.m_linear_velocities[idx] = grabbed_rigid_vel;
+            rigid_bodies.wakeBody(static_cast<vg::VG_Index>(idx));
+            grabbed_rigid_idx = -1;
         }
 
         if (grabbed_idx >= 0 && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
@@ -498,6 +614,10 @@ int main() {
             vg::vg_drawSurfaceTriangles(particles, solver);
             vg::vg_drawDistanceConstraints(particles, solver);
             vg::vg_drawParticles(particles, solver, stress_mode);
+        }
+        if (grabbed_rigid_idx >= 0 && scene_mode == 5) {
+            const Vector3 gp = vg::vg_toRaylib(rigid_bodies.m_positions[static_cast<vg::VG_Size>(grabbed_rigid_idx)]);
+            DrawSphereWires(gp, 0.22f, 8, 8, YELLOW);
         }
         if (grabbed_idx >= 0) {
             const Vector3 gp = vg::vg_toRaylib(particles.m_positions[static_cast<vg::VG_Size>(grabbed_idx)]);
