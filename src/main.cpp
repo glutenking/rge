@@ -141,6 +141,50 @@ void buildScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
     solver.buildDistanceColorGroups(particles.size());
 }
 
+void buildStressScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
+    particles.clear();
+    solver.clearConstraints();
+
+    // Red 3D 10x10x10 = 1000 partículas y 2700 restricciones de distancia
+    constexpr vg::VG_Index nx = 10;
+    constexpr vg::VG_Index ny = 10;
+    constexpr vg::VG_Index nz = 10;
+    constexpr vg::VG_Real spacing_m = 0.28f;
+    const vg::VG_Vec3 origin{-1.25f, 1.5f, -1.25f};
+
+    auto gridIdx = [](vg::VG_Index x, vg::VG_Index y, vg::VG_Index z) -> vg::VG_Index {
+        return x + nx * (y + ny * z);
+    };
+
+    for (vg::VG_Index z = 0; z < nz; ++z) {
+        for (vg::VG_Index y = 0; y < ny; ++y) {
+            for (vg::VG_Index x = 0; x < nx; ++x) {
+                const vg::VG_Vec3 pos = origin + vg::VG_Vec3(
+                    static_cast<vg::VG_Real>(x) * spacing_m,
+                    static_cast<vg::VG_Real>(y) * spacing_m,
+                    static_cast<vg::VG_Real>(z) * spacing_m
+                );
+                const vg::VG_Index idx = particles.addParticle(pos, 1.0f, vg::VG_Vec3(0.0f), 0.01f);
+                solver.setParticleBodyId(idx, 1);
+            }
+        }
+    }
+
+    constexpr vg::VG_Real lattice_compliance = 0.0005f;
+    for (vg::VG_Index z = 0; z < nz; ++z) {
+        for (vg::VG_Index y = 0; y < ny; ++y) {
+            for (vg::VG_Index x = 0; x < nx; ++x) {
+                const vg::VG_Index a = gridIdx(x, y, z);
+                if (x + 1 < nx) solver.addDistanceConstraint(particles, a, gridIdx(x + 1, y, z), lattice_compliance);
+                if (y + 1 < ny) solver.addDistanceConstraint(particles, a, gridIdx(x, y + 1, z), lattice_compliance);
+                if (z + 1 < nz) solver.addDistanceConstraint(particles, a, gridIdx(x, y, z + 1), lattice_compliance);
+            }
+        }
+    }
+
+    solver.buildDistanceColorGroups(particles.size());
+}
+
 } // namespace
 
 int main() {
@@ -158,11 +202,13 @@ int main() {
     camera.projection = CAMERA_PERSPECTIVE;
 
     vg::VG_ParticleSystem particles;
-    particles.reserve(64);
+    particles.reserve(2048);
 
     vg::VG_XpbdSolver solver;
-    solver.initBroadphase(64);
-    solver.reserveConstraints(256);
+    solver.initBroadphase(2048, 4096);
+    solver.reserveConstraints(8192);
+
+    bool stress_mode = false;
     buildScene(particles, solver);
 
     const vg::VG_Real fixed_dt_sec = vg::VG_DEFAULT_FIXED_DT_SEC;
@@ -177,8 +223,22 @@ int main() {
     vg::VG_Real cam_distance_m = 8.2f;
 
     while (!WindowShouldClose()) {
-        if (IsKeyPressed(KEY_R)) {
+        if (IsKeyPressed(KEY_ONE)) {
+            stress_mode = false;
             buildScene(particles, solver);
+            physics_steps = 0;
+        }
+        if (IsKeyPressed(KEY_TWO)) {
+            stress_mode = true;
+            buildStressScene(particles, solver);
+            physics_steps = 0;
+        }
+        if (IsKeyPressed(KEY_R)) {
+            if (stress_mode) {
+                buildStressScene(particles, solver);
+            } else {
+                buildScene(particles, solver);
+            }
             physics_steps = 0;
         }
 
@@ -233,10 +293,15 @@ int main() {
             DrawLine3D(a, b, stressToColor(c, particles));
         }
 
-        // Dibujar nodos/partículas
+        // Dibujar nodos/partículas (en modo estrés usamos cubos ligeros para no saturar el render)
         for (vg::VG_Size i = 0; i < particles.size(); ++i) {
             const Color color = (particles.m_inv_masses[i] <= 0.0f) ? ORANGE : SKYBLUE;
-            DrawSphere(toRaylib(particles.m_positions[i]), solver.m_particle_radius_m, color);
+            if (stress_mode) {
+                const vg::VG_Real d = solver.m_particle_radius_m * 0.9f;
+                DrawCube(toRaylib(particles.m_positions[i]), d, d, d, color);
+            } else {
+                DrawSphere(toRaylib(particles.m_positions[i]), solver.m_particle_radius_m, color);
+            }
         }
         EndMode3D();
 
@@ -244,7 +309,8 @@ int main() {
         std::snprintf(
             hud,
             sizeof(hud),
-            "Hito 4 | Part: %zu | Dist: %zu (%zu cols) | Vol: %zu | [R] Reiniciar | [Mouse/WASD] Camara",
+            "%s | Part: %zu | Dist: %zu (%zu cols) | Vol: %zu | [1] Normal [2] Estres [R] Reiniciar",
+            stress_mode ? "ESTRES" : "NORMAL",
             particles.size(),
             solver.m_distance_constraints.size(),
             solver.m_distance_color_offsets.size() > 0 ? solver.m_distance_color_offsets.size() - 1 : 0,

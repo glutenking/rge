@@ -58,22 +58,25 @@ public:
         const VG_Size total_threads = m_workers.size() + 1;
         const VG_Size chunk = (count + total_threads - 1) / total_threads;
 
-        m_current_fn = &fn;
-        m_count = count;
-        m_chunk = chunk;
-        m_next_index.store(0, std::memory_order_relaxed);
-        m_active_workers.store(m_workers.size(), std::memory_order_relaxed);
-        ++m_generation;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_current_fn = &fn;
+            m_count = count;
+            m_chunk = chunk;
+            m_next_index.store(0, std::memory_order_relaxed);
+            m_active_workers = m_workers.size();
+            ++m_generation;
+        }
 
         m_cv.notify_all();
 
         // El hilo principal también procesa lotes
         drainWork(fn, count, chunk);
 
-        // Esperar a que los workers terminen el lote actual
-        while (m_active_workers.load(std::memory_order_acquire) > 0) {
-            std::this_thread::yield();
-        }
+        // Esperar de forma segura a que todos los workers terminen este lote
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_done_cv.wait(lock, [&]() { return m_active_workers == 0; });
+        m_current_fn = nullptr;
     }
 
 private:
@@ -91,27 +94,41 @@ private:
     void workerLoop() {
         uint64_t seen_generation = 0;
         while (true) {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            m_cv.wait(lock, [&]() { return m_stop || m_generation != seen_generation; });
-            if (m_stop) {
-                return;
+            const std::function<void(VG_Size, VG_Size)>* fn = nullptr;
+            VG_Size count = 0;
+            VG_Size chunk = 1;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_cv.wait(lock, [&]() { return m_stop || m_generation != seen_generation; });
+                if (m_stop) {
+                    return;
+                }
+                seen_generation = m_generation;
+                fn = m_current_fn;
+                count = m_count;
+                chunk = m_chunk;
             }
-            seen_generation = m_generation;
-            const auto* fn = m_current_fn;
-            const VG_Size count = m_count;
-            const VG_Size chunk = m_chunk;
-            lock.unlock();
 
             if (fn != nullptr) {
                 drainWork(*fn, count, chunk);
             }
-            m_active_workers.fetch_sub(1, std::memory_order_release);
+
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_active_workers > 0) {
+                    --m_active_workers;
+                    if (m_active_workers == 0) {
+                        m_done_cv.notify_one();
+                    }
+                }
+            }
         }
     }
 
     std::vector<std::thread> m_workers;
     std::mutex m_mutex;
     std::condition_variable m_cv;
+    std::condition_variable m_done_cv;
     bool m_stop = false;
     uint64_t m_generation = 0;
 
@@ -119,7 +136,7 @@ private:
     VG_Size m_count = 0;
     VG_Size m_chunk = 1;
     std::atomic<VG_Size> m_next_index{0};
-    std::atomic<VG_Size> m_active_workers{0};
+    VG_Size m_active_workers = 0;
 };
 
 } // namespace vg
