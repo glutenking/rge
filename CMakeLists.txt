@@ -5,11 +5,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Opciones de compilación y optimización SIMD según compilador
+# Opciones de compilación y optimización SIMD (solo para targets propios del motor)
 if(MSVC)
-    add_compile_options(/W4 /arch:AVX2 /fp:fast)
+    set(VG_COMPILE_OPTIONS /W4 /arch:AVX2 /fp:fast)
 else()
-    add_compile_options(-Wall -Wextra -Wpedantic -mavx2 -mfma -ffast-math)
+    set(VG_COMPILE_OPTIONS -Wall -Wextra -Wpedantic -mavx2 -mfma -ffast-math)
 endif()
 
 # Dependencias externas (FetchContent)
@@ -42,6 +42,7 @@ target_include_directories(vg_engine PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+target_compile_options(vg_engine PRIVATE ${VG_COMPILE_OPTIONS})
 target_link_libraries(vg_engine PUBLIC glm::glm)
 
 # 2. Ejecutable Sandbox para pruebas y depuración visual
@@ -49,4 +50,5 @@ add_executable(vg_sandbox
     src/main.cpp
 )
 
+target_compile_options(vg_sandbox PRIVATE ${VG_COMPILE_OPTIONS})
 target_link_libraries(vg_sandbox PRIVATE vg_engine raylib)
