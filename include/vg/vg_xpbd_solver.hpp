@@ -54,6 +54,10 @@ public:
     std::vector<VG_SurfaceTriangle> m_surface_triangles;
     std::vector<VG_Index> m_particle_body_ids;
 
+    // Buffers pre-alocados para colisión esfera-esfera paralela (Jacobi, sin mutexes)
+    std::vector<VG_Vec3> m_collision_deltas;
+    std::vector<VG_Index> m_collision_counts;
+
     // Graph Coloring para resolver restricciones de distancia sin condiciones de carrera
     std::vector<VG_Index> m_distance_colored_indices;
     std::vector<VG_Index> m_distance_color_offsets;
