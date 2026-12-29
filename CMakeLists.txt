@@ -48,6 +48,14 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(rlimgui)
 
+FetchContent_Declare(
+    imguizmo
+    GIT_REPOSITORY https://github.com/CedricGuillemet/ImGuizmo.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(imguizmo)
+
 add_library(vg_imgui_rl STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -55,10 +63,12 @@ add_library(vg_imgui_rl STATIC
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${imgui_SOURCE_DIR}/imgui_demo.cpp
     ${rlimgui_SOURCE_DIR}/rlImGui.cpp
+    ${imguizmo_SOURCE_DIR}/src/ImGuizmo.cpp
 )
 target_include_directories(vg_imgui_rl PUBLIC
     ${imgui_SOURCE_DIR}
     ${rlimgui_SOURCE_DIR}
+    ${imguizmo_SOURCE_DIR}/src
 )
 target_link_libraries(vg_imgui_rl PUBLIC raylib)
 
