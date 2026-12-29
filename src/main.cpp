@@ -1,8 +1,10 @@
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
+#include "vg/vg_rigid_body.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
+#include "debug_renderer/vg_capture_recorder.hpp"
 #include "debug_renderer/vg_debug_renderer.hpp"
 
 #include <raylib.h>
@@ -181,6 +183,39 @@ void buildStressScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solve
     solver.buildDistanceColorGroups(particles.size());
 }
 
+void buildRigidScene(vg::VG_RigidBodySystem& rigid_bodies) {
+    rigid_bodies.clear();
+    // Columna escalonada en altura (sin solapamiento inicial) para validar choques y apilamiento OBB-OBB
+    rigid_bodies.addBox(
+        {-0.20f, 0.90f, 0.00f},
+        {0.55f, 0.35f, 0.55f},
+        3.0f,
+        glm::angleAxis(0.18f, glm::normalize(vg::VG_Vec3(1.0f, 0.2f, 0.4f))),
+        {0.3f, 0.5f, -0.2f}
+    );
+    rigid_bodies.addBox(
+        {0.10f, 2.50f, -0.05f},
+        {0.45f, 0.35f, 0.45f},
+        2.2f,
+        glm::angleAxis(-0.32f, glm::normalize(vg::VG_Vec3(0.3f, 0.1f, 1.0f))),
+        {-0.5f, 0.4f, 0.5f}
+    );
+    rigid_bodies.addBox(
+        {-0.10f, 4.00f, 0.06f},
+        {0.40f, 0.40f, 0.40f},
+        1.8f,
+        glm::angleAxis(0.28f, glm::normalize(vg::VG_Vec3(0.5f, 1.0f, 0.2f))),
+        {0.4f, -0.5f, 0.6f}
+    );
+    rigid_bodies.addBox(
+        {0.25f, 5.45f, -0.08f},
+        {0.35f, 0.45f, 0.35f},
+        1.5f,
+        glm::angleAxis(0.25f, glm::normalize(vg::VG_Vec3(0.2f, 1.0f, 0.4f))),
+        {-0.3f, -0.5f, 0.5f}
+    );
+}
+
 } // namespace
 
 int main() {
@@ -204,7 +239,12 @@ int main() {
     solver.initBroadphase(4096, 8192);
     solver.reserveConstraints(16384);
 
-    int scene_mode = 1; // 1 = Normal, 2 = 1K, 3 = 11.5K, 4 = OBJ
+    vg::VG_RigidBodySystem rigid_bodies;
+    rigid_bodies.reserve(16);
+
+    vg::VG_CaptureRecorder capture_recorder;
+
+    int scene_mode = 1; // 1 = Normal, 2 = 1K, 3 = 11.5K, 4 = OBJ, 5 = Rigid
     bool stress_mode = false;
     vg::VG_Index stress_dim = 10;
     buildScene(particles, solver);
@@ -272,9 +312,23 @@ int main() {
             buildObjScene(particles, solver);
             physics_steps = 0;
         }
+        if (IsKeyPressed(KEY_FIVE)) {
+            grabbed_idx = -1;
+            scene_mode = 5;
+            stress_mode = false;
+            particles.clear();
+            solver.clearConstraints();
+            buildRigidScene(rigid_bodies);
+            physics_steps = 0;
+        }
         if (IsKeyPressed(KEY_C)) {
             solver.m_enable_sphere_collisions = !solver.m_enable_sphere_collisions;
         }
+        if (IsKeyPressed(KEY_F9)) {
+            const bool long_rec = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+            capture_recorder.toggleSession(long_rec ? 10.0f : 4.0f, long_rec ? 6.0f : 10.0f);
+        }
+        const bool trigger_single_shot = IsKeyPressed(KEY_F10);
         // Presets de material (F1 = Gelatina, F2 = Goma, F3 = Rigido)
         if (IsKeyPressed(KEY_F1)) {
             mat_dist_compliance = 0.0020f;
@@ -321,7 +375,9 @@ int main() {
         }
         if (IsKeyPressed(KEY_R)) {
             grabbed_idx = -1;
-            if (scene_mode == 4) {
+            if (scene_mode == 5) {
+                buildRigidScene(rigid_bodies);
+            } else if (scene_mode == 4) {
                 buildObjScene(particles, solver);
             } else if (stress_mode) {
                 buildStressScene(particles, solver, stress_dim);
@@ -421,9 +477,14 @@ int main() {
         accumulator_sec += frame_dt_sec;
 
         while (accumulator_sec >= fixed_dt_sec) {
-            solver.step(particles, fixed_dt_sec, substeps);
+            if (scene_mode == 5) {
+                vg::vg_stepRigidBodies(rigid_bodies, solver.m_gravity, solver.m_ground_y_m, fixed_dt_sec, substeps);
+            } else {
+                solver.step(particles, fixed_dt_sec, substeps);
+            }
             accumulator_sec -= fixed_dt_sec;
             ++physics_steps;
+            capture_recorder.recordPhysicsStep(physics_steps, scene_mode, particles, rigid_bodies);
         }
 
         BeginDrawing();
@@ -431,9 +492,13 @@ int main() {
 
         BeginMode3D(camera);
         vg::vg_drawGridAndAxes(12, 1.0f);
-        vg::vg_drawSurfaceTriangles(particles, solver);
-        vg::vg_drawDistanceConstraints(particles, solver);
-        vg::vg_drawParticles(particles, solver, stress_mode);
+        if (scene_mode == 5) {
+            vg::vg_drawRigidBodies(rigid_bodies);
+        } else {
+            vg::vg_drawSurfaceTriangles(particles, solver);
+            vg::vg_drawDistanceConstraints(particles, solver);
+            vg::vg_drawParticles(particles, solver, stress_mode);
+        }
         if (grabbed_idx >= 0) {
             const Vector3 gp = vg::vg_toRaylib(particles.m_positions[static_cast<vg::VG_Size>(grabbed_idx)]);
             DrawSphereWires(gp, solver.m_particle_radius_m * 1.4f, 8, 8, YELLOW);
@@ -444,8 +509,8 @@ int main() {
         std::snprintf(
             hud,
             sizeof(hud),
-            "%s | Part: %zu | Dist: %zu (%zu cols) | [1] Normal [2] 1K [3] 11.5K [4] OBJ [R]",
-            scene_mode == 4 ? "OBJ" : (stress_mode ? (stress_dim >= 16 ? "ESTRES 11.5K" : "ESTRES 1K") : "NORMAL"),
+            "%s | Part: %zu | Dist: %zu (%zu cols) | [1] Normal [2] 1K [3] 11.5K [4] OBJ [5] Rigidos [R]",
+            scene_mode == 5 ? "RIGIDOS" : (scene_mode == 4 ? "OBJ" : (stress_mode ? (stress_dim >= 16 ? "ESTRES 11.5K" : "ESTRES 1K") : "NORMAL")),
             particles.size(),
             solver.m_distance_constraints.size(),
             solver.m_distance_color_offsets.size() > 0 ? solver.m_distance_color_offsets.size() - 1 : 0
@@ -478,6 +543,12 @@ int main() {
         for (int i = 0; i < 4; ++i) {
             DrawText(lines[i], 20, py + 22 + i * 19, 16, selected_param == i ? YELLOW : LIGHTGRAY);
         }
+
+        if (trigger_single_shot) {
+            capture_recorder.captureSingleShot();
+        }
+        capture_recorder.updateAndCaptureFrame(frame_dt_sec);
+        capture_recorder.drawOverlay(window_width);
 
         EndDrawing();
     }
