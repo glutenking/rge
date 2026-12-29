@@ -3,6 +3,8 @@
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
+#include "debug_renderer/vg_debug_renderer.hpp"
+
 #include <raylib.h>
 
 #include <algorithm>
@@ -10,30 +12,6 @@
 #include <cstdio>
 
 namespace {
-
-inline Vector3 toRaylib(const vg::VG_Vec3& v) {
-    return Vector3{v.x, v.y, v.z};
-}
-
-inline Color stressToColor(
-    const vg::VG_DistanceConstraint& c,
-    const vg::VG_ParticleSystem& particles
-) {
-    // Mapeo por deformación relativa (strain = |dist - rest| / rest):
-    // verde (reposo) -> amarillo -> rojo (estrés/deformación alta)
-    if (c.m_rest_length_m <= 1e-6f) {
-        return Color{60, 220, 100, 255};
-    }
-    const vg::VG_Real dist = glm::length(
-        particles.m_positions[c.m_idx_a] - particles.m_positions[c.m_idx_b]
-    );
-    const vg::VG_Real strain = std::abs(dist - c.m_rest_length_m) / c.m_rest_length_m;
-    const vg::VG_Real t = std::clamp(strain * 12.0f, 0.0f, 1.0f);
-    const unsigned char r = static_cast<unsigned char>(60.0f + 195.0f * t);
-    const unsigned char g = static_cast<unsigned char>(220.0f - 180.0f * t);
-    const unsigned char b = static_cast<unsigned char>(100.0f - 70.0f * t);
-    return Color{r, g, b, 255};
-}
 
 void buildScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
     particles.clear();
@@ -322,28 +300,10 @@ int main() {
         ClearBackground({24, 26, 32, 255});
 
         BeginMode3D(camera);
-        DrawGrid(12, 1.0f);
-        DrawLine3D({0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, RED);
-        DrawLine3D({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, GREEN);
-        DrawLine3D({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, BLUE);
-
-        // Dibujar restricciones de distancia con mapa de calor de tensión (verde -> rojo)
-        for (const vg::VG_DistanceConstraint& c : solver.m_distance_constraints) {
-            const Vector3 a = toRaylib(particles.m_positions[c.m_idx_a]);
-            const Vector3 b = toRaylib(particles.m_positions[c.m_idx_b]);
-            DrawLine3D(a, b, stressToColor(c, particles));
-        }
-
-        // Dibujar nodos/partículas (en modo estrés usamos cubos ligeros para no saturar el render)
-        for (vg::VG_Size i = 0; i < particles.size(); ++i) {
-            const Color color = (particles.m_inv_masses[i] <= 0.0f) ? ORANGE : SKYBLUE;
-            if (stress_mode) {
-                const vg::VG_Real d = solver.m_particle_radius_m * 0.9f;
-                DrawCube(toRaylib(particles.m_positions[i]), d, d, d, color);
-            } else {
-                DrawSphere(toRaylib(particles.m_positions[i]), solver.m_particle_radius_m, color);
-            }
-        }
+        vg::vg_drawGridAndAxes(12, 1.0f);
+        vg::vg_drawSurfaceTriangles(particles, solver);
+        vg::vg_drawDistanceConstraints(particles, solver);
+        vg::vg_drawParticles(particles, solver, stress_mode);
         EndMode3D();
 
         char hud[256];
