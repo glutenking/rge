@@ -1,0 +1,46 @@
+{
+  "entities": [
+    {
+      "name": "Base Box",
+      "type": 3,
+      "flags": 127,
+      "pos": [3.30219, 0.349986, 3.3559],
+      "half_extents": [0.55, 0.35, 0.55],
+      "mass": 2.5,
+      "dist_comp": 5e-05,
+      "vol_comp": 1e-05,
+      "restitution": 0.25,
+      "static_fric": 0.7,
+      "dynamic_fric": 0.48,
+      "mesh": ""
+    },
+    {
+      "name": "Top Box",
+      "type": 3,
+      "flags": 127,
+      "pos": [-0.298596, 0.4, 0.0337724],
+      "half_extents": [0.4, 0.4, 0.4],
+      "mass": 2.5,
+      "dist_comp": 5e-05,
+      "vol_comp": 1e-05,
+      "restitution": 0.25,
+      "static_fric": 0.7,
+      "dynamic_fric": 0.48,
+      "mesh": ""
+    },
+    {
+      "name": "Soft Cube",
+      "type": 2,
+      "flags": 127,
+      "pos": [9.43515, 0.374587, 0.343031],
+      "half_extents": [0.375, 0.375, 0.375],
+      "mass": 1.5,
+      "dist_comp": 0.0008,
+      "vol_comp": 5e-05,
+      "restitution": 0.55,
+      "static_fric": 0.8,
+      "dynamic_fric": 0.6,
+      "mesh": ""
+    }
+  ]
+}

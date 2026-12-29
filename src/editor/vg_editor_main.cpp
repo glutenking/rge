@@ -1,6 +1,8 @@
+#include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
+#include "vg/vg_scene_io.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
@@ -15,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <string>
 
 namespace {
 
@@ -323,6 +327,16 @@ int main() {
         // Barra superior estilo Unity
         if (ImGui::BeginMainMenuBar()) {
             if (ImGui::BeginMenu("File")) {
+                if (ImGui::MenuItem("Save Scene (assets/scene.json)")) {
+                    std::filesystem::create_directories("assets");
+                    vg::vg_saveSceneJson("assets/scene.json", scene, particles, rigid_bodies);
+                }
+                if (ImGui::MenuItem("Load Scene (assets/scene.json)")) {
+                    resetGrab();
+                    vg::vg_loadSceneJson("assets/scene.json", scene, particles, solver, rigid_bodies);
+                    physics_steps = 0;
+                }
+                ImGui::Separator();
                 if (ImGui::MenuItem("Reset Scene")) {
                     resetGrab();
                     buildInitialEditorScene(scene, particles, solver, rigid_bodies);
@@ -596,12 +610,70 @@ int main() {
         }
         ImGui::End();
 
-        // Panel Assets (base para feat/asset-browser-serialization)
+        // Panel Assets real: escanea assets/ para spawnear .obj o cargar escenas .json
         if (ImGui::Begin("Assets")) {
-            ImGui::TextDisabled("assets/");
+            namespace fs = std::filesystem;
+            if (ImGui::Button("Save assets/scene.json")) {
+                fs::create_directories("assets");
+                vg::vg_saveSceneJson("assets/scene.json", scene, particles, rigid_bodies);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Load assets/scene.json")) {
+                resetGrab();
+                vg::vg_loadSceneJson("assets/scene.json", scene, particles, solver, rigid_bodies);
+                physics_steps = 0;
+            }
             ImGui::Separator();
-            ImGui::BulletText("cube.obj");
-            ImGui::BulletText("pyramid.obj");
+
+            if (fs::exists("assets") && fs::is_directory("assets")) {
+                for (const auto& entry : fs::directory_iterator("assets")) {
+                    if (!entry.is_regular_file()) continue;
+                    const std::string ext = entry.path().extension().string();
+                    const std::string rel = entry.path().generic_string();
+                    const std::string fname = entry.path().filename().string();
+
+                    ImGui::PushID(rel.c_str());
+                    if (ext == ".obj") {
+                        ImGui::Text("[OBJ] %s", fname.c_str());
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Spawn")) {
+                            vg::VG_ObjMesh mesh;
+                            if (vg::vg_loadObj(rel, mesh)) {
+                                vg::VG_Entity e;
+                                e.m_id = static_cast<vg::VG_Index>(scene.m_entities.size() + 1);
+                                e.m_name = fname;
+                                e.m_mesh_path = rel;
+                                e.m_descriptor.m_type = vg::VG_BodyType::SoftBody;
+                                e.m_descriptor.m_material = vg::vg_materialRubber();
+                                e.m_initial_position = {0.0f, 3.0f, 0.0f};
+                                e.m_initial_half_extents = {0.5f, 0.5f, 0.5f};
+                                e.m_body_id = e.m_id + 100;
+                                e.m_particle_begin = static_cast<vg::VG_Index>(particles.size());
+                                e.m_dist_begin = static_cast<vg::VG_Index>(solver.m_distance_constraints.size());
+                                e.m_vol_begin = static_cast<vg::VG_Index>(solver.m_volume_constraints.size());
+                                vg::vg_addObjToSolver(mesh, particles, solver, e.m_initial_position, 1.0f, 0.0006f, e.m_body_id);
+                                e.m_particle_count = static_cast<vg::VG_Index>(particles.size()) - e.m_particle_begin;
+                                e.m_dist_count = static_cast<vg::VG_Index>(solver.m_distance_constraints.size()) - e.m_dist_begin;
+                                e.m_vol_count = static_cast<vg::VG_Index>(solver.m_volume_constraints.size()) - e.m_vol_begin;
+                                solver.buildDistanceColorGroups(particles.size());
+                                scene.m_entities.push_back(e);
+                                scene.m_selected_id = e.m_id;
+                            }
+                        }
+                    } else if (ext == ".json") {
+                        ImGui::Text("[SCENE] %s", fname.c_str());
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Load")) {
+                            resetGrab();
+                            vg::vg_loadSceneJson(rel, scene, particles, solver, rigid_bodies);
+                            physics_steps = 0;
+                        }
+                    }
+                    ImGui::PopID();
+                }
+            } else {
+                ImGui::TextDisabled("Carpeta assets/ no encontrada");
+            }
         }
         ImGui::End();
 
