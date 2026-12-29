@@ -59,6 +59,62 @@ struct VG_RigidBodySystem {
         }
     }
 
+    void wakeAll() {
+        for (VG_Size i = 0; i < m_is_sleeping.size(); ++i) {
+            m_is_sleeping[i] = 0;
+            m_sleep_timers[i] = 0.0f;
+        }
+    }
+
+    // Despierta únicamente la isla de contacto conectada al cuerpo start_idx (BFS por proximidad AABB rotada).
+    // Los cuerpos apartados que no tocan la pila permanecen dormidos (verde menta).
+    void wakeIsland(VG_Index start_idx, VG_Real margin_m = 0.06f) {
+        const VG_Size count = m_positions.size();
+        if (start_idx >= count) {
+            return;
+        }
+
+        auto worldHalfExtents = [&](VG_Size i) -> VG_Vec3 {
+            const glm::mat3 rot = glm::mat3_cast(m_orientations[i]);
+            const VG_Vec3 he = m_half_extents[i];
+            return VG_Vec3(
+                std::abs(rot[0].x) * he.x + std::abs(rot[1].x) * he.y + std::abs(rot[2].x) * he.z,
+                std::abs(rot[0].y) * he.x + std::abs(rot[1].y) * he.y + std::abs(rot[2].y) * he.z,
+                std::abs(rot[0].z) * he.x + std::abs(rot[1].z) * he.y + std::abs(rot[2].z) * he.z
+            );
+        };
+
+        std::vector<uint8_t> visited(count, 0);
+        std::vector<VG_Index> queue;
+        queue.reserve(count);
+
+        visited[start_idx] = 1;
+        wakeBody(start_idx);
+        queue.push_back(start_idx);
+
+        VG_Size head = 0;
+        while (head < queue.size()) {
+            const VG_Size a = queue[head++];
+            const VG_Vec3 pos_a = m_positions[a];
+            const VG_Vec3 whe_a = worldHalfExtents(a) + VG_Vec3(margin_m);
+
+            for (VG_Size b = 0; b < count; ++b) {
+                if (visited[b] != 0 || m_inv_masses[b] <= 0.0f) {
+                    continue;
+                }
+                const VG_Vec3 whe_b = worldHalfExtents(b) + VG_Vec3(margin_m);
+                const VG_Vec3 d = glm::abs(m_positions[b] - pos_a);
+                if (d.x <= (whe_a.x + whe_b.x) &&
+                    d.y <= (whe_a.y + whe_b.y) &&
+                    d.z <= (whe_a.z + whe_b.z)) {
+                    visited[b] = 1;
+                    wakeBody(static_cast<VG_Index>(b));
+                    queue.push_back(static_cast<VG_Index>(b));
+                }
+            }
+        }
+    }
+
     VG_Index addBox(
         const VG_Vec3& position,
         const VG_Vec3& half_extents,
@@ -641,12 +697,28 @@ inline void vg_stepRigidBodies(
                     normal_scale = max_penetration / acc_normal_pos.y;
                 }
 
-                bodies.m_positions[i] += acc_normal_pos * normal_scale;
+                // Split-impulse también contra el suelo para evitar lanzamientos ante penetración profunda
+                const VG_Real ground_budget = std::max(0.0f, -pre_vy) * h + (1.5f * h);
+                VG_Real ground_split = 0.0f;
+                if (max_penetration > ground_budget && max_penetration > 1e-6f) {
+                    ground_split = (max_penetration - ground_budget) / max_penetration;
+                }
+
+                const VG_Vec3 dp_g = acc_normal_pos * normal_scale;
                 const VG_Vec3 dtheta = acc_normal_theta * normal_scale;
+                bodies.m_positions[i] += dp_g;
                 const VG_Quat dq_n(0.0f, dtheta.x, dtheta.y, dtheta.z);
                 bodies.m_orientations[i] = glm::normalize(
                     bodies.m_orientations[i] + 0.5f * (dq_n * bodies.m_orientations[i])
                 );
+                if (ground_split > 0.0f) {
+                    bodies.m_prev_positions[i] += dp_g * ground_split;
+                    const VG_Vec3 sdt_g = dtheta * ground_split;
+                    const VG_Quat sdq_n(0.0f, sdt_g.x, sdt_g.y, sdt_g.z);
+                    bodies.m_prev_orientations[i] = glm::normalize(
+                        bodies.m_prev_orientations[i] + 0.5f * (sdq_n * bodies.m_prev_orientations[i])
+                    );
+                }
 
                 const VG_Quat q_fric = bodies.m_orientations[i];
                 const VG_Quat q_fric_conj = glm::conjugate(q_fric);
