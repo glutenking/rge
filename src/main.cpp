@@ -171,14 +171,44 @@ int main() {
     vg::VG_Real accumulator_sec = 0.0f;
     uint64_t physics_steps = 0;
 
+    // Estado de cámara orbital
+    vg::VG_Real cam_yaw_rad = 0.6f;
+    vg::VG_Real cam_pitch_rad = 0.35f;
+    vg::VG_Real cam_distance_m = 8.2f;
+
     while (!WindowShouldClose()) {
         if (IsKeyPressed(KEY_R)) {
             buildScene(particles, solver);
             physics_steps = 0;
         }
 
-        // Clamp para evitar spiral of death al depurar o mover la ventana
+        // Control de cámara orbital (clic derecho/izquierdo + rueda + WASD para mover target)
         const vg::VG_Real frame_dt_sec = std::min(GetFrameTime(), 0.25f);
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) || IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
+            const Vector2 md = GetMouseDelta();
+            cam_yaw_rad -= md.x * 0.008f;
+            cam_pitch_rad = std::clamp(cam_pitch_rad + md.y * 0.008f, -1.2f, 1.45f);
+        }
+        const vg::VG_Real wheel = GetMouseWheelMove();
+        if (wheel != 0.0f) {
+            cam_distance_m = std::clamp(cam_distance_m - wheel * 0.6f, 2.0f, 25.0f);
+        }
+
+        const vg::VG_Real pan_speed = 3.5f * frame_dt_sec;
+        const vg::VG_Vec3 forward_xz{-std::sin(cam_yaw_rad), 0.0f, -std::cos(cam_yaw_rad)};
+        const vg::VG_Vec3 right_xz{std::cos(cam_yaw_rad), 0.0f, -std::sin(cam_yaw_rad)};
+        if (IsKeyDown(KEY_W)) { camera.target.x += forward_xz.x * pan_speed; camera.target.z += forward_xz.z * pan_speed; }
+        if (IsKeyDown(KEY_S)) { camera.target.x -= forward_xz.x * pan_speed; camera.target.z -= forward_xz.z * pan_speed; }
+        if (IsKeyDown(KEY_D)) { camera.target.x += right_xz.x * pan_speed; camera.target.z += right_xz.z * pan_speed; }
+        if (IsKeyDown(KEY_A)) { camera.target.x -= right_xz.x * pan_speed; camera.target.z -= right_xz.z * pan_speed; }
+
+        camera.position = {
+            camera.target.x + cam_distance_m * std::cos(cam_pitch_rad) * std::sin(cam_yaw_rad),
+            camera.target.y + cam_distance_m * std::sin(cam_pitch_rad),
+            camera.target.z + cam_distance_m * std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
+        };
+
+        // Clamp para evitar spiral of death al depurar o mover la ventana
         accumulator_sec += frame_dt_sec;
 
         while (accumulator_sec >= fixed_dt_sec) {
@@ -214,7 +244,7 @@ int main() {
         std::snprintf(
             hud,
             sizeof(hud),
-            "Hito 4 | Part: %zu | Dist: %zu (%zu cols) | Vol: %zu | [R] Reiniciar",
+            "Hito 4 | Part: %zu | Dist: %zu (%zu cols) | Vol: %zu | [R] Reiniciar | [Mouse/WASD] Camara",
             particles.size(),
             solver.m_distance_constraints.size(),
             solver.m_distance_color_offsets.size() > 0 ? solver.m_distance_color_offsets.size() - 1 : 0,
