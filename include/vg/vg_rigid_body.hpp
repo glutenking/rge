@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vg/vg_particle_system.hpp"
 #include "vg/vg_types.hpp"
 
 #include <glm/gtc/quaternion.hpp>
@@ -801,6 +802,115 @@ inline void vg_stepRigidBodies(
                 }
             } else {
                 bodies.m_sleep_timers[i] = 0.0f;
+            }
+        }
+    }
+}
+
+// Acoplamiento bidireccional entre cajas rígidas (OBB) y partículas / soft-bodies XPBD.
+inline void vg_solveRigidParticleCollisions(
+    VG_RigidBodySystem& bodies,
+    VG_ParticleSystem& particles,
+    VG_Real particle_radius_m,
+    VG_Real relaxation = 0.45f
+) {
+    const VG_Size body_count = bodies.size();
+    const VG_Size part_count = particles.size();
+    if (body_count == 0 || part_count == 0) {
+        return;
+    }
+
+    for (VG_Size b = 0; b < body_count; ++b) {
+        const VG_Vec3 b_pos = bodies.m_positions[b];
+        const VG_Quat q = bodies.m_orientations[b];
+        const VG_Quat q_inv = glm::conjugate(q);
+        const VG_Vec3 he = bodies.m_half_extents[b];
+        const VG_Real bound_r = glm::length(he) + particle_radius_m;
+        const VG_Real bound_r_sq = bound_r * bound_r;
+
+        for (VG_Size p_idx = 0; p_idx < part_count; ++p_idx) {
+            const VG_Vec3 p_pos = particles.m_positions[p_idx];
+            const VG_Vec3 d_world = p_pos - b_pos;
+            if (glm::dot(d_world, d_world) > bound_r_sq) {
+                continue;
+            }
+
+            const VG_Vec3 local_p = q_inv * d_world;
+            const VG_Vec3 clamped = glm::clamp(local_p, -he, he);
+            const VG_Vec3 diff_local = local_p - clamped;
+            const VG_Real dist_sq = glm::dot(diff_local, diff_local);
+
+            VG_Vec3 local_n(0.0f, 1.0f, 0.0f);
+            VG_Real penetration = 0.0f;
+            VG_Vec3 local_contact = clamped;
+
+            if (dist_sq > 1e-10f) {
+                if (dist_sq >= particle_radius_m * particle_radius_m) {
+                    continue;
+                }
+                const VG_Real dist = std::sqrt(dist_sq);
+                local_n = diff_local / dist;
+                penetration = particle_radius_m - dist;
+            } else {
+                // La partícula está dentro de la OBB: expulsar por la cara más cercana
+                const VG_Real dx = he.x - std::abs(local_p.x);
+                const VG_Real dy = he.y - std::abs(local_p.y);
+                const VG_Real dz = he.z - std::abs(local_p.z);
+                if (dx <= dy && dx <= dz) {
+                    local_n = VG_Vec3(local_p.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f);
+                    local_contact.x = local_n.x * he.x;
+                    penetration = dx + particle_radius_m;
+                } else if (dy <= dz) {
+                    local_n = VG_Vec3(0.0f, local_p.y >= 0.0f ? 1.0f : -1.0f, 0.0f);
+                    local_contact.y = local_n.y * he.y;
+                    penetration = dy + particle_radius_m;
+                } else {
+                    local_n = VG_Vec3(0.0f, 0.0f, local_p.z >= 0.0f ? 1.0f : -1.0f);
+                    local_contact.z = local_n.z * he.z;
+                    penetration = dz + particle_radius_m;
+                }
+            }
+
+            const VG_Real w_p = particles.m_inv_masses[p_idx];
+            if (bodies.m_is_sleeping[b] != 0 && penetration > 0.002f) {
+                bodies.wakeBody(static_cast<VG_Index>(b));
+            }
+            const bool active_b = (bodies.m_inv_masses[b] > 0.0f) && (bodies.m_is_sleeping[b] == 0);
+            const VG_Real w_b = active_b ? bodies.m_inv_masses[b] : 0.0f;
+            const VG_Vec3 inv_I = active_b ? bodies.m_inv_inertias[b] : VG_Vec3(0.0f);
+
+            const VG_Vec3 world_n = q * local_n;
+            const VG_Vec3 r_local = local_contact;
+            const VG_Vec3 local_rn = glm::cross(r_local, local_n);
+            const VG_Real w_ang = glm::dot(local_rn, inv_I * local_rn);
+            const VG_Real w_sum = w_p + w_b + w_ang;
+            if (w_sum <= 1e-8f) {
+                continue;
+            }
+
+            const VG_Real eff_relax = (w_p <= 0.0f) ? 1.0f : relaxation;
+            const VG_Real lambda = (penetration * eff_relax) / w_sum;
+            if (w_p > 0.0f) {
+                particles.m_positions[p_idx] += (w_p * lambda) * world_n;
+                // Amortiguar componente de velocidad hacia el interior para suavizar el rebote blando-rígido
+                const VG_Real vn = glm::dot(particles.m_velocities[p_idx], world_n);
+                if (vn < 0.0f) {
+                    particles.m_velocities[p_idx] -= (1.15f * vn) * world_n;
+                }
+            }
+            if (active_b) {
+                const VG_Vec3 dp_b = (w_b * lambda) * world_n;
+                bodies.m_positions[b] -= dp_b;
+                // Split-impulse suave solo para partículas libres; si es un vértice arrastrado (w_p == 0)
+                // debe empujar al bloque rígido con firmeza sin que el vértice lo atraviese.
+                if (w_p > 0.0f) {
+                    bodies.m_prev_positions[b] -= dp_b * 0.65f;
+                }
+                const VG_Vec3 world_dtheta = q * (inv_I * (local_rn * lambda));
+                const VG_Quat dq(0.0f, world_dtheta.x, world_dtheta.y, world_dtheta.z);
+                bodies.m_orientations[b] = glm::normalize(
+                    bodies.m_orientations[b] - 0.5f * (dq * bodies.m_orientations[b])
+                );
             }
         }
     }
