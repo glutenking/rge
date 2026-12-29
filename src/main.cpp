@@ -216,6 +216,81 @@ void buildRigidScene(vg::VG_RigidBodySystem& rigid_bodies) {
     );
 }
 
+void buildMixedScene(
+    vg::VG_ParticleSystem& particles,
+    vg::VG_XpbdSolver& solver,
+    vg::VG_RigidBodySystem& rigid_bodies
+) {
+    particles.clear();
+    solver.clearConstraints();
+    rigid_bodies.clear();
+
+    // Dos cajas rígidas en la base
+    rigid_bodies.addBox(
+        {-0.45f, 0.90f, 0.0f},
+        {0.65f, 0.35f, 0.65f},
+        4.0f,
+        glm::angleAxis(0.12f, glm::normalize(vg::VG_Vec3(0.2f, 1.0f, 0.3f)))
+    );
+    rigid_bodies.addBox(
+        {0.85f, 1.80f, 0.0f},
+        {0.40f, 0.40f, 0.40f},
+        2.0f,
+        glm::angleAxis(-0.25f, glm::normalize(vg::VG_Vec3(1.0f, 0.2f, 0.4f))),
+        {-0.6f, 0.3f, 0.5f}
+    );
+
+    // Cubo soft-body que cae sobre la caja rígida
+    const vg::VG_Vec3 cube_origin{-0.75f, 2.2f, -0.35f};
+    const vg::VG_Real size_m = 0.75f;
+    const vg::VG_Index base = static_cast<vg::VG_Index>(particles.size());
+    for (int z = 0; z < 2; ++z) {
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 2; ++x) {
+                const vg::VG_Index idx = particles.addParticle(
+                    cube_origin + vg::VG_Vec3(x * size_m, y * size_m, z * size_m),
+                    1.0f,
+                    vg::VG_Vec3(0.0f),
+                    0.03f
+                );
+                solver.setParticleBodyId(idx, 1);
+            }
+        }
+    }
+    for (vg::VG_Index i = 0; i < 8; ++i) {
+        for (vg::VG_Index j = i + 1; j < 8; ++j) {
+            solver.addDistanceConstraint(particles, base + i, base + j, 0.0008f);
+        }
+    }
+    const vg::VG_Index tets[5][4] = {
+        {0, 1, 2, 4}, {3, 1, 4, 2}, {5, 1, 4, 7}, {6, 2, 4, 7}, {7, 1, 2, 4}
+    };
+    for (const auto& t : tets) {
+        solver.addVolumeConstraint(particles, base + t[0], base + t[1], base + t[2], base + t[3], 0.00005f);
+    }
+    const vg::VG_Index tris[12][3] = {
+        {0, 2, 1}, {1, 2, 3}, {4, 5, 6}, {5, 7, 6},
+        {0, 1, 4}, {1, 5, 4}, {2, 6, 3}, {3, 6, 7},
+        {0, 4, 2}, {2, 4, 6}, {1, 3, 5}, {3, 7, 5}
+    };
+    for (const auto& tr : tris) {
+        solver.addSurfaceTriangle(base + tr[0], base + tr[1], base + tr[2], 1);
+    }
+
+    // 5 esferas libres que rebotan contra las cajas rígidas y el cubo soft-body
+    for (vg::VG_Index i = 0; i < 5; ++i) {
+        const vg::VG_Index idx = particles.addParticle(
+            {-0.35f + static_cast<vg::VG_Real>(i) * 0.22f, 3.6f + static_cast<vg::VG_Real>(i) * 0.20f, 0.10f},
+            0.8f,
+            vg::VG_Vec3(0.0f),
+            0.003f
+        );
+        solver.setParticleBodyId(idx, 10 + i);
+    }
+
+    solver.buildDistanceColorGroups(particles.size());
+}
+
 } // namespace
 
 int main() {
@@ -244,7 +319,7 @@ int main() {
 
     vg::VG_CaptureRecorder capture_recorder;
 
-    int scene_mode = 1; // 1 = Normal, 2 = 1K, 3 = 11.5K, 4 = OBJ, 5 = Rigid
+    int scene_mode = 1; // 1 = Normal, 2 = 1K, 3 = 11.5K, 4 = OBJ, 5 = Rigid, 6 = Mixto
     bool stress_mode = false;
     vg::VG_Index stress_dim = 10;
     buildScene(particles, solver);
@@ -334,6 +409,13 @@ int main() {
             buildRigidScene(rigid_bodies);
             physics_steps = 0;
         }
+        if (IsKeyPressed(KEY_SIX)) {
+            resetGrab();
+            scene_mode = 6;
+            stress_mode = false;
+            buildMixedScene(particles, solver, rigid_bodies);
+            physics_steps = 0;
+        }
         if (IsKeyPressed(KEY_C)) {
             solver.m_enable_sphere_collisions = !solver.m_enable_sphere_collisions;
         }
@@ -388,7 +470,9 @@ int main() {
         }
         if (IsKeyPressed(KEY_R)) {
             resetGrab();
-            if (scene_mode == 5) {
+            if (scene_mode == 6) {
+                buildMixedScene(particles, solver, rigid_bodies);
+            } else if (scene_mode == 5) {
                 buildRigidScene(rigid_bodies);
             } else if (scene_mode == 4) {
                 buildObjScene(particles, solver);
@@ -426,13 +510,14 @@ int main() {
             camera.target.z + cam_distance_m * std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
         };
 
-        // Picking con clic izquierdo (cajas rígidas OBB en [5], partículas en el resto)
+        // Picking con clic izquierdo (cajas rígidas OBB en [5] y [6], partículas si no golpea ninguna caja)
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !stress_mode) {
             const Ray ray = GetScreenToWorldRay(GetMousePosition(), camera);
             const vg::VG_Vec3 ray_origin{ray.position.x, ray.position.y, ray.position.z};
             const vg::VG_Vec3 ray_dir = glm::normalize(vg::VG_Vec3{ray.direction.x, ray.direction.y, ray.direction.z});
 
-            if (scene_mode == 5) {
+            bool picked_rigid = false;
+            if (scene_mode == 5 || scene_mode == 6) {
                 vg::VG_Real best_t = 1e30f;
                 vg::VG_SignedIndex best_idx = -1;
 
@@ -490,8 +575,10 @@ int main() {
                     rigid_bodies.m_inv_inertias[idx] = vg::VG_Vec3(0.0f);
                     rigid_bodies.m_linear_velocities[idx] = vg::VG_Vec3(0.0f);
                     rigid_bodies.m_angular_velocities[idx] = vg::VG_Vec3(0.0f);
+                    picked_rigid = true;
                 }
-            } else {
+            }
+            if (!picked_rigid && scene_mode != 5) {
                 vg::VG_Real best_dist = 0.28f;
                 vg::VG_SignedIndex best_idx = -1;
                 vg::VG_Real best_depth = 0.0f;
@@ -595,6 +682,13 @@ int main() {
         while (accumulator_sec >= fixed_dt_sec) {
             if (scene_mode == 5) {
                 vg::vg_stepRigidBodies(rigid_bodies, solver.m_gravity, solver.m_ground_y_m, fixed_dt_sec, substeps);
+            } else if (scene_mode == 6) {
+                const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
+                for (vg::VG_Index s = 0; s < substeps; ++s) {
+                    solver.step(particles, sub_dt, 1);
+                    vg::vg_stepRigidBodies(rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1);
+                    vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
+                }
             } else {
                 solver.step(particles, fixed_dt_sec, substeps);
             }
@@ -610,12 +704,17 @@ int main() {
         vg::vg_drawGridAndAxes(12, 1.0f);
         if (scene_mode == 5) {
             vg::vg_drawRigidBodies(rigid_bodies);
+        } else if (scene_mode == 6) {
+            vg::vg_drawRigidBodies(rigid_bodies);
+            vg::vg_drawSurfaceTriangles(particles, solver);
+            vg::vg_drawDistanceConstraints(particles, solver);
+            vg::vg_drawParticles(particles, solver, false);
         } else {
             vg::vg_drawSurfaceTriangles(particles, solver);
             vg::vg_drawDistanceConstraints(particles, solver);
             vg::vg_drawParticles(particles, solver, stress_mode);
         }
-        if (grabbed_rigid_idx >= 0 && scene_mode == 5) {
+        if (grabbed_rigid_idx >= 0 && (scene_mode == 5 || scene_mode == 6)) {
             const Vector3 gp = vg::vg_toRaylib(rigid_bodies.m_positions[static_cast<vg::VG_Size>(grabbed_rigid_idx)]);
             DrawSphereWires(gp, 0.22f, 8, 8, YELLOW);
         }
@@ -629,11 +728,8 @@ int main() {
         std::snprintf(
             hud,
             sizeof(hud),
-            "%s | Part: %zu | Dist: %zu (%zu cols) | [1] Normal [2] 1K [3] 11.5K [4] OBJ [5] Rigidos [R]",
-            scene_mode == 5 ? "RIGIDOS" : (scene_mode == 4 ? "OBJ" : (stress_mode ? (stress_dim >= 16 ? "ESTRES 11.5K" : "ESTRES 1K") : "NORMAL")),
-            particles.size(),
-            solver.m_distance_constraints.size(),
-            solver.m_distance_color_offsets.size() > 0 ? solver.m_distance_color_offsets.size() - 1 : 0
+            "%s | [1] Normal [2] 1K [3] 11.5K [4] OBJ [5] Rig [6] Mixto [R]",
+            scene_mode == 6 ? "MIXTO" : (scene_mode == 5 ? "RIGIDOS" : (scene_mode == 4 ? "OBJ" : (stress_mode ? (stress_dim >= 16 ? "ESTRES 11.5K" : "ESTRES 1K") : "NORMAL")))
         );
         DrawText(hud, 16, 16, 18, RAYWHITE);
         DrawFPS(16, 42);
