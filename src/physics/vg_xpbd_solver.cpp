@@ -1,0 +1,408 @@
+#include "vg/vg_xpbd_solver.hpp"
+
+#include <cmath>
+
+namespace vg {
+
+void VG_XpbdSolver::initBroadphase(VG_Size max_particles, VG_Size table_size) {
+    m_spatial_grid.init(m_particle_radius_m * 2.5f, table_size, max_particles);
+}
+
+void VG_XpbdSolver::reserveConstraints(VG_Size capacity) {
+    m_distance_constraints.reserve(capacity);
+    m_volume_constraints.reserve(capacity);
+    m_surface_triangles.reserve(capacity);
+}
+
+void VG_XpbdSolver::clearConstraints() {
+    m_distance_constraints.clear();
+    m_volume_constraints.clear();
+    m_surface_triangles.clear();
+    m_particle_body_ids.clear();
+}
+
+void VG_XpbdSolver::setParticleBodyId(VG_Index particle_idx, VG_Index body_id) {
+    if (particle_idx >= m_particle_body_ids.size()) {
+        m_particle_body_ids.resize(static_cast<VG_Size>(particle_idx) + 1, 0);
+    }
+    m_particle_body_ids[particle_idx] = body_id;
+}
+
+void VG_XpbdSolver::addSurfaceTriangle(
+    VG_Index idx_a,
+    VG_Index idx_b,
+    VG_Index idx_c,
+    VG_Index body_id
+) {
+    m_surface_triangles.push_back(VG_SurfaceTriangle{idx_a, idx_b, idx_c, body_id});
+}
+
+void VG_XpbdSolver::addDistanceConstraint(
+    const VG_ParticleSystem& particles,
+    VG_Index idx_a,
+    VG_Index idx_b,
+    VG_Real compliance
+) {
+    const VG_Vec3 diff = particles.m_positions[idx_a] - particles.m_positions[idx_b];
+    const VG_Real rest_length_m = glm::length(diff);
+    m_distance_constraints.push_back(VG_DistanceConstraint{
+        idx_a,
+        idx_b,
+        rest_length_m,
+        compliance,
+        0.0f
+    });
+}
+
+void VG_XpbdSolver::addVolumeConstraint(
+    const VG_ParticleSystem& particles,
+    VG_Index idx_a,
+    VG_Index idx_b,
+    VG_Index idx_c,
+    VG_Index idx_d,
+    VG_Real compliance
+) {
+    const VG_Vec3 e1 = particles.m_positions[idx_b] - particles.m_positions[idx_a];
+    const VG_Vec3 e2 = particles.m_positions[idx_c] - particles.m_positions[idx_a];
+    const VG_Vec3 e3 = particles.m_positions[idx_d] - particles.m_positions[idx_a];
+    const VG_Real rest_volume_m3 = glm::dot(glm::cross(e1, e2), e3) / 6.0f;
+
+    m_volume_constraints.push_back(VG_VolumeConstraint{
+        idx_a,
+        idx_b,
+        idx_c,
+        idx_d,
+        rest_volume_m3,
+        compliance,
+        0.0f
+    });
+}
+
+void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index substeps) {
+    if (substeps == 0 || particles.size() == 0) {
+        return;
+    }
+
+    const VG_Real h_sec = dt_sec / static_cast<VG_Real>(substeps);
+    const VG_Real inv_h = 1.0f / h_sec;
+    const VG_Size count = particles.size();
+
+    for (VG_Index substep = 0; substep < substeps; ++substep) {
+        // 1. Predicción: gravedad + integración explícita
+        for (VG_Size i = 0; i < count; ++i) {
+            const VG_Real w = particles.m_inv_masses[i];
+            if (w <= 0.0f) {
+                particles.m_prev_positions[i] = particles.m_positions[i];
+                continue;
+            }
+            particles.m_velocities[i] += h_sec * m_gravity;
+            particles.m_prev_positions[i] = particles.m_positions[i];
+            particles.m_positions[i] += h_sec * particles.m_velocities[i];
+        }
+
+        // Reiniciar multiplicadores lambda por substep
+        for (VG_DistanceConstraint& c : m_distance_constraints) {
+            c.m_lambda = 0.0f;
+        }
+        for (VG_VolumeConstraint& c : m_volume_constraints) {
+            c.m_lambda = 0.0f;
+        }
+
+        // 2. Resolución de restricciones y colisiones
+        solveDistanceConstraints(particles, h_sec);
+        solveVolumeConstraints(particles, h_sec);
+        solveSphereCollisions(particles);
+        solveVertexTriangleCollisions(particles);
+        solveGroundCollisions(particles);
+
+        // 3. Actualización de velocidades + amortiguamiento opcional
+        for (VG_Size i = 0; i < count; ++i) {
+            const VG_Real w = particles.m_inv_masses[i];
+            if (w <= 0.0f) {
+                particles.m_velocities[i] = VG_Vec3(0.0f);
+                continue;
+            }
+            particles.m_velocities[i] =
+                (particles.m_positions[i] - particles.m_prev_positions[i]) * inv_h;
+            particles.m_velocities[i] *= m_damping;
+        }
+    }
+}
+
+void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Real h_sec) {
+    const VG_Real inv_h2 = 1.0f / (h_sec * h_sec);
+
+    for (VG_DistanceConstraint& c : m_distance_constraints) {
+        const VG_Real w_a = particles.m_inv_masses[c.m_idx_a];
+        const VG_Real w_b = particles.m_inv_masses[c.m_idx_b];
+        const VG_Real w_sum = w_a + w_b;
+        if (w_sum <= 0.0f) {
+            continue;
+        }
+
+        VG_Vec3& x_a = particles.m_positions[c.m_idx_a];
+        VG_Vec3& x_b = particles.m_positions[c.m_idx_b];
+
+        const VG_Vec3 delta = x_a - x_b;
+        const VG_Real dist = glm::length(delta);
+        if (dist <= 1e-6f) {
+            continue;
+        }
+
+        const VG_Vec3 grad = delta / dist;
+        const VG_Real constraint = dist - c.m_rest_length_m;
+        const VG_Real alpha_tilde = c.m_compliance * inv_h2;
+        const VG_Real delta_lambda = (-constraint - alpha_tilde * c.m_lambda) / (w_sum + alpha_tilde);
+
+        c.m_lambda += delta_lambda;
+
+        const VG_Vec3 correction = delta_lambda * grad;
+        x_a += w_a * correction;
+        x_b -= w_b * correction;
+    }
+}
+
+void VG_XpbdSolver::solveVolumeConstraints(VG_ParticleSystem& particles, VG_Real h_sec) {
+    const VG_Real inv_h2 = 1.0f / (h_sec * h_sec);
+
+    for (VG_VolumeConstraint& c : m_volume_constraints) {
+        const VG_Real w_a = particles.m_inv_masses[c.m_idx_a];
+        const VG_Real w_b = particles.m_inv_masses[c.m_idx_b];
+        const VG_Real w_c = particles.m_inv_masses[c.m_idx_c];
+        const VG_Real w_d = particles.m_inv_masses[c.m_idx_d];
+
+        VG_Vec3& x_a = particles.m_positions[c.m_idx_a];
+        VG_Vec3& x_b = particles.m_positions[c.m_idx_b];
+        VG_Vec3& x_c = particles.m_positions[c.m_idx_c];
+        VG_Vec3& x_d = particles.m_positions[c.m_idx_d];
+
+        const VG_Vec3 e1 = x_b - x_a;
+        const VG_Vec3 e2 = x_c - x_a;
+        const VG_Vec3 e3 = x_d - x_a;
+
+        const VG_Vec3 grad_b = glm::cross(e2, e3) / 6.0f;
+        const VG_Vec3 grad_c = glm::cross(e3, e1) / 6.0f;
+        const VG_Vec3 grad_d = glm::cross(e1, e2) / 6.0f;
+        const VG_Vec3 grad_a = -(grad_b + grad_c + grad_d);
+
+        const VG_Real w_grad_sum =
+            w_a * glm::dot(grad_a, grad_a) +
+            w_b * glm::dot(grad_b, grad_b) +
+            w_c * glm::dot(grad_c, grad_c) +
+            w_d * glm::dot(grad_d, grad_d);
+
+        const VG_Real alpha_tilde = c.m_compliance * inv_h2;
+        const VG_Real denom = w_grad_sum + alpha_tilde;
+        if (denom <= 1e-8f) {
+            continue;
+        }
+
+        const VG_Real volume_m3 = glm::dot(glm::cross(e1, e2), e3) / 6.0f;
+        const VG_Real constraint = volume_m3 - c.m_rest_volume_m3;
+        const VG_Real delta_lambda = (-constraint - alpha_tilde * c.m_lambda) / denom;
+
+        c.m_lambda += delta_lambda;
+
+        x_a += (w_a * delta_lambda) * grad_a;
+        x_b += (w_b * delta_lambda) * grad_b;
+        x_c += (w_c * delta_lambda) * grad_c;
+        x_d += (w_d * delta_lambda) * grad_d;
+    }
+}
+
+void VG_XpbdSolver::solveSphereCollisions(VG_ParticleSystem& particles) {
+    const VG_Size count = particles.size();
+    const VG_Real min_dist = m_particle_radius_m * 2.0f;
+    const VG_Real min_dist_sq = min_dist * min_dist;
+
+    m_spatial_grid.build(particles.m_positions);
+
+    for (VG_Size i = 0; i < count; ++i) {
+        const VG_Real w_i = particles.m_inv_masses[i];
+        const VG_Vec3 p_i = particles.m_positions[i];
+        const VG_SignedIndex cx = m_spatial_grid.toCellCoord(p_i.x);
+        const VG_SignedIndex cy = m_spatial_grid.toCellCoord(p_i.y);
+        const VG_SignedIndex cz = m_spatial_grid.toCellCoord(p_i.z);
+
+        for (VG_SignedIndex dz = -1; dz <= 1; ++dz) {
+            for (VG_SignedIndex dy = -1; dy <= 1; ++dy) {
+                for (VG_SignedIndex dx = -1; dx <= 1; ++dx) {
+                    m_spatial_grid.forEachInCell(cx + dx, cy + dy, cz + dz, [&](VG_Index j) {
+                        if (j <= i) {
+                            return;
+                        }
+
+                        const VG_Real w_j = particles.m_inv_masses[j];
+                        const VG_Real w_sum = w_i + w_j;
+                        if (w_sum <= 0.0f) {
+                            return;
+                        }
+
+                        VG_Vec3& x_i = particles.m_positions[i];
+                        VG_Vec3& x_j = particles.m_positions[j];
+                        const VG_Vec3 diff = x_j - x_i;
+                        const VG_Real dist_sq = glm::dot(diff, diff);
+
+                        if (dist_sq >= min_dist_sq || dist_sq <= 1e-12f) {
+                            return;
+                        }
+
+                        const VG_Real dist = std::sqrt(dist_sq);
+                        const VG_Vec3 normal = diff / dist;
+                        const VG_Real penetration = min_dist - dist;
+                        const VG_Vec3 corr = (penetration / w_sum) * normal;
+
+                        x_i -= w_i * corr;
+                        x_j += w_j * corr;
+
+                        // Fricción tangencial básica usando desplazamiento del substep
+                        const VG_Vec3 rel_disp =
+                            (x_j - particles.m_prev_positions[j]) -
+                            (x_i - particles.m_prev_positions[i]);
+                        const VG_Vec3 tang = rel_disp - glm::dot(rel_disp, normal) * normal;
+                        const VG_Vec3 fric = (m_collision_friction / w_sum) * tang;
+
+                        x_i += w_i * fric;
+                        x_j -= w_j * fric;
+                    });
+                }
+            }
+        }
+    }
+}
+
+void VG_XpbdSolver::solveVertexTriangleCollisions(VG_ParticleSystem& particles) {
+    if (m_surface_triangles.empty()) {
+        return;
+    }
+
+    const VG_Size count = particles.size();
+    const VG_Real contact_dist = m_particle_radius_m;
+
+    for (const VG_SurfaceTriangle& tri : m_surface_triangles) {
+        const VG_Real w_a = particles.m_inv_masses[tri.m_idx_a];
+        const VG_Real w_b = particles.m_inv_masses[tri.m_idx_b];
+        const VG_Real w_c = particles.m_inv_masses[tri.m_idx_c];
+
+        for (VG_Size p_idx = 0; p_idx < count; ++p_idx) {
+            if (p_idx < m_particle_body_ids.size() &&
+                m_particle_body_ids[p_idx] == tri.m_body_id) {
+                continue;
+            }
+            if (p_idx == tri.m_idx_a || p_idx == tri.m_idx_b || p_idx == tri.m_idx_c) {
+                continue;
+            }
+
+            const VG_Real w_p = particles.m_inv_masses[p_idx];
+            if (w_p <= 0.0f && w_a <= 0.0f && w_b <= 0.0f && w_c <= 0.0f) {
+                continue;
+            }
+
+            const VG_Vec3& a = particles.m_positions[tri.m_idx_a];
+            const VG_Vec3& b = particles.m_positions[tri.m_idx_b];
+            const VG_Vec3& c = particles.m_positions[tri.m_idx_c];
+            const VG_Vec3& p = particles.m_positions[p_idx];
+
+            // Punto más cercano en el triángulo ABC al punto P (con coordenadas baricéntricas)
+            const VG_Vec3 ab = b - a;
+            const VG_Vec3 ac = c - a;
+            const VG_Vec3 ap = p - a;
+
+            const VG_Real d1 = glm::dot(ab, ap);
+            const VG_Real d2 = glm::dot(ac, ap);
+            VG_Real u = 0.0f;
+            VG_Real v = 0.0f;
+            VG_Real w = 0.0f;
+
+            if (d1 <= 0.0f && d2 <= 0.0f) {
+                u = 1.0f;
+            } else {
+                const VG_Vec3 bp = p - b;
+                const VG_Real d3 = glm::dot(ab, bp);
+                const VG_Real d4 = glm::dot(ac, bp);
+                if (d3 >= 0.0f && d4 <= d3) {
+                    v = 1.0f;
+                } else {
+                    const VG_Real vc = d1 * d4 - d3 * d2;
+                    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+                        v = d1 / (d1 - d3);
+                        u = 1.0f - v;
+                    } else {
+                        const VG_Vec3 cp = p - c;
+                        const VG_Real d5 = glm::dot(ab, cp);
+                        const VG_Real d6 = glm::dot(ac, cp);
+                        if (d6 >= 0.0f && d5 <= d6) {
+                            w = 1.0f;
+                        } else {
+                            const VG_Real vb = d5 * d2 - d1 * d6;
+                            if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+                                w = d2 / (d2 - d6);
+                                u = 1.0f - w;
+                            } else {
+                                const VG_Real va = d3 * d6 - d5 * d4;
+                                if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+                                    w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                                    v = 1.0f - w;
+                                } else {
+                                    const VG_Real denom = 1.0f / (va + vb + vc);
+                                    v = vb * denom;
+                                    w = vc * denom;
+                                    u = 1.0f - v - w;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const VG_Vec3 closest = u * a + v * b + w * c;
+            const VG_Vec3 diff = p - closest;
+            const VG_Real dist_sq = glm::dot(diff, diff);
+            if (dist_sq >= contact_dist * contact_dist || dist_sq <= 1e-12f) {
+                continue;
+            }
+
+            const VG_Real dist = std::sqrt(dist_sq);
+            const VG_Vec3 normal = diff / dist;
+            const VG_Real penetration = contact_dist - dist;
+
+            const VG_Real w_sum =
+                w_p + (w_a * u * u) + (w_b * v * v) + (w_c * w * w);
+            if (w_sum <= 1e-8f) {
+                continue;
+            }
+
+            const VG_Real scale = penetration / w_sum;
+            const VG_Vec3 corr = scale * normal;
+
+            particles.m_positions[p_idx] += w_p * corr;
+            particles.m_positions[tri.m_idx_a] -= (w_a * u) * corr;
+            particles.m_positions[tri.m_idx_b] -= (w_b * v) * corr;
+            particles.m_positions[tri.m_idx_c] -= (w_c * w) * corr;
+        }
+    }
+}
+
+void VG_XpbdSolver::solveGroundCollisions(VG_ParticleSystem& particles) {
+    const VG_Size count = particles.size();
+    for (VG_Size i = 0; i < count; ++i) {
+        if (particles.m_inv_masses[i] <= 0.0f) {
+            continue;
+        }
+
+        VG_Vec3& pos = particles.m_positions[i];
+        if (pos.y < m_ground_y_m) {
+            pos.y = m_ground_y_m;
+
+            // Fricción por partícula en el plano XZ
+            const VG_Real friction = particles.m_frictions[i];
+            VG_Vec3& prev = particles.m_prev_positions[i];
+            const VG_Real dx = pos.x - prev.x;
+            const VG_Real dz = pos.z - prev.z;
+            pos.x = prev.x + dx * (1.0f - friction);
+            pos.z = prev.z + dz * (1.0f - friction);
+        }
+    }
+}
+
+} // namespace vg

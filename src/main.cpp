@@ -1,38 +1,185 @@
+#include "vg/vg_particle_system.hpp"
 #include "vg/vg_types.hpp"
+#include "vg/vg_xpbd_solver.hpp"
 
 #include <raylib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+
+namespace {
+
+inline Vector3 toRaylib(const vg::VG_Vec3& v) {
+    return Vector3{v.x, v.y, v.z};
+}
+
+inline Color stressToColor(
+    const vg::VG_DistanceConstraint& c,
+    const vg::VG_ParticleSystem& particles
+) {
+    // Mapeo por deformación relativa (strain = |dist - rest| / rest):
+    // verde (reposo) -> amarillo -> rojo (estrés/deformación alta)
+    if (c.m_rest_length_m <= 1e-6f) {
+        return Color{60, 220, 100, 255};
+    }
+    const vg::VG_Real dist = glm::length(
+        particles.m_positions[c.m_idx_a] - particles.m_positions[c.m_idx_b]
+    );
+    const vg::VG_Real strain = std::abs(dist - c.m_rest_length_m) / c.m_rest_length_m;
+    const vg::VG_Real t = std::clamp(strain * 12.0f, 0.0f, 1.0f);
+    const unsigned char r = static_cast<unsigned char>(60.0f + 195.0f * t);
+    const unsigned char g = static_cast<unsigned char>(220.0f - 180.0f * t);
+    const unsigned char b = static_cast<unsigned char>(100.0f - 70.0f * t);
+    return Color{r, g, b, 255};
+}
+
+void buildScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
+    particles.clear();
+    solver.clearConstraints();
+
+    // 1. Cadena colgante (5 partículas, nodo superior fijo)
+    const vg::VG_Vec3 chain_origin{-1.5f, 3.0f, 0.0f};
+    const vg::VG_Real link_len_m = 0.55f;
+    vg::VG_Index prev_idx = particles.addParticle(chain_origin, 0.0f);
+
+    for (vg::VG_Index i = 1; i < 5; ++i) {
+        const vg::VG_Vec3 pos{
+            chain_origin.x + static_cast<vg::VG_Real>(i) * link_len_m,
+            chain_origin.y,
+            chain_origin.z
+        };
+        const vg::VG_Index idx = particles.addParticle(pos, 1.0f);
+        solver.addDistanceConstraint(particles, prev_idx, idx, 0.0001f);
+        prev_idx = idx;
+    }
+
+    // 2. Dos cubos deformables (tetraédricos) con caras triangulares para colisión vértice-triángulo
+    auto addSoftCube = [&](const vg::VG_Vec3& origin, vg::VG_Real size_m, vg::VG_Index body_id) {
+        const vg::VG_Index base = static_cast<vg::VG_Index>(particles.size());
+        for (int z = 0; z < 2; ++z) {
+            for (int y = 0; y < 2; ++y) {
+                for (int x = 0; x < 2; ++x) {
+                    const vg::VG_Index idx = particles.addParticle(
+                        origin + vg::VG_Vec3(x * size_m, y * size_m, z * size_m),
+                        1.0f,
+                        vg::VG_Vec3(0.0f),
+                        0.03f
+                    );
+                    solver.setParticleBodyId(idx, body_id);
+                }
+            }
+        }
+
+        constexpr vg::VG_Real cube_compliance = 0.0008f;
+        for (vg::VG_Index i = 0; i < 8; ++i) {
+            for (vg::VG_Index j = i + 1; j < 8; ++j) {
+                solver.addDistanceConstraint(particles, base + i, base + j, cube_compliance);
+            }
+        }
+
+        constexpr vg::VG_Real volume_compliance = 0.00005f;
+        const vg::VG_Index tets[5][4] = {
+            {0, 1, 2, 4},
+            {3, 1, 4, 2},
+            {5, 1, 4, 7},
+            {6, 2, 4, 7},
+            {7, 1, 2, 4}
+        };
+        for (const auto& t : tets) {
+            solver.addVolumeConstraint(
+                particles,
+                base + t[0],
+                base + t[1],
+                base + t[2],
+                base + t[3],
+                volume_compliance
+            );
+        }
+
+        // 12 triángulos de superficie del cubo (índices locales: x + 2*y + 4*z)
+        const vg::VG_Index tris[12][3] = {
+            // Cara trasera (z = 0)
+            {0, 2, 1}, {1, 2, 3},
+            // Cara frontal (z = 1)
+            {4, 5, 6}, {5, 7, 6},
+            // Cara inferior (y = 0)
+            {0, 1, 4}, {1, 5, 4},
+            // Cara superior (y = 1)
+            {2, 6, 3}, {3, 6, 7},
+            // Cara izquierda (x = 0)
+            {0, 4, 2}, {2, 4, 6},
+            // Cara derecha (x = 1)
+            {1, 3, 5}, {3, 7, 5}
+        };
+        for (const auto& tr : tris) {
+            solver.addSurfaceTriangle(base + tr[0], base + tr[1], base + tr[2], body_id);
+        }
+    };
+
+    addSoftCube({1.0f, 1.0f, -0.5f}, 0.9f, 1);
+    addSoftCube({1.25f, 2.8f, -0.4f}, 0.85f, 2);
+
+    // 3. Pila de 6 esferas libres con leve desfase en X y Z para dispersarse en todo el plano
+    const vg::VG_Real offsets_x[6] = {0.0f, 0.04f, -0.05f, 0.06f, -0.03f, 0.02f};
+    const vg::VG_Real offsets_z[6] = {0.0f, 0.03f, -0.04f, -0.02f, 0.05f, -0.03f};
+    for (vg::VG_Index i = 0; i < 6; ++i) {
+        const vg::VG_Index idx = particles.addParticle(
+            vg::VG_Vec3(
+                -0.35f + offsets_x[i],
+                0.6f + static_cast<vg::VG_Real>(i) * 0.24f,
+                0.6f + offsets_z[i]
+            ),
+            1.0f,
+            vg::VG_Vec3(0.0f),
+            0.002f
+        );
+        solver.setParticleBodyId(idx, 10 + i);
+    }
+}
+
+} // namespace
 
 int main() {
     constexpr int32_t window_width = 1280;
     constexpr int32_t window_height = 720;
 
-    InitWindow(window_width, window_height, "motorvg — Sandbox (Hito 0)");
+    InitWindow(window_width, window_height, "motorvg — Sandbox (Hito 1: XPBD)");
     SetTargetFPS(120);
 
     Camera3D camera{};
-    camera.position = {4.0f, 3.0f, 6.0f};
-    camera.target = {0.0f, 0.5f, 0.0f};
+    camera.position = {4.5f, 3.2f, 6.5f};
+    camera.target = {0.0f, 1.2f, 0.0f};
     camera.up = {0.0f, 1.0f, 0.0f};
     camera.fovy = 45.0f;
     camera.projection = CAMERA_PERSPECTIVE;
 
+    vg::VG_ParticleSystem particles;
+    particles.reserve(64);
+
+    vg::VG_XpbdSolver solver;
+    solver.initBroadphase(64);
+    solver.reserveConstraints(256);
+    buildScene(particles, solver);
+
     const vg::VG_Real fixed_dt_sec = vg::VG_DEFAULT_FIXED_DT_SEC;
     const vg::VG_Index substeps = vg::VG_DEFAULT_SUBSTEPS;
-    const vg::VG_Real substep_dt_sec = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
 
     vg::VG_Real accumulator_sec = 0.0f;
     uint64_t physics_steps = 0;
 
     while (!WindowShouldClose()) {
+        if (IsKeyPressed(KEY_R)) {
+            buildScene(particles, solver);
+            physics_steps = 0;
+        }
+
         // Clamp para evitar spiral of death al depurar o mover la ventana
         const vg::VG_Real frame_dt_sec = std::min(GetFrameTime(), 0.25f);
         accumulator_sec += frame_dt_sec;
 
         while (accumulator_sec >= fixed_dt_sec) {
-            // Hito 1: aquí irá world.step(fixed_dt_sec, substeps)
+            solver.step(particles, fixed_dt_sec, substeps);
             accumulator_sec -= fixed_dt_sec;
             ++physics_steps;
         }
@@ -41,20 +188,33 @@ int main() {
         ClearBackground({24, 26, 32, 255});
 
         BeginMode3D(camera);
-        DrawGrid(10, 1.0f);
+        DrawGrid(12, 1.0f);
         DrawLine3D({0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, RED);
         DrawLine3D({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, GREEN);
         DrawLine3D({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, BLUE);
+
+        // Dibujar restricciones de distancia con mapa de calor de tensión (verde -> rojo)
+        for (const vg::VG_DistanceConstraint& c : solver.m_distance_constraints) {
+            const Vector3 a = toRaylib(particles.m_positions[c.m_idx_a]);
+            const Vector3 b = toRaylib(particles.m_positions[c.m_idx_b]);
+            DrawLine3D(a, b, stressToColor(c, particles));
+        }
+
+        // Dibujar nodos/partículas
+        for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+            const Color color = (particles.m_inv_masses[i] <= 0.0f) ? ORANGE : SKYBLUE;
+            DrawSphere(toRaylib(particles.m_positions[i]), solver.m_particle_radius_m, color);
+        }
         EndMode3D();
 
         char hud[256];
         std::snprintf(
             hud,
             sizeof(hud),
-            "Hito 0 | Fixed dt: %.4f s | Substeps: %u (h = %.5f s) | Steps: %llu",
-            fixed_dt_sec,
-            substeps,
-            substep_dt_sec,
+            "Hito 3 | Particulas: %zu | Dist: %zu | Vol: %zu | Steps: %llu | [R] Reiniciar",
+            particles.size(),
+            solver.m_distance_constraints.size(),
+            solver.m_volume_constraints.size(),
             static_cast<unsigned long long>(physics_steps)
         );
         DrawText(hud, 16, 16, 18, RAYWHITE);
