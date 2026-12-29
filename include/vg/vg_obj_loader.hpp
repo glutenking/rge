@@ -92,12 +92,24 @@ inline void vg_addObjToSolver(
     VG_Real compliance = 0.0008f,
     VG_Index body_id = 1,
     VG_Real inv_mass = 1.0f,
-    VG_Real friction = 0.02f
+    VG_Real friction = 0.02f,
+    bool add_volume_constraints = true,
+    VG_Real volume_compliance = 0.0001f
 ) {
     const VG_Index base = static_cast<VG_Index>(particles.size());
+    VG_Vec3 centroid(0.0f);
     for (const VG_Vec3& v : mesh.m_vertices) {
-        const VG_Index idx = particles.addParticle(offset + v * scale, inv_mass, VG_Vec3(0.0f), friction);
+        const VG_Vec3 world_pos = offset + v * scale;
+        centroid += world_pos;
+        const VG_Index idx = particles.addParticle(world_pos, inv_mass, VG_Vec3(0.0f), friction);
         solver.setParticleBodyId(idx, body_id);
+    }
+
+    VG_Index center_idx = 0;
+    if (add_volume_constraints && !mesh.m_vertices.empty()) {
+        centroid /= static_cast<VG_Real>(mesh.m_vertices.size());
+        center_idx = particles.addParticle(centroid, inv_mass, VG_Vec3(0.0f), friction);
+        solver.setParticleBodyId(center_idx, body_id);
     }
 
     std::unordered_set<uint64_t> unique_edges;
@@ -122,6 +134,17 @@ inline void vg_addObjToSolver(
         addEdge(c, a);
 
         solver.addSurfaceTriangle(base + a, base + b, base + c, body_id);
+
+        if (add_volume_constraints) {
+            solver.addVolumeConstraint(
+                particles,
+                center_idx,
+                base + a,
+                base + b,
+                base + c,
+                volume_compliance
+            );
+        }
     }
 }
 
