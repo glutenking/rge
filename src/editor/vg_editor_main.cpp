@@ -10,8 +10,11 @@
 #include "debug_renderer/vg_capture_recorder.hpp"
 #include "debug_renderer/vg_debug_renderer.hpp"
 
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <ImGuizmo.h>
 #include <raylib.h>
 #include <rlImGui.h>
 
@@ -238,6 +241,7 @@ int main() {
 
     bool is_playing = true;
     bool dock_initialized = false;
+    ImGuizmo::OPERATION gizmo_op = ImGuizmo::TRANSLATE;
     vg::VG_Real accumulator_sec = 0.0f;
     const vg::VG_Real fixed_dt_sec = vg::VG_DEFAULT_FIXED_DT_SEC;
     const vg::VG_Index substeps = vg::VG_DEFAULT_SUBSTEPS;
@@ -276,10 +280,22 @@ int main() {
             if (IsKeyPressed(KEY_SPACE)) {
                 is_playing = !is_playing;
             }
-            if (IsKeyPressed(KEY_R)) {
-                resetGrab();
-                buildInitialEditorScene(scene, particles, solver, rigid_bodies);
-                physics_steps = 0;
+            if (!IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
+                if (IsKeyPressed(KEY_W)) {
+                    gizmo_op = ImGuizmo::TRANSLATE;
+                }
+                if (IsKeyPressed(KEY_E)) {
+                    gizmo_op = ImGuizmo::ROTATE;
+                }
+                if (IsKeyPressed(KEY_R)) {
+                    if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) {
+                        resetGrab();
+                        buildInitialEditorScene(scene, particles, solver, rigid_bodies);
+                        physics_steps = 0;
+                    } else {
+                        gizmo_op = ImGuizmo::SCALE;
+                    }
+                }
             }
         }
 
@@ -328,11 +344,42 @@ int main() {
         vg::vg_drawDistanceConstraints(particles, solver);
         vg::vg_drawParticles(particles, solver, false);
 
-        // Resaltar entidad seleccionada en el Viewport
+        // Resaltar entidad seleccionada de forma discreta (caja wireframe ajustada en lugar de esfera gigante)
         if (const vg::VG_Entity* sel = scene.findEntity(scene.m_selected_id)) {
-            const vg::VG_Vec3 pos = scene.getEntityPosition(*sel, particles, rigid_bodies);
-            const vg::VG_Real r = glm::length(sel->m_initial_half_extents) * 1.15f;
-            DrawSphereWires(vg::vg_toRaylib(pos), r, 10, 10, YELLOW);
+            const Color sel_col{255, 220, 90, 175};
+            if (sel->m_rigid_index >= 0 && static_cast<vg::VG_Size>(sel->m_rigid_index) < rigid_bodies.size()) {
+                const vg::VG_Size r_idx = static_cast<vg::VG_Size>(sel->m_rigid_index);
+                const vg::VG_Vec3 he = rigid_bodies.m_half_extents[r_idx] + vg::VG_Vec3(0.02f);
+                const vg::VG_Vec3 lc[8] = {
+                    {-he.x, -he.y, -he.z}, { he.x, -he.y, -he.z},
+                    {-he.x,  he.y, -he.z}, { he.x,  he.y, -he.z},
+                    {-he.x, -he.y,  he.z}, { he.x, -he.y,  he.z},
+                    {-he.x,  he.y,  he.z}, { he.x,  he.y,  he.z}
+                };
+                constexpr int box_edges[12][2] = {
+                    {0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7}
+                };
+                Vector3 wc[8];
+                for (int c = 0; c < 8; ++c) {
+                    wc[c] = vg::vg_toRaylib(rigid_bodies.m_positions[r_idx] + rigid_bodies.m_orientations[r_idx] * lc[c]);
+                }
+                for (const auto& ed : box_edges) {
+                    DrawLine3D(wc[ed[0]], wc[ed[1]], sel_col);
+                }
+            } else if (sel->m_particle_count > 0 && (sel->m_particle_begin + sel->m_particle_count) <= particles.size()) {
+                vg::VG_Vec3 mn = particles.m_positions[sel->m_particle_begin];
+                vg::VG_Vec3 mx = mn;
+                for (vg::VG_Index i = 1; i < sel->m_particle_count; ++i) {
+                    const vg::VG_Vec3 p = particles.m_positions[sel->m_particle_begin + i];
+                    mn = glm::min(mn, p);
+                    mx = glm::max(mx, p);
+                }
+                mn -= vg::VG_Vec3(0.05f);
+                mx += vg::VG_Vec3(0.05f);
+                const vg::VG_Vec3 center = 0.5f * (mn + mx);
+                const vg::VG_Vec3 size = mx - mn;
+                DrawCubeWiresV(vg::vg_toRaylib(center), vg::vg_toRaylib(size), sel_col);
+            }
         }
         if (grabbed_part_idx >= 0 && static_cast<vg::VG_Size>(grabbed_part_idx) < particles.size()) {
             const Vector3 gp = vg::vg_toRaylib(particles.m_positions[static_cast<vg::VG_Size>(grabbed_part_idx)]);
@@ -345,6 +392,7 @@ int main() {
         ClearBackground({18, 20, 24, 255});
 
         rlImGuiBegin();
+        ImGuizmo::BeginFrame();
 
         // Barra superior estilo Unity
         if (ImGui::BeginMainMenuBar()) {
@@ -399,6 +447,16 @@ int main() {
             }
             if (ImGui::Button("Captura [F10]")) {
                 trigger_single_shot = true;
+            }
+            ImGui::Separator();
+            if (ImGui::SmallButton(gizmo_op == ImGuizmo::TRANSLATE ? "[Move W]" : "Move W")) {
+                gizmo_op = ImGuizmo::TRANSLATE;
+            }
+            if (ImGui::SmallButton(gizmo_op == ImGuizmo::ROTATE ? "[Rot E]" : "Rot E")) {
+                gizmo_op = ImGuizmo::ROTATE;
+            }
+            if (ImGui::SmallButton(gizmo_op == ImGuizmo::SCALE ? "[Scale R]" : "Scale R")) {
+                gizmo_op = ImGuizmo::SCALE;
             }
             if (capture_recorder.isRecording()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "  [REC]");
@@ -846,6 +904,116 @@ int main() {
             vp_screen_size = avail;
             rlImGuiImageRenderTextureFit(&viewport_rt, true);
 
+            // Gizmo 3D (ImGuizmo) sobre la entidad seleccionada
+            bool gizmo_blocking = false;
+            if (vg::VG_Entity* sel = scene.findEntity(scene.m_selected_id)) {
+                const bool is_rigid = (sel->m_rigid_index >= 0 && static_cast<vg::VG_Size>(sel->m_rigid_index) < rigid_bodies.size());
+                const bool is_soft = (sel->m_particle_count > 0 && (sel->m_particle_begin + sel->m_particle_count) <= particles.size());
+
+                if (is_rigid || is_soft) {
+                    const float aspect = std::max(0.01f, vp_screen_size.x / std::max(1.0f, vp_screen_size.y));
+                    const glm::mat4 view = glm::lookAt(
+                        vg::VG_Vec3(camera.position.x, camera.position.y, camera.position.z),
+                        vg::VG_Vec3(camera.target.x, camera.target.y, camera.target.z),
+                        vg::VG_Vec3(camera.up.x, camera.up.y, camera.up.z)
+                    );
+                    const glm::mat4 proj = glm::perspective(glm::radians(camera.fovy), aspect, 0.05f, 200.0f);
+
+                    vg::VG_Vec3 pos = scene.getEntityPosition(*sel, particles, rigid_bodies);
+                    vg::VG_Quat rot(1.0f, 0.0f, 0.0f, 0.0f);
+                    vg::VG_Vec3 scale(1.0f);
+                    if (is_rigid) {
+                        const vg::VG_Size r_idx = static_cast<vg::VG_Size>(sel->m_rigid_index);
+                        rot = rigid_bodies.m_orientations[r_idx];
+                        scale = rigid_bodies.m_half_extents[r_idx] * 2.0f;
+                    }
+
+                    glm::mat4 model = glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(rot) * glm::scale(glm::mat4(1.0f), scale);
+                    glm::mat4 delta_mat(1.0f);
+
+                    ImGuizmo::SetOrthographic(false);
+                    ImGuizmo::SetDrawlist();
+                    ImGuizmo::SetRect(vp_screen_pos.x, vp_screen_pos.y, vp_screen_size.x, vp_screen_size.y);
+
+                    if (ImGuizmo::Manipulate(
+                            glm::value_ptr(view),
+                            glm::value_ptr(proj),
+                            gizmo_op,
+                            ImGuizmo::LOCAL,
+                            glm::value_ptr(model),
+                            glm::value_ptr(delta_mat)
+                        )) {
+                        vg::VG_Vec3 new_pos(model[3]);
+                        vg::VG_Vec3 col0(model[0]), col1(model[1]), col2(model[2]);
+                        const vg::VG_Vec3 new_scale(
+                            std::max(0.05f, glm::length(col0)),
+                            std::max(0.05f, glm::length(col1)),
+                            std::max(0.05f, glm::length(col2))
+                        );
+                        glm::mat3 rot_m(col0 / new_scale.x, col1 / new_scale.y, col2 / new_scale.z);
+                        const vg::VG_Quat new_rot = glm::normalize(glm::quat_cast(rot_m));
+
+                        if (is_rigid) {
+                            const vg::VG_Size r_idx = static_cast<vg::VG_Size>(sel->m_rigid_index);
+                            rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(r_idx));
+                            rigid_bodies.m_positions[r_idx] = new_pos;
+                            rigid_bodies.m_prev_positions[r_idx] = new_pos;
+                            rigid_bodies.m_orientations[r_idx] = new_rot;
+                            rigid_bodies.m_prev_orientations[r_idx] = new_rot;
+                            rigid_bodies.m_linear_velocities[r_idx] = vg::VG_Vec3(0.0f);
+                            rigid_bodies.m_angular_velocities[r_idx] = vg::VG_Vec3(0.0f);
+                            if (gizmo_op == ImGuizmo::SCALE) {
+                                rigid_bodies.m_half_extents[r_idx] = new_scale * 0.5f;
+                                sel->m_initial_half_extents = new_scale * 0.5f;
+                            }
+                        } else if (is_soft) {
+                            // Usar delta_mat evita la explosión exponencial al rotar/escalar soft-bodies frame a frame
+                            const vg::VG_Vec3 d_pos = new_pos - pos;
+                            const vg::VG_Vec3 dc0(delta_mat[0]), dc1(delta_mat[1]), dc2(delta_mat[2]);
+                            const vg::VG_Vec3 d_scale(
+                                std::clamp(glm::length(dc0), 0.90f, 1.10f),
+                                std::clamp(glm::length(dc1), 0.90f, 1.10f),
+                                std::clamp(glm::length(dc2), 0.90f, 1.10f)
+                            );
+                            const glm::mat3 d_rot_m(dc0 / glm::length(dc0), dc1 / glm::length(dc1), dc2 / glm::length(dc2));
+                            const vg::VG_Quat d_rot = glm::normalize(glm::quat_cast(d_rot_m));
+
+                            for (vg::VG_Index i = 0; i < sel->m_particle_count; ++i) {
+                                const vg::VG_Size p_idx = sel->m_particle_begin + i;
+                                if (gizmo_op == ImGuizmo::TRANSLATE) {
+                                    particles.m_positions[p_idx] += d_pos;
+                                } else if (gizmo_op == ImGuizmo::ROTATE) {
+                                    const vg::VG_Vec3 rel = particles.m_positions[p_idx] - pos;
+                                    particles.m_positions[p_idx] = pos + d_rot * rel;
+                                } else if (gizmo_op == ImGuizmo::SCALE) {
+                                    const vg::VG_Vec3 rel = particles.m_positions[p_idx] - pos;
+                                    particles.m_positions[p_idx] = pos + rel * d_scale;
+                                }
+                                particles.m_prev_positions[p_idx] = particles.m_positions[p_idx];
+                                particles.m_velocities[p_idx] = vg::VG_Vec3(0.0f);
+                            }
+
+                            if (gizmo_op == ImGuizmo::SCALE) {
+                                // Recalcular rest_length y rest_volume tras escalar para no inyectar energía elástica
+                                for (vg::VG_Index i = 0; i < sel->m_dist_count; ++i) {
+                                    vg::VG_DistanceConstraint& c = solver.m_distance_constraints[sel->m_dist_begin + i];
+                                    c.m_rest_length_m = glm::length(particles.m_positions[c.m_idx_a] - particles.m_positions[c.m_idx_b]);
+                                }
+                                for (vg::VG_Index i = 0; i < sel->m_vol_count; ++i) {
+                                    vg::VG_VolumeConstraint& c = solver.m_volume_constraints[sel->m_vol_begin + i];
+                                    const vg::VG_Vec3 e1 = particles.m_positions[c.m_idx_b] - particles.m_positions[c.m_idx_a];
+                                    const vg::VG_Vec3 e2 = particles.m_positions[c.m_idx_c] - particles.m_positions[c.m_idx_a];
+                                    const vg::VG_Vec3 e3 = particles.m_positions[c.m_idx_d] - particles.m_positions[c.m_idx_a];
+                                    c.m_rest_volume_m3 = glm::dot(glm::cross(e1, e2), e3) / 6.0f;
+                                }
+                            }
+                        }
+                    }
+
+                    gizmo_blocking = ImGuizmo::IsOver() || ImGuizmo::IsUsing();
+                }
+            }
+
             if (ImGui::IsWindowHovered() || grabbed_rigid_idx >= 0 || grabbed_part_idx >= 0) {
                 const Vector2 mp = GetMousePosition();
                 const Vector2 local_mp{
@@ -856,11 +1024,13 @@ int main() {
                 const vg::VG_Vec3 ray_origin{ray.position.x, ray.position.y, ray.position.z};
                 const vg::VG_Vec3 ray_dir = glm::normalize(vg::VG_Vec3{ray.direction.x, ray.direction.y, ray.direction.z});
 
-                // 1. Clic izquierdo: seleccionar y agarrar caja rígida OBB o partícula/vértice soft-body
-                if (ImGui::IsWindowHovered() && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                // 1. Clic izquierdo: seleccionar entidad o deseleccionar si clicas en vacío
+                if (!gizmo_blocking && ImGui::IsWindowHovered() && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                     vg::VG_Index hit_id = vg::VG_INVALID_ENTITY_ID;
                     if (raycastViewportEntities(scene, particles, rigid_bodies, ray, hit_id)) {
                         scene.m_selected_id = hit_id;
+                    } else {
+                        scene.m_selected_id = vg::VG_INVALID_ENTITY_ID;
                     }
 
                     // Intentar agarrar caja rígida pickable
