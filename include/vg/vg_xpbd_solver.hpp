@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vg/vg_job_system.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_spatial_hash_grid.hpp"
 #include "vg/vg_types.hpp"
@@ -45,6 +46,7 @@ public:
     VG_Real m_last_step_ms = 0.0f;
 
     VG_SpatialHashGrid m_spatial_grid;
+    VG_JobSystem m_job_system;
 
     std::vector<VG_DistanceConstraint> m_distance_constraints;
     std::vector<VG_VolumeConstraint> m_volume_constraints;
