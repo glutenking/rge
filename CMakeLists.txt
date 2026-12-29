@@ -52,3 +52,12 @@ add_executable(vg_sandbox
 
 target_compile_options(vg_sandbox PRIVATE ${VG_COMPILE_OPTIONS})
 target_link_libraries(vg_sandbox PRIVATE vg_engine raylib)
+
+# 3. Tests unitarios headless (sin Raylib ni ventana)
+enable_testing()
+add_executable(vg_unit_tests
+    tests/vg_unit_tests.cpp
+)
+target_compile_options(vg_unit_tests PRIVATE ${VG_COMPILE_OPTIONS})
+target_link_libraries(vg_unit_tests PRIVATE vg_engine)
+add_test(NAME vg_unit_tests COMMAND vg_unit_tests)
