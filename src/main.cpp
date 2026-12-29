@@ -226,6 +226,21 @@ int main() {
     vg::VG_Real grabbed_depth_m = 0.0f;
     vg::VG_Vec3 grabbed_prev_pos{0.0f};
 
+    // Ajuste en vivo de parámetros de material
+    vg::VG_Real mat_dist_compliance = 0.0008f;
+    vg::VG_Real mat_vol_compliance = 0.00005f;
+    int selected_param = 0; // 0 = dist_comp, 1 = vol_comp, 2 = damping, 3 = col_friction
+    const char* active_preset = "Goma";
+
+    auto applyMaterialToSolver = [&]() {
+        for (vg::VG_DistanceConstraint& c : solver.m_distance_constraints) {
+            c.m_compliance = mat_dist_compliance;
+        }
+        for (vg::VG_VolumeConstraint& c : solver.m_volume_constraints) {
+            c.m_compliance = mat_vol_compliance;
+        }
+    };
+
     while (!WindowShouldClose()) {
         if (IsKeyPressed(KEY_ONE)) {
             grabbed_idx = -1;
@@ -259,6 +274,50 @@ int main() {
         }
         if (IsKeyPressed(KEY_C)) {
             solver.m_enable_sphere_collisions = !solver.m_enable_sphere_collisions;
+        }
+        // Presets de material (F1 = Gelatina, F2 = Goma, F3 = Rigido)
+        if (IsKeyPressed(KEY_F1)) {
+            mat_dist_compliance = 0.0020f;
+            mat_vol_compliance = 0.00050f;
+            solver.m_damping = 0.9999f;
+            active_preset = "Gelatina";
+            applyMaterialToSolver();
+        }
+        if (IsKeyPressed(KEY_F2)) {
+            mat_dist_compliance = 0.0008f;
+            mat_vol_compliance = 0.00005f;
+            solver.m_damping = 0.9998f;
+            active_preset = "Goma";
+            applyMaterialToSolver();
+        }
+        if (IsKeyPressed(KEY_F3)) {
+            mat_dist_compliance = 0.00001f;
+            mat_vol_compliance = 0.000001f;
+            solver.m_damping = 0.9995f;
+            active_preset = "Rigido";
+            applyMaterialToSolver();
+        }
+        // Ajuste fino del parámetro seleccionado (Arriba/Abajo elegir, Izq/Der modificar, Shift = x10)
+        if (IsKeyPressed(KEY_UP)) {
+            selected_param = (selected_param + 3) % 4;
+        }
+        if (IsKeyPressed(KEY_DOWN)) {
+            selected_param = (selected_param + 1) % 4;
+        }
+        const int dir = (IsKeyPressed(KEY_RIGHT) ? 1 : 0) - (IsKeyPressed(KEY_LEFT) ? 1 : 0);
+        if (dir != 0) {
+            const vg::VG_Real mult = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT) ? 10.0f : 1.0f;
+            active_preset = "Custom";
+            if (selected_param == 0) {
+                mat_dist_compliance = std::max(0.0f, mat_dist_compliance + dir * 0.00005f * mult);
+            } else if (selected_param == 1) {
+                mat_vol_compliance = std::max(0.0f, mat_vol_compliance + dir * 0.00001f * mult);
+            } else if (selected_param == 2) {
+                solver.m_damping = std::clamp(solver.m_damping + dir * 0.0001f * mult, 0.95f, 1.0f);
+            } else if (selected_param == 3) {
+                solver.m_collision_friction = std::clamp(solver.m_collision_friction + dir * 0.005f * mult, 0.0f, 0.5f);
+            }
+            applyMaterialToSolver();
         }
         if (IsKeyPressed(KEY_R)) {
             grabbed_idx = -1;
@@ -403,6 +462,22 @@ int main() {
             solver.m_enable_sphere_collisions ? "ON" : "OFF"
         );
         DrawText(perf_hud, 16, 66, 18, {160, 220, 255, 255});
+
+        // Panel compacto de materiales (abajo izquierda)
+        const int py = window_height - 122;
+        DrawRectangle(12, py - 8, 385, 118, {16, 18, 24, 195});
+        char mat_title[128];
+        std::snprintf(mat_title, sizeof(mat_title), "Material [%s]  [F1] Gel [F2] Goma [F3] Rigido", active_preset);
+        DrawText(mat_title, 20, py, 16, GOLD);
+
+        char lines[4][96];
+        std::snprintf(lines[0], sizeof(lines[0]), "%s dist_compliance:    %.6f", selected_param == 0 ? ">" : " ", mat_dist_compliance);
+        std::snprintf(lines[1], sizeof(lines[1]), "%s vol_compliance:     %.6f", selected_param == 1 ? ">" : " ", mat_vol_compliance);
+        std::snprintf(lines[2], sizeof(lines[2]), "%s damping:            %.4f", selected_param == 2 ? ">" : " ", solver.m_damping);
+        std::snprintf(lines[3], sizeof(lines[3]), "%s collision_friction: %.4f", selected_param == 3 ? ">" : " ", solver.m_collision_friction);
+        for (int i = 0; i < 4; ++i) {
+            DrawText(lines[i], 20, py + 22 + i * 19, 16, selected_param == i ? YELLOW : LIGHTGRAY);
+        }
 
         EndDrawing();
     }
