@@ -45,7 +45,7 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/unit-tests`: tests unitarios headless con `ctest` (deriva cero, no-explosión, conservación de volumen).
 
 ## Hito 8: Base del Editor Visual (Estilo Unity) (Actual)
-- [ ] `feat/editor-imgui-docking`: integrar Dear ImGui (docking) + rlImGui en un target `vg_editor` con Viewport 3D embebido en un `RenderTexture`.
+- [x] `feat/editor-imgui-docking`: integrar Dear ImGui (docking) + rlImGui en un target `vg_editor` con Viewport 3D embebido en un `RenderTexture`.
 - [ ] `feat/scene-entities`: sistema ligero de Escena y Entidades (`VG_Scene`, `VG_Entity`) con jerarquía, selección en viewport y panel *Hierarchy*.
 - [ ] `feat/inspector-panel`: panel *Inspector* para editar en vivo transformaciones, materiales XPBD (`compliance`, fricción, masa) y estado de cuerpos rígidos/blandos.
 - [ ] `feat/asset-browser-serialization`: panel *Assets* (carga de `.obj`/mallas) y guardado/carga de escenas en formato JSON.

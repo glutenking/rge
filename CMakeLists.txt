@@ -32,6 +32,36 @@ FetchContent_Declare(
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(raylib)
 
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG docking
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(imgui)
+
+FetchContent_Declare(
+    rlimgui
+    GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
+    GIT_TAG main
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(rlimgui)
+
+add_library(vg_imgui_rl STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/imgui_demo.cpp
+    ${rlimgui_SOURCE_DIR}/rlImGui.cpp
+)
+target_include_directories(vg_imgui_rl PUBLIC
+    ${imgui_SOURCE_DIR}
+    ${rlimgui_SOURCE_DIR}
+)
+target_link_libraries(vg_imgui_rl PUBLIC raylib)
+
 # 1. Librería estática del núcleo físico (desacoplada del render)
 add_library(vg_engine STATIC
     src/core/vg_core.cpp
@@ -53,7 +83,17 @@ add_executable(vg_sandbox
 target_compile_options(vg_sandbox PRIVATE ${VG_COMPILE_OPTIONS})
 target_link_libraries(vg_sandbox PRIVATE vg_engine raylib)
 
-# 3. Tests unitarios headless (sin Raylib ni ventana)
+# 3. Editor visual estilo Unity (Raylib + Dear ImGui docking + rlImGui)
+add_executable(vg_editor
+    src/editor/vg_editor_main.cpp
+)
+target_include_directories(vg_editor PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(vg_editor PRIVATE ${VG_COMPILE_OPTIONS})
+target_link_libraries(vg_editor PRIVATE vg_engine raylib vg_imgui_rl)
+
+# 4. Tests unitarios headless (sin Raylib ni ventana)
 enable_testing()
 add_executable(vg_unit_tests
     tests/vg_unit_tests.cpp
