@@ -220,14 +220,22 @@ int main() {
     vg::VG_Real cam_pitch_rad = 0.35f;
     vg::VG_Real cam_distance_m = 8.2f;
 
+    // Estado de picking con ratón (clic izquierdo para agarrar y lanzar partículas)
+    vg::VG_SignedIndex grabbed_idx = -1;
+    vg::VG_Real grabbed_inv_mass = 0.0f;
+    vg::VG_Real grabbed_depth_m = 0.0f;
+    vg::VG_Vec3 grabbed_prev_pos{0.0f};
+
     while (!WindowShouldClose()) {
         if (IsKeyPressed(KEY_ONE)) {
+            grabbed_idx = -1;
             scene_mode = 1;
             stress_mode = false;
             buildScene(particles, solver);
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_TWO)) {
+            grabbed_idx = -1;
             scene_mode = 2;
             stress_mode = true;
             stress_dim = 10;
@@ -235,6 +243,7 @@ int main() {
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_THREE)) {
+            grabbed_idx = -1;
             scene_mode = 3;
             stress_mode = true;
             stress_dim = 16;
@@ -242,6 +251,7 @@ int main() {
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_FOUR)) {
+            grabbed_idx = -1;
             scene_mode = 4;
             stress_mode = false;
             buildObjScene(particles, solver);
@@ -251,6 +261,7 @@ int main() {
             solver.m_enable_sphere_collisions = !solver.m_enable_sphere_collisions;
         }
         if (IsKeyPressed(KEY_R)) {
+            grabbed_idx = -1;
             if (scene_mode == 4) {
                 buildObjScene(particles, solver);
             } else if (stress_mode) {
@@ -261,9 +272,9 @@ int main() {
             physics_steps = 0;
         }
 
-        // Control de cámara orbital (clic derecho/izquierdo + rueda + WASD para mover target)
+        // Control de cámara orbital (clic derecho + rueda + WASD para mover target)
         const vg::VG_Real frame_dt_sec = std::min(GetFrameTime(), 0.25f);
-        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) || IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
+        if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
             const Vector2 md = GetMouseDelta();
             cam_yaw_rad -= md.x * 0.008f;
             cam_pitch_rad = std::clamp(cam_pitch_rad + md.y * 0.008f, -1.2f, 1.45f);
@@ -287,6 +298,66 @@ int main() {
             camera.target.z + cam_distance_m * std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
         };
 
+        // Picking de partículas con clic izquierdo (arrastrar y lanzar)
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !stress_mode) {
+            const Ray ray = GetScreenToWorldRay(GetMousePosition(), camera);
+            const vg::VG_Vec3 ray_origin{ray.position.x, ray.position.y, ray.position.z};
+            const vg::VG_Vec3 ray_dir = glm::normalize(vg::VG_Vec3{ray.direction.x, ray.direction.y, ray.direction.z});
+
+            vg::VG_Real best_dist = 0.28f;
+            vg::VG_SignedIndex best_idx = -1;
+            vg::VG_Real best_depth = 0.0f;
+
+            for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+                if (particles.m_inv_masses[i] <= 0.0f) {
+                    continue;
+                }
+                const vg::VG_Vec3 to_p = particles.m_positions[i] - ray_origin;
+                const vg::VG_Real t = glm::dot(to_p, ray_dir);
+                if (t < 0.0f) {
+                    continue;
+                }
+                const vg::VG_Vec3 closest = ray_origin + ray_dir * t;
+                const vg::VG_Real d = glm::length(particles.m_positions[i] - closest);
+                if (d < best_dist) {
+                    best_dist = d;
+                    best_idx = static_cast<vg::VG_SignedIndex>(i);
+                    best_depth = t;
+                }
+            }
+
+            if (best_idx >= 0) {
+                grabbed_idx = best_idx;
+                grabbed_inv_mass = particles.m_inv_masses[static_cast<vg::VG_Size>(best_idx)];
+                grabbed_depth_m = best_depth;
+                grabbed_prev_pos = particles.m_positions[static_cast<vg::VG_Size>(best_idx)];
+                particles.m_inv_masses[static_cast<vg::VG_Size>(best_idx)] = 0.0f;
+            }
+        }
+
+        if (grabbed_idx >= 0 && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+            const Ray ray = GetScreenToWorldRay(GetMousePosition(), camera);
+            const vg::VG_Vec3 ray_origin{ray.position.x, ray.position.y, ray.position.z};
+            const vg::VG_Vec3 ray_dir = glm::normalize(vg::VG_Vec3{ray.direction.x, ray.direction.y, ray.direction.z});
+            vg::VG_Vec3 target_pos = ray_origin + ray_dir * grabbed_depth_m;
+            if (target_pos.y < solver.m_ground_y_m + solver.m_particle_radius_m) {
+                target_pos.y = solver.m_ground_y_m + solver.m_particle_radius_m;
+            }
+            const vg::VG_Size idx = static_cast<vg::VG_Size>(grabbed_idx);
+            grabbed_prev_pos = particles.m_positions[idx];
+            particles.m_positions[idx] = target_pos;
+            particles.m_prev_positions[idx] = target_pos;
+        }
+
+        if (grabbed_idx >= 0 && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+            const vg::VG_Size idx = static_cast<vg::VG_Size>(grabbed_idx);
+            particles.m_inv_masses[idx] = grabbed_inv_mass;
+            if (frame_dt_sec > 1e-5f) {
+                particles.m_velocities[idx] = (particles.m_positions[idx] - grabbed_prev_pos) / frame_dt_sec;
+            }
+            grabbed_idx = -1;
+        }
+
         // Clamp para evitar spiral of death al depurar o mover la ventana
         accumulator_sec += frame_dt_sec;
 
@@ -304,6 +375,10 @@ int main() {
         vg::vg_drawSurfaceTriangles(particles, solver);
         vg::vg_drawDistanceConstraints(particles, solver);
         vg::vg_drawParticles(particles, solver, stress_mode);
+        if (grabbed_idx >= 0) {
+            const Vector3 gp = vg::vg_toRaylib(particles.m_positions[static_cast<vg::VG_Size>(grabbed_idx)]);
+            DrawSphereWires(gp, solver.m_particle_radius_m * 1.4f, 8, 8, YELLOW);
+        }
         EndMode3D();
 
         char hud[256];
