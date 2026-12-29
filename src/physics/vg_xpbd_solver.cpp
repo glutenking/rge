@@ -182,12 +182,12 @@ void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index 
 void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Real h_sec) {
     const VG_Real inv_h2 = 1.0f / (h_sec * h_sec);
 
-    for (VG_DistanceConstraint& c : m_distance_constraints) {
+    auto solveOne = [&](VG_DistanceConstraint& c) {
         const VG_Real w_a = particles.m_inv_masses[c.m_idx_a];
         const VG_Real w_b = particles.m_inv_masses[c.m_idx_b];
         const VG_Real w_sum = w_a + w_b;
         if (w_sum <= 0.0f) {
-            continue;
+            return;
         }
 
         VG_Vec3& x_a = particles.m_positions[c.m_idx_a];
@@ -196,7 +196,7 @@ void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Re
         const VG_Vec3 delta = x_a - x_b;
         const VG_Real dist = glm::length(delta);
         if (dist <= 1e-6f) {
-            continue;
+            return;
         }
 
         const VG_Vec3 grad = delta / dist;
@@ -209,6 +209,27 @@ void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Re
         const VG_Vec3 correction = delta_lambda * grad;
         x_a += w_a * correction;
         x_b -= w_b * correction;
+    };
+
+    if (m_distance_color_offsets.size() >= 2) {
+        const VG_Size color_count = m_distance_color_offsets.size() - 1;
+        for (VG_Size color = 0; color < color_count; ++color) {
+            const VG_Index begin = m_distance_color_offsets[color];
+            const VG_Index end = m_distance_color_offsets[color + 1];
+            const VG_Size group_size = static_cast<VG_Size>(end - begin);
+
+            m_job_system.parallelFor(group_size, 128, [&](VG_Size local_begin, VG_Size local_end) {
+                for (VG_Size k = local_begin; k < local_end; ++k) {
+                    const VG_Index c_idx = m_distance_colored_indices[begin + k];
+                    solveOne(m_distance_constraints[c_idx]);
+                }
+            });
+        }
+        return;
+    }
+
+    for (VG_DistanceConstraint& c : m_distance_constraints) {
+        solveOne(c);
     }
 }
 
