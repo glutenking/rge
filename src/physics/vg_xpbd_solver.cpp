@@ -158,7 +158,9 @@ void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index 
         // 2. Resolución de restricciones y colisiones
         solveDistanceConstraints(particles, h_sec);
         solveVolumeConstraints(particles, h_sec);
-        solveSphereCollisions(particles);
+        if (m_enable_sphere_collisions) {
+            solveSphereCollisions(particles);
+        }
         solveVertexTriangleCollisions(particles);
         solveGroundCollisions(particles);
 

@@ -42,6 +42,7 @@ public:
     VG_Real m_particle_radius_m = 0.08f;
     VG_Real m_collision_friction = 0.005f;
     VG_Real m_damping = 0.9998f;
+    bool m_enable_sphere_collisions = true;
 
     VG_Real m_last_step_ms = 0.0f;
 

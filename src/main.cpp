@@ -141,18 +141,18 @@ void buildScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
     solver.buildDistanceColorGroups(particles.size());
 }
 
-void buildStressScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
+void buildStressScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver, vg::VG_Index n) {
     particles.clear();
     solver.clearConstraints();
 
-    // Red 3D 10x10x10 = 1000 partículas y 2700 restricciones de distancia
-    constexpr vg::VG_Index nx = 10;
-    constexpr vg::VG_Index ny = 10;
-    constexpr vg::VG_Index nz = 10;
-    constexpr vg::VG_Real spacing_m = 0.28f;
-    const vg::VG_Vec3 origin{-1.25f, 1.5f, -1.25f};
+    const vg::VG_Index nx = n;
+    const vg::VG_Index ny = n;
+    const vg::VG_Index nz = n;
+    const vg::VG_Real spacing_m = (n <= 10) ? 0.28f : 0.24f;
+    const vg::VG_Real half_span = static_cast<vg::VG_Real>(n - 1) * spacing_m * 0.5f;
+    const vg::VG_Vec3 origin{-half_span, 1.4f, -half_span};
 
-    auto gridIdx = [](vg::VG_Index x, vg::VG_Index y, vg::VG_Index z) -> vg::VG_Index {
+    auto gridIdx = [nx, ny](vg::VG_Index x, vg::VG_Index y, vg::VG_Index z) -> vg::VG_Index {
         return x + nx * (y + ny * z);
     };
 
@@ -202,13 +202,14 @@ int main() {
     camera.projection = CAMERA_PERSPECTIVE;
 
     vg::VG_ParticleSystem particles;
-    particles.reserve(2048);
+    particles.reserve(4096);
 
     vg::VG_XpbdSolver solver;
-    solver.initBroadphase(2048, 4096);
-    solver.reserveConstraints(8192);
+    solver.initBroadphase(4096, 8192);
+    solver.reserveConstraints(16384);
 
     bool stress_mode = false;
+    vg::VG_Index stress_dim = 10;
     buildScene(particles, solver);
 
     const vg::VG_Real fixed_dt_sec = vg::VG_DEFAULT_FIXED_DT_SEC;
@@ -230,12 +231,22 @@ int main() {
         }
         if (IsKeyPressed(KEY_TWO)) {
             stress_mode = true;
-            buildStressScene(particles, solver);
+            stress_dim = 10;
+            buildStressScene(particles, solver, stress_dim);
             physics_steps = 0;
+        }
+        if (IsKeyPressed(KEY_THREE)) {
+            stress_mode = true;
+            stress_dim = 16;
+            buildStressScene(particles, solver, stress_dim);
+            physics_steps = 0;
+        }
+        if (IsKeyPressed(KEY_C)) {
+            solver.m_enable_sphere_collisions = !solver.m_enable_sphere_collisions;
         }
         if (IsKeyPressed(KEY_R)) {
             if (stress_mode) {
-                buildStressScene(particles, solver);
+                buildStressScene(particles, solver, stress_dim);
             } else {
                 buildScene(particles, solver);
             }
@@ -309,18 +320,23 @@ int main() {
         std::snprintf(
             hud,
             sizeof(hud),
-            "%s | Part: %zu | Dist: %zu (%zu cols) | Vol: %zu | [1] Normal [2] Estres [R] Reiniciar",
-            stress_mode ? "ESTRES" : "NORMAL",
+            "%s | Part: %zu | Dist: %zu (%zu cols) | [1] Normal [2] 1K [3] 11.5K [R] Reiniciar",
+            stress_mode ? (stress_dim >= 16 ? "ESTRES 11.5K" : "ESTRES 1K") : "NORMAL",
             particles.size(),
             solver.m_distance_constraints.size(),
-            solver.m_distance_color_offsets.size() > 0 ? solver.m_distance_color_offsets.size() - 1 : 0,
-            solver.m_volume_constraints.size()
+            solver.m_distance_color_offsets.size() > 0 ? solver.m_distance_color_offsets.size() - 1 : 0
         );
         DrawText(hud, 16, 16, 18, RAYWHITE);
         DrawFPS(16, 42);
 
-        char perf_hud[64];
-        std::snprintf(perf_hud, sizeof(perf_hud), "step: %.3f ms", solver.m_last_step_ms);
+        char perf_hud[128];
+        std::snprintf(
+            perf_hud,
+            sizeof(perf_hud),
+            "step: %.3f ms | Colisiones esfera [C]: %s",
+            solver.m_last_step_ms,
+            solver.m_enable_sphere_collisions ? "ON" : "OFF"
+        );
         DrawText(perf_hud, 16, 66, 18, {160, 220, 255, 255});
 
         EndDrawing();
