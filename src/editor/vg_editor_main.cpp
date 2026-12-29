@@ -16,6 +16,7 @@
 #include <rlImGui.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -269,7 +270,8 @@ int main() {
             const bool long_rec = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
             capture_recorder.toggleSession(long_rec ? 10.0f : 4.0f, long_rec ? 6.0f : 10.0f);
         }
-        const bool trigger_single_shot = IsKeyPressed(KEY_F10);
+        const bool hotkey_single_shot = IsKeyPressed(KEY_F10);
+        bool trigger_single_shot = hotkey_single_shot;
         if (!io.WantTextInput) {
             if (IsKeyPressed(KEY_SPACE)) {
                 is_playing = !is_playing;
@@ -395,6 +397,12 @@ int main() {
             if (ImGui::Button("Rec 10s")) {
                 capture_recorder.toggleSession(10.0f, 6.0f);
             }
+            if (ImGui::Button("Captura [F10]")) {
+                trigger_single_shot = true;
+            }
+            if (capture_recorder.isRecording()) {
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "  [REC]");
+            }
             ImGui::Text("  |  Entities: %zu  |  Steps: %llu  |  FPS: %d",
                 scene.m_entities.size(),
                 static_cast<unsigned long long>(physics_steps),
@@ -475,10 +483,12 @@ int main() {
 
         // Panel Inspector completo estilo Unity (Transform, Flags, Presets, Material y Solver)
         if (ImGui::Begin("Inspector")) {
+            ImGui::PushItemWidth(-FLT_MIN);
             if (vg::VG_Entity* sel = scene.findEntity(scene.m_selected_id)) {
                 char name_buf[128];
                 std::snprintf(name_buf, sizeof(name_buf), "%s", sel->m_name.c_str());
-                if (ImGui::InputText("Name", name_buf, sizeof(name_buf))) {
+                ImGui::TextDisabled("Name");
+                if (ImGui::InputText("##Name", name_buf, sizeof(name_buf))) {
                     sel->m_name = name_buf;
                 }
 
@@ -602,31 +612,41 @@ int main() {
 
                     vg::VG_BodyMaterial& m = sel->m_descriptor.m_material;
                     bool changed = false;
-                    changed |= ImGui::DragFloat("Mass (kg)", &m.m_mass_kg, 0.1f, 0.0f, 100.0f, "%.2f");
+                    ImGui::TextDisabled("Mass (kg)");
+                    changed |= ImGui::DragFloat("##MassKg", &m.m_mass_kg, 0.1f, 0.0f, 100.0f, "%.2f");
                     if (is_soft) {
-                        changed |= ImGui::DragFloat("Dist Comp", &m.m_distance_compliance, 0.00005f, 0.0f, 0.02f, "%.6f");
-                        changed |= ImGui::DragFloat("Vol Comp", &m.m_volume_compliance, 0.00001f, 0.0f, 0.01f, "%.6f");
+                        ImGui::TextDisabled("Dist Compliance");
+                        changed |= ImGui::DragFloat("##DistComp", &m.m_distance_compliance, 0.00005f, 0.0f, 0.02f, "%.6f");
+                        ImGui::TextDisabled("Vol Compliance");
+                        changed |= ImGui::DragFloat("##VolComp", &m.m_volume_compliance, 0.00001f, 0.0f, 0.01f, "%.6f");
                     }
-                    changed |= ImGui::SliderFloat("Restitution", &m.m_restitution, 0.0f, 1.0f);
-                    changed |= ImGui::SliderFloat("Static Friction", &m.m_static_friction, 0.0f, 1.5f);
-                    changed |= ImGui::SliderFloat("Dynamic Friction", &m.m_dynamic_friction, 0.0f, 1.5f);
+                    ImGui::TextDisabled("Restitution");
+                    changed |= ImGui::SliderFloat("##Restitution", &m.m_restitution, 0.0f, 1.0f);
+                    ImGui::TextDisabled("Static Friction");
+                    changed |= ImGui::SliderFloat("##StaticFriction", &m.m_static_friction, 0.0f, 1.5f);
+                    ImGui::TextDisabled("Dynamic Friction");
+                    changed |= ImGui::SliderFloat("##DynamicFriction", &m.m_dynamic_friction, 0.0f, 1.5f);
                     if (changed) {
                         applyEntityMaterial();
                     }
                 }
                 ImGui::Separator();
             } else {
-                ImGui::TextDisabled("Selecciona una entidad en Hierarchy o Viewport");
+                ImGui::TextWrapped("Selecciona una entidad en Hierarchy o Viewport.");
                 ImGui::Separator();
             }
 
             if (ImGui::CollapsingHeader("Global Solver", ImGuiTreeNodeFlags_DefaultOpen)) {
-                ImGui::DragFloat("Gravity Y", &solver.m_gravity.y, 0.1f, -30.0f, 30.0f);
-                ImGui::DragFloat("Damping", &solver.m_damping, 0.0001f, 0.90f, 1.0f, "%.4f");
-                ImGui::DragFloat("Particle Radius", &solver.m_particle_radius_m, 0.005f, 0.02f, 0.30f);
+                ImGui::TextDisabled("Gravity Y");
+                ImGui::DragFloat("##GravityY", &solver.m_gravity.y, 0.1f, -30.0f, 30.0f);
+                ImGui::TextDisabled("Damping");
+                ImGui::DragFloat("##Damping", &solver.m_damping, 0.0001f, 0.90f, 1.0f, "%.4f");
+                ImGui::TextDisabled("Particle Radius");
+                ImGui::DragFloat("##ParticleRadius", &solver.m_particle_radius_m, 0.005f, 0.02f, 0.30f);
                 ImGui::Checkbox("Sphere Collisions", &solver.m_enable_sphere_collisions);
                 ImGui::Text("step(): %.3f ms", solver.m_last_step_ms);
             }
+            ImGui::PopItemWidth();
         }
         ImGui::End();
 
@@ -1013,7 +1033,6 @@ int main() {
             capture_recorder.captureSingleShot();
         }
         capture_recorder.updateAndCaptureFrame(frame_dt_sec);
-        capture_recorder.drawOverlay(GetScreenWidth());
         EndDrawing();
     }
 
