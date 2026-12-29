@@ -6,6 +6,7 @@
 - **`/docs/ai/CONTEXT.md`** — Visión del motor, stack tecnológico (C++20, XPBD, DOD/SoA) y reglas estrictas de arquitectura. *(Leer siempre al iniciar una tarea nueva).*
 - **`/docs/ai/ARCHITECTURE.md`** — Fórmulas matemáticas del solver XPBD, estructuras de datos y bucle de simulación. *(Leer solo al tocar `core_physics`).*
 - **`/docs/ai/ROADMAP.md`** — Lista de hitos y criterios de validación. *(Leer para verificar el estado actual y el siguiente paso).*
+- **`/docs/ai/WORKFLOW.md`** — Flujo de trabajo Git (ramas por feature), build con CMake/MSVC y aprendizajes técnicos del entorno. *(Leer antes de crear features o compilar).*
 
 ## 2. Convenciones de Nomenclatura (Estrictas)
 
@@ -32,6 +33,8 @@ Todo símbolo propio del motor debe usar el prefijo **`VG`** (en mayúsculas o m
 
 ## 3. Protocolo de Trabajo para el Agente
 1. **Confirmar el Hito:** Indicar brevemente en qué hito de `ROADMAP.md` encaja el cambio.
-2. **Respetar DOD/SoA:** No introducir `std::vector<VG_Particle>` (AoS) ni asignaciones dinámicas (`new`/`malloc`/`push_back`) dentro de `step()`.
-3. **Mantener `core_physics` puro:** Prohibido incluir headers gráficos, de ventana o de sistema operativo dentro de `src/core_physics/`.
-4. **Cambios atómicos:** Generar código mínimo, compilable y fácil de probar antes de añadir características extra.
+2. **Ramas por Feature (Obligatorio):** Todo nuevo feature o cambio significativo debe desarrollarse en una rama nueva (`feat/<nombre>`, `fix/<nombre>`, `docs/<nombre>`) creada desde `main` antes de fusionarse de vuelta en `main`.
+3. **Respetar DOD/SoA:** No introducir `std::vector<VG_Particle>` (AoS) ni asignaciones dinámicas (`new`/`malloc`/`push_back`) dentro de `step()`.
+4. **Mantener `vg_engine` / `core_physics` puro:** Prohibido incluir headers gráficos, de ventana o de sistema operativo dentro del núcleo físico (solo `GLM` está permitido como librería matemática).
+5. **Cambios atómicos:** Generar código mínimo, compilable y fácil de probar antes de añadir características extra.
+6. **Retroalimentación continua:** Si se descubre una decisión técnica, ajuste de build o aprendizaje relevante, documentarlo en `/docs/ai/WORKFLOW.md`.
