@@ -260,24 +260,8 @@ int main() {
         has_play_snapshot = true;
     };
 
-    auto restorePlaySnapshot = [&]() {
-        if (!has_play_snapshot) {
-            return;
-        }
-        resetGrab();
-        scene = snap_scene;
-        particles = snap_particles;
-        rigid_bodies = snap_rigids;
-        solver.m_distance_constraints = snap_dist;
-        solver.m_volume_constraints = snap_vol;
-        solver.m_surface_triangles = snap_tris;
-        solver.m_particle_body_ids = snap_body_ids;
-        solver.buildDistanceColorGroups(particles.size());
-        physics_steps = 0;
-        accumulator_sec = 0.0f;
-    };
-
     bool dock_initialized = false;
+    bool solid_shading = true;
     ImGuizmo::OPERATION gizmo_op = ImGuizmo::TRANSLATE;
     vg::VG_Real accumulator_sec = 0.0f;
     const vg::VG_Real fixed_dt_sec = vg::VG_DEFAULT_FIXED_DT_SEC;
@@ -302,6 +286,23 @@ int main() {
     auto resetGrab = [&]() {
         grabbed_part_idx = -1;
         grabbed_rigid_idx = -1;
+    };
+
+    auto restorePlaySnapshot = [&]() {
+        if (!has_play_snapshot) {
+            return;
+        }
+        resetGrab();
+        scene = snap_scene;
+        particles = snap_particles;
+        rigid_bodies = snap_rigids;
+        solver.m_distance_constraints = snap_dist;
+        solver.m_volume_constraints = snap_vol;
+        solver.m_surface_triangles = snap_tris;
+        solver.m_particle_body_ids = snap_body_ids;
+        solver.buildDistanceColorGroups(particles.size());
+        physics_steps = 0;
+        accumulator_sec = 0.0f;
     };
 
     while (!WindowShouldClose()) {
@@ -379,7 +380,7 @@ int main() {
         ClearBackground({24, 26, 32, 255});
         BeginMode3D(camera);
         vg::vg_drawGridAndAxes(12, 1.0f);
-        vg::vg_drawRigidBodies(rigid_bodies);
+        vg::vg_drawRigidBodies(rigid_bodies, solid_shading);
         vg::vg_drawSurfaceTriangles(particles, solver);
         vg::vg_drawDistanceConstraints(particles, solver);
         vg::vg_drawParticles(particles, solver, false);
@@ -758,6 +759,7 @@ int main() {
                 ImGui::TextDisabled("Particle Radius");
                 ImGui::DragFloat("##ParticleRadius", &solver.m_particle_radius_m, 0.005f, 0.02f, 0.30f);
                 ImGui::Checkbox("Sphere Collisions", &solver.m_enable_sphere_collisions);
+                ImGui::Checkbox("Solid Flat Shading", &solid_shading);
                 ImGui::Text("step(): %.3f ms", solver.m_last_step_ms);
             }
             ImGui::PopItemWidth();

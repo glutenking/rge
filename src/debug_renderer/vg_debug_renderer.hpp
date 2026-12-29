@@ -83,12 +83,30 @@ inline void vg_drawParticles(
     }
 }
 
-inline void vg_drawRigidBodies(const VG_RigidBodySystem& bodies) {
+inline void vg_drawRigidBodies(const VG_RigidBodySystem& bodies, bool solid_shading = true) {
     constexpr int edges[12][2] = {
         {0, 1}, {1, 3}, {3, 2}, {2, 0},
         {4, 5}, {5, 7}, {7, 6}, {6, 4},
         {0, 4}, {1, 5}, {2, 6}, {3, 7}
     };
+    constexpr int faces[6][4] = {
+        {0, 2, 3, 1}, // -Z
+        {4, 5, 7, 6}, // +Z
+        {0, 1, 5, 4}, // -Y
+        {2, 6, 7, 3}, // +Y
+        {0, 4, 6, 2}, // -X
+        {1, 3, 7, 5}  // +X
+    };
+    const VG_Vec3 local_normals[6] = {
+        { 0.0f,  0.0f, -1.0f},
+        { 0.0f,  0.0f,  1.0f},
+        { 0.0f, -1.0f,  0.0f},
+        { 0.0f,  1.0f,  0.0f},
+        {-1.0f,  0.0f,  0.0f},
+        { 1.0f,  0.0f,  0.0f}
+    };
+    const VG_Vec3 light_dir = glm::normalize(VG_Vec3(0.45f, 0.85f, 0.35f));
+
     for (VG_Size i = 0; i < bodies.size(); ++i) {
         const VG_Vec3 he = bodies.m_half_extents[i];
         const VG_Vec3 local_corners[8] = {
@@ -104,12 +122,39 @@ inline void vg_drawRigidBodies(const VG_RigidBodySystem& bodies) {
             );
         }
         const bool sleeping = (i < bodies.m_is_sleeping.size()) && (bodies.m_is_sleeping[i] != 0);
-        const Color wire_color = sleeping ? Color{120, 210, 160, 255} : GOLD;
-        const Color center_color = sleeping ? GREEN : ORANGE;
+
+        if (solid_shading) {
+            const float br = sleeping ? 115.0f : 230.0f;
+            const float bg = sleeping ? 195.0f : 175.0f;
+            const float bb = sleeping ? 150.0f : 75.0f;
+            for (int f = 0; f < 6; ++f) {
+                const VG_Vec3 wn = bodies.m_orientations[i] * local_normals[f];
+                const float ndl = std::max(0.0f, glm::dot(wn, light_dir));
+                const float shade = 0.28f + 0.72f * ndl;
+                const Color fc{
+                    static_cast<unsigned char>(std::clamp(br * shade, 0.0f, 255.0f)),
+                    static_cast<unsigned char>(std::clamp(bg * shade, 0.0f, 255.0f)),
+                    static_cast<unsigned char>(std::clamp(bb * shade, 0.0f, 255.0f)),
+                    255
+                };
+                const Vector3 v0 = world_corners[faces[f][0]];
+                const Vector3 v1 = world_corners[faces[f][1]];
+                const Vector3 v2 = world_corners[faces[f][2]];
+                const Vector3 v3 = world_corners[faces[f][3]];
+                DrawTriangle3D(v0, v1, v2, fc);
+                DrawTriangle3D(v0, v2, v3, fc);
+            }
+        }
+
+        const Color wire_color = solid_shading
+            ? (sleeping ? Color{55, 110, 80, 255} : Color{110, 75, 25, 255})
+            : (sleeping ? Color{120, 210, 160, 255} : GOLD);
         for (const auto& e : edges) {
             DrawLine3D(world_corners[e[0]], world_corners[e[1]], wire_color);
         }
-        DrawSphere(vg_toRaylib(bodies.m_positions[i]), 0.05f, center_color);
+        if (!solid_shading) {
+            DrawSphere(vg_toRaylib(bodies.m_positions[i]), 0.05f, sleeping ? GREEN : ORANGE);
+        }
     }
 }
 
