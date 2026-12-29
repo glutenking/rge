@@ -1,3 +1,4 @@
+#include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
@@ -141,6 +142,23 @@ void buildScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
     solver.buildDistanceColorGroups(particles.size());
 }
 
+void buildObjScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
+    particles.clear();
+    solver.clearConstraints();
+
+    vg::VG_ObjMesh cube_mesh;
+    if (vg::vg_loadObj("assets/cube.obj", cube_mesh)) {
+        vg::vg_addObjToSolver(cube_mesh, particles, solver, {-0.8f, 2.2f, 0.0f}, 1.0f, 0.0005f, 1);
+    }
+
+    vg::VG_ObjMesh pyramid_mesh;
+    if (vg::vg_loadObj("assets/pyramid.obj", pyramid_mesh)) {
+        vg::vg_addObjToSolver(pyramid_mesh, particles, solver, {0.9f, 2.0f, 0.0f}, 1.1f, 0.0005f, 2);
+    }
+
+    solver.buildDistanceColorGroups(particles.size());
+}
+
 void buildStressScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver, vg::VG_Index n) {
     particles.clear();
     solver.clearConstraints();
@@ -208,6 +226,7 @@ int main() {
     solver.initBroadphase(4096, 8192);
     solver.reserveConstraints(16384);
 
+    int scene_mode = 1; // 1 = Normal, 2 = 1K, 3 = 11.5K, 4 = OBJ
     bool stress_mode = false;
     vg::VG_Index stress_dim = 10;
     buildScene(particles, solver);
@@ -225,27 +244,38 @@ int main() {
 
     while (!WindowShouldClose()) {
         if (IsKeyPressed(KEY_ONE)) {
+            scene_mode = 1;
             stress_mode = false;
             buildScene(particles, solver);
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_TWO)) {
+            scene_mode = 2;
             stress_mode = true;
             stress_dim = 10;
             buildStressScene(particles, solver, stress_dim);
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_THREE)) {
+            scene_mode = 3;
             stress_mode = true;
             stress_dim = 16;
             buildStressScene(particles, solver, stress_dim);
+            physics_steps = 0;
+        }
+        if (IsKeyPressed(KEY_FOUR)) {
+            scene_mode = 4;
+            stress_mode = false;
+            buildObjScene(particles, solver);
             physics_steps = 0;
         }
         if (IsKeyPressed(KEY_C)) {
             solver.m_enable_sphere_collisions = !solver.m_enable_sphere_collisions;
         }
         if (IsKeyPressed(KEY_R)) {
-            if (stress_mode) {
+            if (scene_mode == 4) {
+                buildObjScene(particles, solver);
+            } else if (stress_mode) {
                 buildStressScene(particles, solver, stress_dim);
             } else {
                 buildScene(particles, solver);
@@ -320,8 +350,8 @@ int main() {
         std::snprintf(
             hud,
             sizeof(hud),
-            "%s | Part: %zu | Dist: %zu (%zu cols) | [1] Normal [2] 1K [3] 11.5K [R] Reiniciar",
-            stress_mode ? (stress_dim >= 16 ? "ESTRES 11.5K" : "ESTRES 1K") : "NORMAL",
+            "%s | Part: %zu | Dist: %zu (%zu cols) | [1] Normal [2] 1K [3] 11.5K [4] OBJ [R]",
+            scene_mode == 4 ? "OBJ" : (stress_mode ? (stress_dim >= 16 ? "ESTRES 11.5K" : "ESTRES 1K") : "NORMAL"),
             particles.size(),
             solver.m_distance_constraints.size(),
             solver.m_distance_color_offsets.size() > 0 ? solver.m_distance_color_offsets.size() - 1 : 0
