@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vg/vg_particle_system.hpp"
+#include "vg/vg_rigid_body.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
@@ -79,6 +80,36 @@ inline void vg_drawParticles(
         } else {
             DrawSphere(p, solver.m_particle_radius_m, color);
         }
+    }
+}
+
+inline void vg_drawRigidBodies(const VG_RigidBodySystem& bodies) {
+    constexpr int edges[12][2] = {
+        {0, 1}, {1, 3}, {3, 2}, {2, 0},
+        {4, 5}, {5, 7}, {7, 6}, {6, 4},
+        {0, 4}, {1, 5}, {2, 6}, {3, 7}
+    };
+    for (VG_Size i = 0; i < bodies.size(); ++i) {
+        const VG_Vec3 he = bodies.m_half_extents[i];
+        const VG_Vec3 local_corners[8] = {
+            {-he.x, -he.y, -he.z}, { he.x, -he.y, -he.z},
+            {-he.x,  he.y, -he.z}, { he.x,  he.y, -he.z},
+            {-he.x, -he.y,  he.z}, { he.x, -he.y,  he.z},
+            {-he.x,  he.y,  he.z}, { he.x,  he.y,  he.z}
+        };
+        Vector3 world_corners[8];
+        for (int c = 0; c < 8; ++c) {
+            world_corners[c] = vg_toRaylib(
+                bodies.m_positions[i] + bodies.m_orientations[i] * local_corners[c]
+            );
+        }
+        const bool sleeping = (i < bodies.m_is_sleeping.size()) && (bodies.m_is_sleeping[i] != 0);
+        const Color wire_color = sleeping ? Color{120, 210, 160, 255} : GOLD;
+        const Color center_color = sleeping ? GREEN : ORANGE;
+        for (const auto& e : edges) {
+            DrawLine3D(world_corners[e[0]], world_corners[e[1]], wire_color);
+        }
+        DrawSphere(vg_toRaylib(bodies.m_positions[i]), 0.05f, center_color);
     }
 }
 
