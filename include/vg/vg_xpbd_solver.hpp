@@ -42,6 +42,8 @@ public:
     VG_Real m_collision_friction = 0.005f;
     VG_Real m_damping = 0.9998f;
 
+    VG_Real m_last_step_ms = 0.0f;
+
     VG_SpatialHashGrid m_spatial_grid;
 
     std::vector<VG_DistanceConstraint> m_distance_constraints;
@@ -49,12 +51,17 @@ public:
     std::vector<VG_SurfaceTriangle> m_surface_triangles;
     std::vector<VG_Index> m_particle_body_ids;
 
+    // Graph Coloring para resolver restricciones de distancia sin condiciones de carrera
+    std::vector<VG_Index> m_distance_colored_indices;
+    std::vector<VG_Index> m_distance_color_offsets;
+
     void initBroadphase(VG_Size max_particles, VG_Size table_size = 1024);
 
     void reserveConstraints(VG_Size capacity);
     void clearConstraints();
     void setParticleBodyId(VG_Index particle_idx, VG_Index body_id);
     void addSurfaceTriangle(VG_Index idx_a, VG_Index idx_b, VG_Index idx_c, VG_Index body_id);
+    void buildDistanceColorGroups(VG_Size particle_count);
     void addDistanceConstraint(
         const VG_ParticleSystem& particles,
         VG_Index idx_a,

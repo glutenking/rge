@@ -1,5 +1,6 @@
 #include "vg/vg_xpbd_solver.hpp"
 
+#include <chrono>
 #include <cmath>
 
 namespace vg {
@@ -19,6 +20,8 @@ void VG_XpbdSolver::clearConstraints() {
     m_volume_constraints.clear();
     m_surface_triangles.clear();
     m_particle_body_ids.clear();
+    m_distance_colored_indices.clear();
+    m_distance_color_offsets.clear();
 }
 
 void VG_XpbdSolver::setParticleBodyId(VG_Index particle_idx, VG_Index body_id) {
@@ -78,10 +81,54 @@ void VG_XpbdSolver::addVolumeConstraint(
     });
 }
 
-void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index substeps) {
-    if (substeps == 0 || particles.size() == 0) {
+void VG_XpbdSolver::buildDistanceColorGroups(VG_Size particle_count) {
+    m_distance_colored_indices.clear();
+    m_distance_color_offsets.clear();
+
+    const VG_Size constraint_count = m_distance_constraints.size();
+    if (constraint_count == 0 || particle_count == 0) {
         return;
     }
+
+    // Coloreado greedy: cada grupo (color) contiene restricciones sin vértices compartidos.
+    std::vector<VG_Index> constraint_colors(constraint_count, 0);
+    std::vector<VG_Index> vertex_last_color(particle_count, UINT32_MAX);
+    std::vector<uint8_t> assigned(constraint_count, 0);
+
+    VG_Size remaining = constraint_count;
+    VG_Index current_color = 0;
+    m_distance_color_offsets.push_back(0);
+
+    while (remaining > 0) {
+        for (VG_Size i = 0; i < constraint_count; ++i) {
+            if (assigned[i] != 0) {
+                continue;
+            }
+            const VG_DistanceConstraint& c = m_distance_constraints[i];
+            if (vertex_last_color[c.m_idx_a] == current_color ||
+                vertex_last_color[c.m_idx_b] == current_color) {
+                continue;
+            }
+
+            assigned[i] = 1;
+            constraint_colors[i] = current_color;
+            vertex_last_color[c.m_idx_a] = current_color;
+            vertex_last_color[c.m_idx_b] = current_color;
+            m_distance_colored_indices.push_back(static_cast<VG_Index>(i));
+            --remaining;
+        }
+        ++current_color;
+        m_distance_color_offsets.push_back(static_cast<VG_Index>(m_distance_colored_indices.size()));
+    }
+}
+
+void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index substeps) {
+    if (substeps == 0 || particles.size() == 0) {
+        m_last_step_ms = 0.0f;
+        return;
+    }
+
+    const auto start_time = std::chrono::steady_clock::now();
 
     const VG_Real h_sec = dt_sec / static_cast<VG_Real>(substeps);
     const VG_Real inv_h = 1.0f / h_sec;
@@ -127,6 +174,9 @@ void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index 
             particles.m_velocities[i] *= m_damping;
         }
     }
+
+    const auto end_time = std::chrono::steady_clock::now();
+    m_last_step_ms = std::chrono::duration<VG_Real, std::milli>(end_time - start_time).count();
 }
 
 void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Real h_sec) {

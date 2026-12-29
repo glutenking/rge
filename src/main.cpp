@@ -136,6 +136,9 @@ void buildScene(vg::VG_ParticleSystem& particles, vg::VG_XpbdSolver& solver) {
         );
         solver.setParticleBodyId(idx, 10 + i);
     }
+
+    // Construir grupos de Graph Coloring para restricciones de distancia
+    solver.buildDistanceColorGroups(particles.size());
 }
 
 } // namespace
@@ -211,14 +214,18 @@ int main() {
         std::snprintf(
             hud,
             sizeof(hud),
-            "Hito 3 | Particulas: %zu | Dist: %zu | Vol: %zu | Steps: %llu | [R] Reiniciar",
+            "Hito 4 | Part: %zu | Dist: %zu (%zu cols) | Vol: %zu | [R] Reiniciar",
             particles.size(),
             solver.m_distance_constraints.size(),
-            solver.m_volume_constraints.size(),
-            static_cast<unsigned long long>(physics_steps)
+            solver.m_distance_color_offsets.size() > 0 ? solver.m_distance_color_offsets.size() - 1 : 0,
+            solver.m_volume_constraints.size()
         );
         DrawText(hud, 16, 16, 18, RAYWHITE);
         DrawFPS(16, 42);
+
+        char perf_hud[64];
+        std::snprintf(perf_hud, sizeof(perf_hud), "step: %.3f ms", solver.m_last_step_ms);
+        DrawText(perf_hud, 16, 66, 18, {160, 220, 255, 255});
 
         EndDrawing();
     }
