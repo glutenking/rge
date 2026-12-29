@@ -56,6 +56,6 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 
 ## Hito 10: Usabilidad del Editor y Coreografía de Animaciones
 - [x] `feat/editor-gizmos`: integrar `ImGuizmo` sobre el `Viewport` 3D para trasladar, rotar y escalar entidades seleccionadas con el ratón (atajos `W`/`E`/`R`).
-- [ ] `feat/play-mode-snapshot`: guardar automáticamente un snapshot del estado inicial de la escena al pulsar `Play` y restaurarlo al pulsar `Stop`/`Reset` para iterar simulaciones sin recolocar entidades.
+- [x] `feat/play-mode-snapshot`: guardar automáticamente un snapshot del estado inicial de la escena al pulsar `Play` y restaurarlo al pulsar `Stop`/`Reset` para iterar simulaciones sin recolocar entidades.
 - [ ] `feat/editor-solid-shading`: añadir renderizado sólido con iluminación direccional básica (*flat shading*) a los cuerpos rígidos para mejorar la percepción de profundidad y rotación.
 - [ ] `feat/timeline-impulses`: permitir programar eventos de fuerza/impulso (y cambios de gravedad) en frames concretos del `Timeline` para coreografiar animaciones reproducibles para Clysm.

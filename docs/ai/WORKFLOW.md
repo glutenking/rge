@@ -42,4 +42,21 @@ Convención de nombres de rama:
   - Con `solveSphereCollisions()` paralelo (Jacobi + `VG_JobSystem`): **`~10–20 ms`** (~**4x–6x mejora** sin deadlocks).
   - Con `solveSphereCollisions()` desactivado (`[C]`): **`~5 ms` (`110 FPS`)** — ~`0.6 ms` por substep para 11.520 restricciones paralelas.
 - **Contacto multi-esquina en cuerpos rígidos (`VG_RigidBodySystem`):** Resolver las 8 esquinas de una caja en orden fijo Gauss-Seidel inclina ligeramente la orientación en la primera esquina (`0`), desplazando horizontalmente las esquinas posteriores (`+X/+Z`) y provocando una deriva constante (~`5 mm/s`) aunque `vel_xz = 0`. Acumular los contactos normales y la fricción generalizada de Coulomb (`r × t` + cono `mu_s * lambda_n`) de forma **simétrica estilo Jacobi** sobre todas las esquinas apoyadas, combinado con umbral de **Sleep** (`m_is_sleeping`), elimina el sesgo direccional y clava las cajas en reposo.
-- **Depuración visual integrada (`VG_CaptureRecorder`):** En `vg_sandbox`, `[F9]` graba 4 s (o `[Shift+F9]` 10 s) en RAM sin frenar los FPS y exporta `captures/session_NNN/frame_*.png` + `telemetry.csv`; `[F10]` toma una captura instantánea.
+- **Depuración visual integrada (`VG_CaptureRecorder`):** En `vg_sandbox`, `[F9]` graba 4 s (o `[Shift+F9]` 10 s) en RAM sin frenar los FPS y exporta `captures/session_NNN/frame_*.png` + `telemetry.csv`; `[F10]` toma una captura instantánea. En `vg_editor`, los controles viven en la barra superior (`Rec 4s [F9]`, `Rec 10s`, `Captura [F10]` e indicador `[REC]`) sin overlay sobre el panel derecho.
+
+## 4. Comportamiento y Convenciones de `vg_editor` (Clysm Physics Studio)
+- **Layout & UI (Dear ImGui docking + rlImGui):**
+  - El panel *Inspector* usa `ImGui::PushItemWidth(-FLT_MIN)` con etiquetas encima de cada control y `ImGui::TextWrapped(...)` para evitar textos cortados a cualquier ancho.
+  - La selección en el *Viewport* se resalta con un contorno de caja ajustado y hacer clic izquierdo en el vacío deselecciona la entidad.
+- **Gizmos 3D (`ImGuizmo`):**
+  - En CMake (`FetchContent`), `ImGuizmo.cpp` e `ImGuizmo.h` se encuentran en `${imguizmo_SOURCE_DIR}/src`.
+  - Atajos sin clic derecho: **`W`** (Mover), **`E`** (Rotar), **`R`** (Escalar); **`Shift+R`** reinicia la escena.
+  - Para **soft-bodies**, aplicar siempre **`delta_mat`** (6.º parámetro de `ImGuizmo::Manipulate`) en lugar de la escala absoluta acumulada, acotar `d_scale` y recalcular `m_rest_length_m` y `m_rest_volume_m3` para evitar explosiones exponenciales.
+- **Play Mode Snapshot (`[EDIT]` / `[PLAY]`):**
+  - El editor arranca en modo **`[EDIT]`** para colocar y ajustar entidades antes de simular.
+  - Al pulsar **`Play`** (`Space`) desde `[EDIT]`, se guarda automáticamente un snapshot en RAM (`VG_Scene`, `VG_ParticleSystem`, `VG_RigidBodySystem` y restricciones XPBD).
+  - **`Stop/Restore`** detiene la simulación y restaura exactamente el estado previo a `Play`.
+- **Spawn no solapado:** Los botones **`+ Rigid Box`** y **`+ Soft Cube`** usan búsqueda en espiral (`findSpawnPosition`) para evitar que entidades consecutivas nazcan unas dentro de otras.
+- **Formato `.jton` (Animaciones para Clysm):**
+  - Estructuralmente es JSON estándar, con extensión `.jton` para filtrar clips de animación física al instante.
+  - `Export .jton (Clysm)` guarda con numeración automática en `exports/clysm_anim_NNN.jton` (incluyendo transforms rígidos y caché de vértices de *soft-bodies*); `Import .jton...` lista los archivos disponibles en `exports/`.

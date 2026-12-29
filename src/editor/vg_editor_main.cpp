@@ -239,7 +239,44 @@ int main() {
     ImVec2 vp_screen_pos{0.0f, 0.0f};
     ImVec2 vp_screen_size{960.0f, 540.0f};
 
-    bool is_playing = true;
+    bool is_playing = false;
+    bool has_play_snapshot = false;
+    vg::VG_Scene snap_scene;
+    vg::VG_ParticleSystem snap_particles;
+    vg::VG_RigidBodySystem snap_rigids;
+    std::vector<vg::VG_DistanceConstraint> snap_dist;
+    std::vector<vg::VG_VolumeConstraint> snap_vol;
+    std::vector<vg::VG_SurfaceTriangle> snap_tris;
+    std::vector<vg::VG_Index> snap_body_ids;
+
+    auto capturePlaySnapshot = [&]() {
+        snap_scene = scene;
+        snap_particles = particles;
+        snap_rigids = rigid_bodies;
+        snap_dist = solver.m_distance_constraints;
+        snap_vol = solver.m_volume_constraints;
+        snap_tris = solver.m_surface_triangles;
+        snap_body_ids = solver.m_particle_body_ids;
+        has_play_snapshot = true;
+    };
+
+    auto restorePlaySnapshot = [&]() {
+        if (!has_play_snapshot) {
+            return;
+        }
+        resetGrab();
+        scene = snap_scene;
+        particles = snap_particles;
+        rigid_bodies = snap_rigids;
+        solver.m_distance_constraints = snap_dist;
+        solver.m_volume_constraints = snap_vol;
+        solver.m_surface_triangles = snap_tris;
+        solver.m_particle_body_ids = snap_body_ids;
+        solver.buildDistanceColorGroups(particles.size());
+        physics_steps = 0;
+        accumulator_sec = 0.0f;
+    };
+
     bool dock_initialized = false;
     ImGuizmo::OPERATION gizmo_op = ImGuizmo::TRANSLATE;
     vg::VG_Real accumulator_sec = 0.0f;
@@ -278,6 +315,9 @@ int main() {
         bool trigger_single_shot = hotkey_single_shot;
         if (!io.WantTextInput) {
             if (IsKeyPressed(KEY_SPACE)) {
+                if (!is_playing && !has_play_snapshot) {
+                    capturePlaySnapshot();
+                }
                 is_playing = !is_playing;
             }
             if (!IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
@@ -422,7 +462,17 @@ int main() {
             }
             ImGui::Separator();
             if (ImGui::Button(is_playing ? "Pause" : "Play")) {
+                if (!is_playing && !has_play_snapshot) {
+                    capturePlaySnapshot();
+                }
                 is_playing = !is_playing;
+            }
+            if (ImGui::Button("Stop/Restore")) {
+                is_playing = false;
+                if (has_play_snapshot) {
+                    restorePlaySnapshot();
+                    has_play_snapshot = false;
+                }
             }
             if (ImGui::Button("Step")) {
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
@@ -435,6 +485,8 @@ int main() {
             }
             if (ImGui::Button("Reset")) {
                 resetGrab();
+                is_playing = false;
+                has_play_snapshot = false;
                 buildInitialEditorScene(scene, particles, solver, rigid_bodies);
                 physics_steps = 0;
             }
@@ -461,6 +513,10 @@ int main() {
             if (capture_recorder.isRecording()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "  [REC]");
             }
+            ImGui::TextColored(
+                is_playing ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f) : ImVec4(0.95f, 0.80f, 0.35f, 1.0f),
+                is_playing ? "  [PLAY]" : "  [EDIT]"
+            );
             ImGui::Text("  |  Entities: %zu  |  Steps: %llu  |  FPS: %d",
                 scene.m_entities.size(),
                 static_cast<unsigned long long>(physics_steps),
