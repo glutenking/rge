@@ -460,8 +460,11 @@ int main(int argc, char** argv) {
     std::vector<vg::VG_Vec3> flesh_deformed_pos;
     vg::VG_BiomechSystem snap_biomech;
     vg::VG_BiomechRigBinding snap_biomech_binding;
-    bool show_biomech_overlay = true;
+    vg::VG_AnatomyLayerSettings anatomy_layers;
+    bool show_biomech_overlay = false;
     bool show_biomech_hitboxes = false;
+    bool demo_muscle_wave = false;
+    float demo_muscle_phase_sec = 0.0f;
     std::vector<vg::VG_DistanceConstraint> snap_dist;
     std::vector<vg::VG_VolumeConstraint> snap_vol;
     std::vector<vg::VG_SurfaceTriangle> snap_tris;
@@ -623,6 +626,76 @@ int main(int argc, char** argv) {
         solver.m_static_level_bvh = nullptr;
     };
 
+    // Carga la escena de demostración "Humano Anatómico Completo" (17 huesos, 16 articulaciones,
+    // 32 ligamentos, 11 tendones dedicados, 32 músculos activos y piel X-Ray / PBR)
+    auto loadAnatomicalHumanShowcase = [&]() {
+        grabbed_part_idx = -1;
+        grabbed_rigid_idx = -1;
+        pinned_nodes.clear();
+        skeleton_edit_mode = false;
+        connect_node_a = -1;
+        drive_mode = false;
+        follow_camera = false;
+        show_beams_nodes = false;
+        is_playing = false;
+        has_play_snapshot = false;
+
+        scene.clear(particles, solver, rigid_bodies);
+        biomech_system.clear();
+        biomech_binding.clear();
+        biomech_flesh.clear();
+
+        rig_preview.m_offset = vg::VG_Vec3(0.0f, 0.0f, 0.0f);
+        rig_preview.m_show_bones = false;
+        rig_preview.load("assets/anatomical_human.glb", rig_preview_gpu);
+        if (rig_preview.m_active && rig_preview.m_asset.hasArmature()) {
+            vg::vg_buildBiomechRigFromArmature(
+                rig_preview.m_asset.m_armature,
+                rigid_bodies,
+                biomech_system,
+                biomech_binding,
+                vg::VG_Vec3(0.0f, 0.02f, 0.0f),
+                1
+            );
+            // Activar tono muscular base postural para que se vea firme y vivo
+            biomech_system.setMuscleActivationByKeyword("abdominals", 0.55f);
+            biomech_system.setMuscleActivationByKeyword("erector", 0.55f);
+            biomech_system.setMuscleActivationByKeyword("biceps_l", 0.65f);
+            biomech_system.setMuscleActivationByKeyword("quadriceps", 0.45f);
+            biomech_binding.syncGlobalPoseFromRigids(rigid_bodies, rig_preview.m_global_pose);
+            rig_preview.m_asset.m_armature.computeSkinMatrices(rig_preview.m_global_pose, rig_preview.m_skin_mats);
+            vg::vg_skinMeshCpu(rig_preview.m_asset.m_mesh, rig_preview.m_skin_mats, rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
+            biomech_flesh.initFromMesh(rig_preview.m_asset.m_mesh, rig_preview.m_asset.m_armature, rig_preview.m_skinned_pos);
+            rig_preview_gpu.updateDynamicVertices(rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
+        }
+
+        // Configurar capas anatómicas en modo Écorché + silueta X-Ray e iluminación de estudio PBR
+        anatomy_layers.m_skin_mode = 1;
+        anatomy_layers.m_show_bones = true;
+        anatomy_layers.m_show_muscles = true;
+        anatomy_layers.m_show_tendons = true;
+        anatomy_layers.m_show_ligaments = true;
+        show_biomech_overlay = false;
+        show_biomech_hitboxes = false;
+        demo_muscle_wave = true;
+        demo_muscle_phase_sec = 0.0f;
+
+        pbr_cfg.m_enabled = true;
+        pbr_cfg.m_shadows_enabled = true;
+        pbr_cfg.m_point_light_enabled = true;
+        pbr_cfg.m_point_light_pos = {1.8f, 2.2f, 2.4f};
+        pbr_cfg.m_point_light_intensity = 14.0f;
+        pbr_cfg.m_exposure = 1.15f;
+
+        camera.position = {1.45f, 1.32f, 2.45f};
+        camera.target = {0.0f, 0.92f, 0.0f};
+        camera.up = {0.0f, 1.0f, 0.0f};
+        camera.fovy = 42.0f;
+
+        capturePlaySnapshot();
+        physics_steps = 0;
+    };
+
     // Pista de cámara cinematográfica y exportador de secuencias PNG HQ (Hito 16.2)
     vg::VG_CameraTrack cam_track;
     bool cam_track_playing = false;
@@ -727,6 +800,19 @@ int main(int argc, char** argv) {
             }
 
             accumulator_sec += frame_dt_sec;
+            if (demo_muscle_wave && biomech_binding.m_active && !biomech_system.m_muscles.empty()) {
+                demo_muscle_phase_sec += frame_dt_sec;
+                const float w_arm = 0.5f + 0.5f * std::sin(demo_muscle_phase_sec * 2.2f);
+                const float w_leg = 0.5f + 0.5f * std::sin(demo_muscle_phase_sec * 1.6f + 1.2f);
+                biomech_system.setMuscleActivationByKeyword("biceps_l", w_arm);
+                biomech_system.setMuscleActivationByKeyword("triceps_l", 1.0f - w_arm);
+                biomech_system.setMuscleActivationByKeyword("biceps_r", 1.0f - w_arm);
+                biomech_system.setMuscleActivationByKeyword("triceps_r", w_arm);
+                biomech_system.setMuscleActivationByKeyword("hamstring", w_leg * 0.7f);
+                biomech_system.setMuscleActivationByKeyword("quadriceps", (1.0f - w_leg) * 0.7f);
+                biomech_system.setMuscleActivationByKeyword("abdominals", 0.65f);
+                biomech_system.setMuscleActivationByKeyword("erector", 0.65f);
+            }
             while (accumulator_sec >= fixed_dt_sec) {
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
@@ -851,7 +937,10 @@ int main(int argc, char** argv) {
                 pbr_renderer.drawAssetGpu(static_level_gpu, static_level_asset, vg::VG_Vec3(0.0f), true);
             }
             pbr_renderer.drawRigidBodies(rigid_bodies, true, skip_bone_boxes);
-            if (rig_preview.m_active) {
+            if (biomech_binding.m_active) {
+                pbr_renderer.drawAnatomicalHuman(rigid_bodies, biomech_system, biomech_binding, anatomy_layers, true);
+            }
+            if (rig_preview.m_active && (!biomech_binding.m_active || anatomy_layers.m_skin_mode == 2)) {
                 pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, true);
             }
             pbr_renderer.endShadowPass();
@@ -869,8 +958,30 @@ int main(int argc, char** argv) {
                 pbr_renderer.drawGroundPlane(solver.m_ground_y_m);
             }
             pbr_renderer.drawRigidBodies(rigid_bodies, false, skip_bone_boxes);
+            if (biomech_binding.m_active) {
+                pbr_renderer.drawAnatomicalHuman(rigid_bodies, biomech_system, biomech_binding, anatomy_layers, false);
+            }
             if (rig_preview.m_active) {
-                pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, false);
+                if (!biomech_binding.m_active || anatomy_layers.m_skin_mode == 2) {
+                    pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, false);
+                } else if (anatomy_layers.m_skin_mode == 1) {
+                    // Silueta translúcida X-Ray sobre huesos, músculos, tendones y ligamentos 3D
+                    const auto& m_idx = rig_preview.m_asset.m_mesh.m_indices;
+                    const auto& m_pos = rig_preview.m_skinned_pos;
+                    const Color xray_col{160, 215, 245, 58};
+                    for (vg::VG_Size ti = 0; ti + 2 < m_idx.size(); ti += 3) {
+                        const vg::VG_Index i0 = m_idx[ti];
+                        const vg::VG_Index i1 = m_idx[ti + 1];
+                        const vg::VG_Index i2 = m_idx[ti + 2];
+                        if (i0 < m_pos.size() && i1 < m_pos.size() && i2 < m_pos.size()) {
+                            const Vector3 v0 = vg::vg_toRaylib(m_pos[i0] + rig_render_offset);
+                            const Vector3 v1 = vg::vg_toRaylib(m_pos[i1] + rig_render_offset);
+                            const Vector3 v2 = vg::vg_toRaylib(m_pos[i2] + rig_render_offset);
+                            DrawLine3D(v0, v1, xray_col);
+                            DrawLine3D(v1, v2, xray_col);
+                        }
+                    }
+                }
             }
             if (!seq_exporting && show_biomech_overlay && !biomech_system.empty()) {
                 vg::vg_drawBiomechOverlay(rigid_bodies, biomech_system);
@@ -1094,6 +1205,9 @@ int main(int argc, char** argv) {
                     is_playing = true;
                     physics_steps = 0;
                 }
+                if (ImGui::MenuItem("Load Anatomical Human (Bones/Muscles/Tendons/Ligaments)")) {
+                    loadAnatomicalHumanShowcase();
+                }
                 if (ImGui::MenuItem("Reset Scene")) {
                     resetGrab();
                     buildInitialEditorScene(scene, particles, solver, rigid_bodies);
@@ -1106,6 +1220,10 @@ int main(int argc, char** argv) {
                     dock_initialized = false;
                 }
                 ImGui::EndMenu();
+            }
+            ImGui::Separator();
+            if (ImGui::Button("Anatomical Human")) {
+                loadAnatomicalHumanShowcase();
             }
             ImGui::Separator();
             if (ImGui::Button(is_playing ? "Pause" : "Play")) {
@@ -1663,25 +1781,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!rig_preview.m_active) {
-                    if (ImGui::Button("Load & Spawn Biomech Humanoid")) {
-                        rig_preview.load("assets/humanoid_rig.glb", rig_preview_gpu);
-                        if (rig_preview.m_active && rig_preview.m_asset.hasArmature()) {
-                            biomech_system.clear();
-                            biomech_binding.clear();
-                            vg::vg_buildBiomechRigFromArmature(
-                                rig_preview.m_asset.m_armature,
-                                rigid_bodies,
-                                biomech_system,
-                                biomech_binding,
-                                rig_preview.m_offset + vg::VG_Vec3(0.0f, 0.35f, 0.0f),
-                                1
-                            );
-                            biomech_binding.syncGlobalPoseFromRigids(rigid_bodies, rig_preview.m_global_pose);
-                            rig_preview.m_asset.m_armature.computeSkinMatrices(rig_preview.m_global_pose, rig_preview.m_skin_mats);
-                            vg::vg_skinMeshCpu(rig_preview.m_asset.m_mesh, rig_preview.m_skin_mats, rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
-                            biomech_flesh.initFromMesh(rig_preview.m_asset.m_mesh, rig_preview.m_asset.m_armature, rig_preview.m_skinned_pos);
-                            has_play_snapshot = false;
-                        }
+                    if (ImGui::Button("Load Anatomical Human (Full 3D)")) {
+                        loadAnatomicalHumanShowcase();
                     }
                 }
             }
@@ -1738,13 +1839,22 @@ int main(int argc, char** argv) {
                 }
                 if (rig_preview.m_asset.hasArmature()) {
                     ImGui::Separator();
-                    ImGui::TextDisabled("XPBD Biomechanics (Joints, Ligaments & Muscles)");
-                    ImGui::Text("Joints: %zu | Ligaments: %zu | Muscles: %zu",
+                    ImGui::TextDisabled("XPBD Biomechanics (Bones, Muscles, Tendons & Ligaments)");
+                    ImGui::Text("Bones: %zu | Joints: %zu | Ligaments: %zu",
+                        biomech_binding.m_bone_to_rigid.size(),
                         biomech_system.m_joints.size(),
-                        biomech_system.m_ligaments.size(),
-                        biomech_system.m_muscles.size());
-                    ImGui::Checkbox("Show Joints, Ligaments & Muscles", &show_biomech_overlay);
+                        biomech_system.m_ligaments.size());
+                    ImGui::Text("Muscles: %zu | Dedicated Tendons: %zu",
+                        biomech_system.m_muscles.size(),
+                        biomech_system.m_tendons.size());
+                    ImGui::Combo("Skin Layer", &anatomy_layers.m_skin_mode, "Hidden (Ecorche)\0X-Ray Wireframe\0Solid PBR Skin\0");
+                    ImGui::Checkbox("3D Ivory Bones", &anatomy_layers.m_show_bones);
+                    ImGui::Checkbox("3D Volumetric Muscles", &anatomy_layers.m_show_muscles);
+                    ImGui::Checkbox("3D Collagen Tendons", &anatomy_layers.m_show_tendons);
+                    ImGui::Checkbox("3D Joint Ligaments", &anatomy_layers.m_show_ligaments);
+                    ImGui::Checkbox("Debug Lines Overlay", &show_biomech_overlay);
                     ImGui::Checkbox("Show Bone Hitboxes", &show_biomech_hitboxes);
+                    ImGui::Checkbox("Auto Demo Flex Wave (in Play)", &demo_muscle_wave);
                     ImGui::Checkbox("Soft Tissue / Flesh Simulation", &biomech_flesh.m_enabled);
                     if (biomech_flesh.m_enabled) {
                         ImGui::SliderFloat("Flesh Stiffness", &biomech_flesh.m_stiffness, 60.0f, 500.0f, "%.0f");

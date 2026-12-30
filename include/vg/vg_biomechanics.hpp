@@ -62,7 +62,7 @@ struct VG_LigamentConstraint {
     uint8_t m_torn = 0;
 };
 
-// Fibra muscular contráctil activa (XPBD):
+// Fibra muscular contráctil activa (Unidad Músculo-Tendón Hill-type en XPBD):
 // Al activar a(t) in [0, 1], su longitud objetivo se acorta L_target = L0 * (1 - max_contraction * a),
 // generando tracción y torque real sobre los dos huesos unidos.
 struct VG_MuscleFiberConstraint {
@@ -76,6 +76,24 @@ struct VG_MuscleFiberConstraint {
     VG_Real m_activation = 0.0f;           // Señal neural a(t) en [0, 1]
     VG_Real m_peak_compliance = 0.00018f;  // Compliance XPBD a activación máxima (a = 1)
     VG_Real m_current_tension = 0.0f;      // Lectura normalizada [0, 1+] para mapa de calor
+    VG_Real m_belly_radius_m = 0.024f;     // Radio anatómico del vientre muscular en reposo
+    VG_Real m_proximal_tendon_frac = 0.20f;// Fracción tendinosa proximal (inserción hueso A)
+    VG_Real m_distal_tendon_frac = 0.22f;  // Fracción tendinosa distal (inserción hueso B)
+};
+
+// Tendón anatómico dedicado (colágeno denso con retroceso elástico: Aquiles, rotuliano, bicipital, etc.)
+struct VG_TendonConstraint {
+    std::string m_name;
+    VG_Index m_body_a = 0;
+    VG_Index m_body_b = 0;
+    VG_Vec3 m_local_anchor_a{0.0f};
+    VG_Vec3 m_local_anchor_b{0.0f};
+    VG_Real m_rest_length_m = 0.12f;
+    VG_Real m_radius_m = 0.009f;
+    VG_Real m_compliance = 0.00003f;       // Colágeno muy rígido con ligera elasticidad
+    VG_Real m_rupture_strain = 0.65f;
+    VG_Real m_current_strain = 0.0f;
+    uint8_t m_ruptured = 0;
 };
 
 namespace detail {
@@ -191,16 +209,18 @@ inline std::string toLowerCopy(const std::string& s) {
 struct VG_BiomechSystem {
     std::vector<VG_JointConstraint> m_joints;
     std::vector<VG_LigamentConstraint> m_ligaments;
+    std::vector<VG_TendonConstraint> m_tendons;
     std::vector<VG_MuscleFiberConstraint> m_muscles;
 
     void clear() {
         m_joints.clear();
         m_ligaments.clear();
+        m_tendons.clear();
         m_muscles.clear();
     }
 
     bool empty() const {
-        return m_joints.empty() && m_ligaments.empty() && m_muscles.empty();
+        return m_joints.empty() && m_ligaments.empty() && m_tendons.empty() && m_muscles.empty();
     }
 
     void relaxAllMuscles() {
@@ -398,6 +418,33 @@ struct VG_BiomechSystem {
             );
         }
 
+        // 2b. Resolver tendones anatómicos (colágeno denso con almacenamiento elástico)
+        for (VG_TendonConstraint& ten : m_tendons) {
+            if (ten.m_ruptured != 0 || ten.m_body_a >= bcount || ten.m_body_b >= bcount) {
+                continue;
+            }
+            const VG_Vec3 p_a = bodies.m_positions[ten.m_body_a] + (bodies.m_orientations[ten.m_body_a] * ten.m_local_anchor_a);
+            const VG_Vec3 p_b = bodies.m_positions[ten.m_body_b] + (bodies.m_orientations[ten.m_body_b] * ten.m_local_anchor_b);
+            const VG_Vec3 diff = p_a - p_b;
+            const VG_Real dist = glm::length(diff);
+            const VG_Real slack_len = ten.m_rest_length_m * 1.04f;
+            if (dist <= slack_len) {
+                ten.m_current_strain = 0.0f;
+                continue;
+            }
+            const VG_Real stretch = dist - slack_len;
+            ten.m_current_strain = stretch / std::max(ten.m_rest_length_m, 1e-4f);
+            if (ten.m_rupture_strain > 0.0f && ten.m_current_strain > ten.m_rupture_strain) {
+                ten.m_ruptured = 1;
+                continue;
+            }
+            detail::applyRigidPosImpulseXPBD(
+                bodies, ten.m_body_a, ten.m_body_b,
+                ten.m_local_anchor_a, ten.m_local_anchor_b,
+                diff / dist, stretch, ten.m_compliance, h_sec
+            );
+        }
+
         // 3. Resolver fibras musculares contráctiles activas (generan fuerza y torque reales)
         for (VG_MuscleFiberConstraint& mus : m_muscles) {
             if (mus.m_body_a >= bcount || mus.m_body_b >= bcount) continue;
@@ -575,11 +622,19 @@ struct VG_BiomechRigBinding {
     VG_SignedIndex m_no_collide_group = 1;
     std::vector<VG_Index> m_bone_to_rigid;
     std::vector<VG_Mat4> m_body_to_bone_local; // Transform de hueso en el marco local de su cuerpo rígido
+    std::vector<std::string> m_bone_names;
+    std::vector<VG_Vec3> m_bone_local_head;    // Extremo proximal del hueso en espacio local del cuerpo rígido
+    std::vector<VG_Vec3> m_bone_local_tail;    // Extremo distal del hueso en espacio local del cuerpo rígido
+    std::vector<VG_Real> m_bone_shaft_radius_m;// Radio de la diáfisis ósea para renderizado anatómico 3D
 
     void clear() {
         m_active = false;
         m_bone_to_rigid.clear();
         m_body_to_bone_local.clear();
+        m_bone_names.clear();
+        m_bone_local_head.clear();
+        m_bone_local_tail.clear();
+        m_bone_shaft_radius_m.clear();
     }
 
     // Reconstruye las matrices globales de cada hueso desde las posiciones/rotaciones simuladas
@@ -623,6 +678,10 @@ inline bool vg_buildBiomechRigFromArmature(
     out_binding.m_no_collide_group = no_collide_group;
     out_binding.m_bone_to_rigid.resize(bone_count, 0);
     out_binding.m_body_to_bone_local.resize(bone_count, VG_Mat4(1.0f));
+    out_binding.m_bone_names.resize(bone_count);
+    out_binding.m_bone_local_head.resize(bone_count, VG_Vec3(0.0f));
+    out_binding.m_bone_local_tail.resize(bone_count, VG_Vec3(0.0f));
+    out_binding.m_bone_shaft_radius_m.resize(bone_count, 0.018f);
 
     std::vector<VG_Vec3> bone_dirs(bone_count, VG_Vec3(0.0f, 1.0f, 0.0f));
     std::vector<VG_Vec3> bone_centers_w(bone_count, VG_Vec3(0.0f));
@@ -631,10 +690,11 @@ inline bool vg_buildBiomechRigFromArmature(
     for (VG_Size i = 0; i < bone_count; ++i) {
         const VG_Bone& bone = armature.m_bones[i];
         const VG_Vec3 head_w = world_offset + VG_Vec3(rest_global[i][3]);
+        out_binding.m_bone_names[i] = bone.m_name;
 
         // Determinar dirección del segmento óseo hacia hijos o continuando desde el padre
         VG_Vec3 tail_dir(0.0f, 1.0f, 0.0f);
-        VG_Real seg_len = std::max(0.14f, bone.m_length_m);
+        VG_Real seg_len = std::max(0.10f, bone.m_length_m);
 
         VG_Vec3 child_avg(0.0f);
         VG_Index child_count = 0;
@@ -647,11 +707,17 @@ inline bool vg_buildBiomechRigFromArmature(
 
         const std::string lname = detail::toLowerCopy(bone.m_name);
         const bool is_arm = (lname.find("arm") != std::string::npos);
+        const bool is_hand = (lname.find("hand") != std::string::npos);
         const bool is_leg = (lname.find("thigh") != std::string::npos || lname.find("shin") != std::string::npos || lname.find("leg") != std::string::npos);
+        const bool is_foot = (lname.find("foot") != std::string::npos);
+        const bool is_neck = (lname.find("neck") != std::string::npos);
         const bool is_torso = (lname.find("pelvis") != std::string::npos || lname.find("spine") != std::string::npos || lname.find("chest") != std::string::npos);
         const bool is_head = (lname.find("head") != std::string::npos);
 
-        if (child_count == 1) {
+        if (is_foot) {
+            tail_dir = VG_Vec3(0.0f, 0.0f, 1.0f);
+            seg_len = 0.19f;
+        } else if (child_count == 1) {
             const VG_Vec3 diff = child_avg - head_w;
             const VG_Real dlen = glm::length(diff);
             if (dlen > 1e-4f) {
@@ -659,9 +725,8 @@ inline bool vg_buildBiomechRigFromArmature(
                 seg_len = dlen;
             }
         } else if (child_count > 1 && is_torso) {
-            // Para pelvis o pecho con varios hijos (columna + brazos/piernas), orientar hacia arriba (+Y)
             tail_dir = VG_Vec3(0.0f, 1.0f, 0.0f);
-            seg_len = (lname.find("pelvis") != std::string::npos) ? 0.18f : 0.22f;
+            seg_len = (lname.find("pelvis") != std::string::npos) ? 0.15f : 0.21f;
         } else if (bone.m_parent_bone >= 0) {
             const VG_Vec3 phead = world_offset + VG_Vec3(rest_global[static_cast<VG_Size>(bone.m_parent_bone)][3]);
             const VG_Vec3 diff = head_w - phead;
@@ -671,12 +736,14 @@ inline bool vg_buildBiomechRigFromArmature(
             }
             if (is_leg) {
                 tail_dir = VG_Vec3(0.0f, -1.0f, 0.0f);
-                seg_len = 0.42f;
+                seg_len = 0.41f;
             } else if (is_head) {
                 tail_dir = VG_Vec3(0.0f, 1.0f, 0.0f);
-                seg_len = 0.20f;
+                seg_len = 0.19f;
+            } else if (is_hand) {
+                seg_len = 0.15f;
             } else if (is_arm) {
-                seg_len = 0.26f;
+                seg_len = 0.25f;
             }
         }
 
@@ -691,31 +758,56 @@ inline bool vg_buildBiomechRigFromArmature(
             body_q = glm::angleAxis(std::acos(std::clamp(dot_y, -1.0f, 1.0f)), rot_axis);
         }
 
-        // Dimensiones y masa anatómica aproximada (humano adulto ~72 kg)
-        VG_Real radius = 0.055f;
-        VG_Real mass_kg = 2.5f;
-        VG_Vec3 half_extents(radius, std::max(0.06f, seg_len * 0.48f), radius);
+        // Dimensiones, masa anatómica (~74 kg adulto) y radio de diáfisis ósea
+        VG_Real radius = 0.048f;
+        VG_Real mass_kg = 2.0f;
+        VG_Real shaft_r = 0.016f;
+        VG_Vec3 half_extents(radius, std::max(0.05f, seg_len * 0.48f), radius);
+        VG_Vec3 center_w = head_w + tail_dir * (seg_len * 0.5f);
+
         if (is_torso) {
-            half_extents = VG_Vec3(0.14f, std::max(0.09f, seg_len * 0.48f), 0.095f);
-            mass_kg = (lname.find("chest") != std::string::npos) ? 14.0f : 11.0f;
+            half_extents = VG_Vec3(0.145f, std::max(0.075f, seg_len * 0.48f), 0.095f);
+            mass_kg = (lname.find("chest") != std::string::npos) ? 14.5f : 11.0f;
+            shaft_r = (lname.find("pelvis") != std::string::npos) ? 0.032f : 0.024f;
+        } else if (is_neck) {
+            half_extents = VG_Vec3(0.048f, std::max(0.045f, seg_len * 0.48f), 0.048f);
+            mass_kg = 1.6f;
+            shaft_r = 0.018f;
         } else if (is_head) {
-            half_extents = VG_Vec3(0.095f, 0.11f, 0.10f);
-            mass_kg = 4.8f;
+            half_extents = VG_Vec3(0.088f, 0.105f, 0.095f);
+            mass_kg = 4.6f;
+            shaft_r = 0.068f;
+        } else if (is_foot) {
+            // Caja plana para el pie: en espacio local +Y es hacia la punta (+Z mundo) y +Z local es abajo/arriba
+            half_extents = VG_Vec3(0.045f, 0.105f, 0.032f);
+            mass_kg = 1.1f;
+            shaft_r = 0.016f;
+            center_w = head_w + VG_Vec3(0.0f, -0.045f, 0.065f);
         } else if (is_leg) {
-            radius = (lname.find("thigh") != std::string::npos) ? 0.065f : 0.052f;
+            radius = (lname.find("thigh") != std::string::npos) ? 0.066f : 0.050f;
             half_extents = VG_Vec3(radius, std::max(0.12f, seg_len * 0.48f), radius);
-            mass_kg = (lname.find("thigh") != std::string::npos) ? 8.0f : 4.2f;
+            mass_kg = (lname.find("thigh") != std::string::npos) ? 8.2f : 3.8f;
+            shaft_r = (lname.find("thigh") != std::string::npos) ? 0.021f : 0.017f;
+        } else if (is_hand) {
+            half_extents = VG_Vec3(0.032f, 0.072f, 0.016f);
+            mass_kg = 0.55f;
+            shaft_r = 0.011f;
         } else if (is_arm) {
-            radius = (lname.find("upper") != std::string::npos) ? 0.048f : 0.040f;
-            half_extents = VG_Vec3(radius, std::max(0.09f, seg_len * 0.48f), radius);
-            mass_kg = (lname.find("upper") != std::string::npos) ? 2.4f : 1.6f;
+            radius = (lname.find("upper") != std::string::npos) ? 0.046f : 0.038f;
+            half_extents = VG_Vec3(radius, std::max(0.085f, seg_len * 0.48f), radius);
+            mass_kg = (lname.find("upper") != std::string::npos) ? 2.3f : 1.4f;
+            shaft_r = (lname.find("upper") != std::string::npos) ? 0.016f : 0.013f;
         }
 
-        const VG_Vec3 center_w = head_w + tail_dir * (seg_len * 0.5f);
         const VG_Index r_idx = bodies.addBox(center_w, half_extents, mass_kg, body_q);
         bodies.m_no_collide_group[r_idx] = no_collide_group;
 
         out_binding.m_bone_to_rigid[i] = r_idx;
+        out_binding.m_bone_shaft_radius_m[i] = shaft_r;
+        const VG_Quat q_inv = glm::conjugate(body_q);
+        out_binding.m_bone_local_head[i] = q_inv * (head_w - center_w);
+        out_binding.m_bone_local_tail[i] = q_inv * ((head_w + tail_dir * seg_len) - center_w);
+
         bone_dirs[i] = tail_dir;
         bone_centers_w[i] = center_w;
 
@@ -780,14 +872,33 @@ inline bool vg_buildBiomechRigFromArmature(
             joint.m_local_ortho_b = qb_inv * shared_ortho_w;
             joint.m_swing_limit_rad = 0.45f; // Columna limitada ~25 deg por segmento
             joint.m_twist_limit_rad = 0.35f;
-        } else if (lname.find("head") != std::string::npos) {
+        } else if (lname.find("foot") != std::string::npos) {
+            // Tobillo: bisagra en eje X (flexión dorsal y plantar)
+            joint.m_type = VG_JointType::Hinge;
+            const VG_Vec3 ankle_hinge_w(1.0f, 0.0f, 0.0f);
+            joint.m_local_axis_a = qa_inv * shared_axis_w;
+            joint.m_local_axis_b = qb_inv * shared_axis_w;
+            joint.m_local_ortho_a = qa_inv * ankle_hinge_w;
+            joint.m_local_ortho_b = qb_inv * ankle_hinge_w;
+            joint.m_hinge_min_rad = -0.55f;
+            joint.m_hinge_max_rad = 0.75f;
+        } else if (lname.find("hand") != std::string::npos) {
+            // Muñeca: cono suave
             joint.m_type = VG_JointType::ConeTwist;
             joint.m_local_axis_a = qa_inv * shared_axis_w;
             joint.m_local_axis_b = qb_inv * shared_axis_w;
             joint.m_local_ortho_a = qa_inv * shared_ortho_w;
             joint.m_local_ortho_b = qb_inv * shared_ortho_w;
-            joint.m_swing_limit_rad = 0.65f;
-            joint.m_twist_limit_rad = 0.85f;
+            joint.m_swing_limit_rad = 0.95f;
+            joint.m_twist_limit_rad = 0.45f;
+        } else if (lname.find("neck") != std::string::npos || lname.find("head") != std::string::npos) {
+            joint.m_type = VG_JointType::ConeTwist;
+            joint.m_local_axis_a = qa_inv * shared_axis_w;
+            joint.m_local_axis_b = qb_inv * shared_axis_w;
+            joint.m_local_ortho_a = qa_inv * shared_ortho_w;
+            joint.m_local_ortho_b = qb_inv * shared_ortho_w;
+            joint.m_swing_limit_rad = 0.55f;
+            joint.m_twist_limit_rad = 0.75f;
         } else {
             // Hombros y caderas: rango amplio ConeTwist
             joint.m_type = VG_JointType::ConeTwist;
@@ -820,7 +931,7 @@ inline bool vg_buildBiomechRigFromArmature(
             biomech.m_ligaments.push_back(lig);
         }
 
-        // Par de músculos agonista / antagonista con brazo de palanca anatómico a través de la articulación
+        // Par de músculos agonista / antagonista con brazo de palanca anatómico y vientre volumétrico
         auto addMusclePair = [&](
             const std::string& flex_name,
             const std::string& ext_name,
@@ -828,7 +939,8 @@ inline bool vg_buildBiomechRigFromArmature(
             VG_Real lever_arm_m,
             VG_Real span_a_m,
             VG_Real span_b_m,
-            VG_Real peak_comp
+            VG_Real peak_comp,
+            VG_Real belly_r_m
         ) {
             const VG_Vec3 lever = glm::normalize(lever_dir_w);
             const VG_Vec3 a_flex = pivot_w - shared_axis_w * span_a_m + lever * lever_arm_m;
@@ -842,6 +954,7 @@ inline bool vg_buildBiomechRigFromArmature(
             m_flex.m_rest_length_m = glm::length(b_flex - a_flex);
             m_flex.m_max_contraction = 0.42f;
             m_flex.m_peak_compliance = peak_comp;
+            m_flex.m_belly_radius_m = belly_r_m;
             biomech.m_muscles.push_back(m_flex);
 
             const VG_Vec3 a_ext = pivot_w - shared_axis_w * span_a_m - lever * lever_arm_m;
@@ -855,24 +968,81 @@ inline bool vg_buildBiomechRigFromArmature(
             m_ext.m_rest_length_m = glm::length(b_ext - a_ext);
             m_ext.m_max_contraction = 0.40f;
             m_ext.m_peak_compliance = peak_comp;
+            m_ext.m_belly_radius_m = belly_r_m * 0.92f;
             biomech.m_muscles.push_back(m_ext);
+        };
+
+        auto addTendon = [&](const std::string& tname, const VG_Vec3& a_w, const VG_Vec3& b_w, VG_Real rad_m) {
+            VG_TendonConstraint ten{};
+            ten.m_name = tname;
+            ten.m_body_a = body_a;
+            ten.m_body_b = body_b;
+            ten.m_local_anchor_a = qa_inv * (a_w - bodies.m_positions[body_a]);
+            ten.m_local_anchor_b = qb_inv * (b_w - bodies.m_positions[body_b]);
+            ten.m_rest_length_m = glm::length(b_w - a_w);
+            ten.m_radius_m = rad_m;
+            biomech.m_tendons.push_back(ten);
         };
 
         const std::string side_tag = (lname.find("_l") != std::string::npos) ? "_L"
                                    : (lname.find("_r") != std::string::npos) ? "_R" : "";
         if (lname.find("forearm") != std::string::npos || lname.find("elbow") != std::string::npos) {
-            addMusclePair("Biceps" + side_tag, "Triceps" + side_tag, VG_Vec3(0.0f, 0.0f, 1.0f), 0.055f, 0.14f, 0.11f, 0.00018f);
+            addMusclePair("Biceps" + side_tag, "Triceps" + side_tag, VG_Vec3(0.0f, 0.0f, 1.0f), 0.042f, 0.14f, 0.11f, 0.00018f, 0.024f);
+            addTendon("BicepsDistalTendon" + side_tag, pivot_w - shared_axis_w * 0.04f + VG_Vec3(0.0f, 0.0f, 0.036f), pivot_w + shared_axis_w * 0.07f + VG_Vec3(0.0f, 0.0f, 0.032f), 0.007f);
+            addTendon("TricepsOlecranonTendon" + side_tag, pivot_w - shared_axis_w * 0.05f - VG_Vec3(0.0f, 0.0f, 0.038f), pivot_w + shared_axis_w * 0.04f - VG_Vec3(0.0f, 0.0f, 0.035f), 0.008f);
         } else if (lname.find("upperarm") != std::string::npos) {
-            addMusclePair("Deltoid" + side_tag, "Latissimus" + side_tag, VG_Vec3(0.0f, 1.0f, 0.0f), 0.075f, 0.10f, 0.13f, 0.00022f);
+            addMusclePair("Deltoid" + side_tag, "Latissimus" + side_tag, VG_Vec3(0.0f, 1.0f, 0.0f), 0.062f, 0.10f, 0.13f, 0.00022f, 0.032f);
+            addTendon("RotatorCuffTendon" + side_tag, pivot_w + VG_Vec3(0.0f, 0.04f, 0.03f), pivot_w + shared_axis_w * 0.08f + VG_Vec3(0.0f, 0.02f, 0.02f), 0.008f);
+        } else if (lname.find("hand") != std::string::npos) {
+            addMusclePair("ForearmFlexor" + side_tag, "ForearmExtensor" + side_tag, VG_Vec3(0.0f, 0.0f, 1.0f), 0.024f, 0.13f, 0.05f, 0.00024f, 0.014f);
+            addTendon("CarpalFlexorTendon" + side_tag, pivot_w - shared_axis_w * 0.06f + VG_Vec3(0.0f, 0.0f, 0.020f), pivot_w + shared_axis_w * 0.05f + VG_Vec3(0.0f, 0.0f, 0.015f), 0.0055f);
         } else if (lname.find("shin") != std::string::npos || lname.find("knee") != std::string::npos) {
-            addMusclePair("Hamstring" + side_tag, "Quadriceps" + side_tag, VG_Vec3(0.0f, 0.0f, -1.0f), 0.068f, 0.18f, 0.15f, 0.00014f);
+            addMusclePair("Hamstring" + side_tag, "Quadriceps" + side_tag, VG_Vec3(0.0f, 0.0f, -1.0f), 0.055f, 0.21f, 0.14f, 0.00014f, 0.036f);
+            addTendon("PatellarTendon" + side_tag, pivot_w - shared_axis_w * 0.04f + VG_Vec3(0.0f, 0.0f, 0.052f), pivot_w + shared_axis_w * 0.08f + VG_Vec3(0.0f, 0.0f, 0.046f), 0.011f);
+        } else if (lname.find("foot") != std::string::npos) {
+            const VG_Vec3 calf_origin = pivot_w + VG_Vec3(0.0f, 0.24f, -0.042f);
+            const VG_Vec3 heel_insert = pivot_w + VG_Vec3(0.0f, -0.045f, -0.042f);
+            VG_MuscleFiberConstraint calf{};
+            calf.m_name = "Gastrocnemius" + side_tag;
+            calf.m_body_a = body_a;
+            calf.m_body_b = body_b;
+            calf.m_local_origin_a = qa_inv * (calf_origin - bodies.m_positions[body_a]);
+            calf.m_local_insert_b = qb_inv * (heel_insert - bodies.m_positions[body_b]);
+            calf.m_rest_length_m = glm::length(heel_insert - calf_origin);
+            calf.m_max_contraction = 0.36f;
+            calf.m_peak_compliance = 0.00014f;
+            calf.m_belly_radius_m = 0.030f;
+            calf.m_proximal_tendon_frac = 0.16f;
+            calf.m_distal_tendon_frac = 0.38f; // Tendón de Aquiles largo
+            biomech.m_muscles.push_back(calf);
+
+            const VG_Vec3 tib_origin = pivot_w + VG_Vec3(0.0f, 0.22f, 0.038f);
+            const VG_Vec3 arch_insert = pivot_w + VG_Vec3(0.0f, -0.025f, 0.085f);
+            VG_MuscleFiberConstraint tib{};
+            tib.m_name = "TibialisAnterior" + side_tag;
+            tib.m_body_a = body_a;
+            tib.m_body_b = body_b;
+            tib.m_local_origin_a = qa_inv * (tib_origin - bodies.m_positions[body_a]);
+            tib.m_local_insert_b = qb_inv * (arch_insert - bodies.m_positions[body_b]);
+            tib.m_rest_length_m = glm::length(arch_insert - tib_origin);
+            tib.m_max_contraction = 0.34f;
+            tib.m_peak_compliance = 0.00018f;
+            tib.m_belly_radius_m = 0.020f;
+            biomech.m_muscles.push_back(tib);
+
+            // Tendón de Aquiles (el más fuerte del cuerpo humano)
+            addTendon("AchillesTendon" + side_tag, pivot_w + VG_Vec3(0.0f, 0.12f, -0.044f), heel_insert, 0.0115f);
         } else if (lname.find("thigh") != std::string::npos) {
-            addMusclePair("HipFlexor" + side_tag, "Gluteus" + side_tag, VG_Vec3(0.0f, 0.0f, 1.0f), 0.085f, 0.11f, 0.16f, 0.00014f);
+            addMusclePair("HipFlexor" + side_tag, "Gluteus" + side_tag, VG_Vec3(0.0f, 0.0f, 1.0f), 0.072f, 0.11f, 0.16f, 0.00014f, 0.040f);
         } else if (lname.find("spine") != std::string::npos || lname.find("chest") != std::string::npos) {
             addMusclePair("Abdominals_" + armature.m_bones[i].m_name, "Erector_" + armature.m_bones[i].m_name,
-                VG_Vec3(0.0f, 0.0f, 1.0f), 0.095f, 0.10f, 0.11f, 0.00012f);
-        } else if (lname.find("head") != std::string::npos) {
-            addMusclePair("NeckFlexor", "Trapezius", VG_Vec3(0.0f, 0.0f, 1.0f), 0.065f, 0.09f, 0.08f, 0.00020f);
+                VG_Vec3(0.0f, 0.0f, 1.0f), 0.088f, 0.10f, 0.11f, 0.00012f, 0.036f);
+        } else if (lname.find("neck") != std::string::npos || lname.find("head") != std::string::npos) {
+            addMusclePair("Sternocleidomastoid_" + armature.m_bones[i].m_name, "Trapezius_" + armature.m_bones[i].m_name,
+                VG_Vec3(0.0f, 0.0f, 1.0f), 0.050f, 0.07f, 0.07f, 0.00020f, 0.018f);
+            if (lname.find("head") != std::string::npos) {
+                addTendon("NuchalTendon", pivot_w + VG_Vec3(0.0f, -0.08f, -0.042f), pivot_w + VG_Vec3(0.0f, 0.04f, -0.048f), 0.0075f);
+            }
         }
     }
 

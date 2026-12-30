@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vg/vg_asset_types.hpp"
+#include "vg/vg_biomechanics.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_triangle_bvh.hpp"
 #include "vg/vg_types.hpp"
@@ -39,6 +40,15 @@ struct VG_PbrRenderSettings {
     VG_Vec3 m_point_light_pos{2.5f, 3.8f, 3.5f};
     VG_Vec3 m_point_light_rgb{1.0f, 0.84f, 0.66f};
     float m_point_light_intensity = 12.0f;
+};
+
+// Capas anatómicas visibles del humano biomecánico en el renderizador PBR
+struct VG_AnatomyLayerSettings {
+    int m_skin_mode = 1; // 0 = Oculta (Écorché puro), 1 = Malla X-Ray translúcida, 2 = Piel sólida PBR
+    bool m_show_bones = true;
+    bool m_show_muscles = true;
+    bool m_show_tendons = true;
+    bool m_show_ligaments = true;
 };
 
 struct VG_PbrSubMeshGpu {
@@ -424,9 +434,11 @@ void main() {
         m_loc_pbr_shadow_bias = GetShaderLocation(m_pbr_shader, "uShadowBias");
         m_loc_pbr_exposure = GetShaderLocation(m_pbr_shader, "uExposure");
 
-        // Primitivas compartidas para cajas rígidas y plano de suelo receptor de sombras
+        // Primitivas compartidas para cajas rígidas, anatomía 3D y plano de suelo receptor de sombras
         m_box_mesh = GenMeshCube(1.0f, 1.0f, 1.0f);
         m_ground_mesh = GenMeshPlane(60.0f, 60.0f, 1, 1);
+        m_sphere_mesh = GenMeshSphere(1.0f, 14, 10);
+        m_cylinder_mesh = GenMeshCylinder(1.0f, 1.0f, 12);
 
         Image white_img = GenImageColor(2, 2, WHITE);
         m_white_tex = LoadTextureFromImage(white_img);
@@ -447,6 +459,8 @@ void main() {
         if (!m_initialized) return;
         UnloadMesh(m_box_mesh);
         UnloadMesh(m_ground_mesh);
+        UnloadMesh(m_sphere_mesh);
+        UnloadMesh(m_cylinder_mesh);
         UnloadTexture(m_white_tex);
         m_shadow_mat.shader = Shader{};
         m_pbr_mat.shader = Shader{};
@@ -621,6 +635,172 @@ void main() {
         }
     }
 
+    // Renderizado volumétrico PBR + sombras de la anatomía humana completa:
+    // Huesos 3D (marfil + epífisis + cráneo + caja torácica + pelvis), músculos fusiformes
+    // que conservan volumen al contraerse, tendones nacarados y ligamentos articulares.
+    void drawAnatomicalHuman(
+        const VG_RigidBodySystem& bodies,
+        const VG_BiomechSystem& biomech,
+        const VG_BiomechRigBinding& binding,
+        const VG_AnatomyLayerSettings& layers,
+        bool shadow_pass
+    ) {
+        if (!m_initialized || !binding.m_active) return;
+        const VG_Size bcount = bodies.size();
+
+        auto setPbrMat = [&](const VG_Vec4& col, float metal, float rough) {
+            if (shadow_pass) return;
+            const int use_map = 0;
+            SetShaderValue(m_pbr_shader, m_loc_pbr_base_color, &col.x, SHADER_UNIFORM_VEC4);
+            SetShaderValue(m_pbr_shader, m_loc_pbr_metallic, &metal, SHADER_UNIFORM_FLOAT);
+            SetShaderValue(m_pbr_shader, m_loc_pbr_roughness, &rough, SHADER_UNIFORM_FLOAT);
+            SetShaderValue(m_pbr_shader, m_loc_pbr_use_albedo, &use_map, SHADER_UNIFORM_INT);
+            m_pbr_mat.maps[MATERIAL_MAP_DIFFUSE].texture = m_white_tex;
+        };
+
+        auto orientYToDir = [](const VG_Vec3& dir) -> VG_Quat {
+            const VG_Vec3 ref_y(0.0f, 1.0f, 0.0f);
+            const VG_Real d = glm::dot(ref_y, dir);
+            if (d < -0.999f) return glm::angleAxis(3.14159265f, VG_Vec3(1.0f, 0.0f, 0.0f));
+            if (d > 0.999f) return VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
+            return glm::angleAxis(std::acos(std::clamp(d, -1.0f, 1.0f)), glm::normalize(glm::cross(ref_y, dir)));
+        };
+
+        auto drawCylinderSeg = [&](const VG_Vec3& p0, const VG_Vec3& p1, float radius) {
+            const VG_Vec3 diff = p1 - p0;
+            const float len = glm::length(diff);
+            if (len < 1e-4f) return;
+            const VG_Quat q = orientYToDir(diff / len);
+            const VG_Mat4 m = glm::translate(VG_Mat4(1.0f), p0) * glm::mat4_cast(q) * glm::scale(VG_Mat4(1.0f), VG_Vec3(radius, len, radius));
+            DrawMesh(m_cylinder_mesh, shadow_pass ? m_shadow_mat : m_pbr_mat, vg_glmToRaylibMatrix(m));
+        };
+
+        auto drawEllipsoid = [&](const VG_Vec3& center, const VG_Quat& q, const VG_Vec3& radii) {
+            const VG_Mat4 m = glm::translate(VG_Mat4(1.0f), center) * glm::mat4_cast(q) * glm::scale(VG_Mat4(1.0f), radii);
+            DrawMesh(m_sphere_mesh, shadow_pass ? m_shadow_mat : m_pbr_mat, vg_glmToRaylibMatrix(m));
+        };
+
+        // 1. ESQUELETO ÓSEO 3D (Marfil mate con cóndilos epifisarios, cráneo, caja torácica y pelvis)
+        if (layers.m_show_bones) {
+            setPbrMat(VG_Vec4(0.91f, 0.87f, 0.77f, 1.0f), 0.02f, 0.48f);
+            for (VG_Size i = 0; i < binding.m_bone_to_rigid.size(); ++i) {
+                const VG_Index r_idx = binding.m_bone_to_rigid[i];
+                if (r_idx >= bcount) continue;
+
+                const VG_Vec3 bpos = bodies.m_positions[r_idx];
+                const VG_Quat bq = bodies.m_orientations[r_idx];
+                const VG_Vec3 p_head = bpos + bq * binding.m_bone_local_head[i];
+                const VG_Vec3 p_tail = bpos + bq * binding.m_bone_local_tail[i];
+                const float r = (i < binding.m_bone_shaft_radius_m.size()) ? binding.m_bone_shaft_radius_m[i] : 0.016f;
+                const std::string lname = (i < binding.m_bone_names.size()) ? detail::toLowerCopy(binding.m_bone_names[i]) : "";
+
+                if (lname.find("head") != std::string::npos) {
+                    // Cráneo + mandíbula esculpida
+                    drawEllipsoid(bpos + bq * VG_Vec3(0.0f, 0.025f, 0.004f), bq, VG_Vec3(0.072f, 0.088f, 0.084f));
+                    drawEllipsoid(bpos + bq * VG_Vec3(0.0f, -0.052f, 0.036f), bq, VG_Vec3(0.048f, 0.038f, 0.046f));
+                } else if (lname.find("chest") != std::string::npos) {
+                    // Columna dorsal + esternón + 5 pares de costillas + clavículas
+                    drawCylinderSeg(p_head, p_tail, r * 0.9f);
+                    drawEllipsoid(bpos + bq * VG_Vec3(0.0f, 0.01f, 0.082f), bq, VG_Vec3(0.022f, 0.085f, 0.012f));
+                    for (int rib = 0; rib < 5; ++rib) {
+                        const float ry = -0.075f + 0.038f * static_cast<float>(rib);
+                        const float rw = 0.118f + 0.014f * std::sin(static_cast<float>(rib) * 0.7f);
+                        const float rd = 0.082f;
+                        drawEllipsoid(bpos + bq * VG_Vec3(0.0f, ry, 0.005f), bq, VG_Vec3(rw, 0.011f, rd));
+                    }
+                    // Clavículas izquierda y derecha
+                    drawCylinderSeg(bpos + bq * VG_Vec3(0.0f, 0.085f, 0.055f), bpos + bq * VG_Vec3(-0.175f, 0.070f, 0.0f), 0.012f);
+                    drawCylinderSeg(bpos + bq * VG_Vec3(0.0f, 0.085f, 0.055f), bpos + bq * VG_Vec3( 0.175f, 0.070f, 0.0f), 0.012f);
+                } else if (lname.find("pelvis") != std::string::npos) {
+                    // Sacro + crestas ilíacas bilaterales
+                    drawEllipsoid(bpos, bq, VG_Vec3(0.118f, 0.052f, 0.068f));
+                    drawEllipsoid(bpos + bq * VG_Vec3(-0.095f, 0.022f, 0.005f), bq, VG_Vec3(0.045f, 0.062f, 0.058f));
+                    drawEllipsoid(bpos + bq * VG_Vec3( 0.095f, 0.022f, 0.005f), bq, VG_Vec3(0.045f, 0.062f, 0.058f));
+                } else if (lname.find("spine") != std::string::npos || lname.find("neck") != std::string::npos) {
+                    // Vértebras apiladas
+                    const int verts = (lname.find("neck") != std::string::npos) ? 4 : 5;
+                    for (int v = 0; v < verts; ++v) {
+                        const float t = (static_cast<float>(v) + 0.5f) / static_cast<float>(verts);
+                        const VG_Vec3 vp = glm::mix(p_head, p_tail, t);
+                        drawEllipsoid(vp, bq, VG_Vec3(r * 1.15f, r * 0.65f, r * 1.15f));
+                    }
+                    drawCylinderSeg(p_head, p_tail, r * 0.72f);
+                } else {
+                    // Hueso largo estándar: diáfisis + cóndilos epifisarios en ambos extremos
+                    drawCylinderSeg(p_head, p_tail, r);
+                    drawEllipsoid(p_head, bq, VG_Vec3(r * 1.48f));
+                    drawEllipsoid(p_tail, bq, VG_Vec3(r * 1.38f));
+                }
+            }
+        }
+
+        // 2. MÚSCULOS VOLUMÉTRICOS FUSIFORMES (conservación de volumen al contraerse + inserciones tendinosas)
+        if (layers.m_show_muscles) {
+            for (const VG_MuscleFiberConstraint& mus : biomech.m_muscles) {
+                if (mus.m_body_a >= bcount || mus.m_body_b >= bcount) continue;
+                const VG_Vec3 pa = bodies.m_positions[mus.m_body_a] + bodies.m_orientations[mus.m_body_a] * mus.m_local_origin_a;
+                const VG_Vec3 pb = bodies.m_positions[mus.m_body_b] + bodies.m_orientations[mus.m_body_b] * mus.m_local_insert_b;
+                const VG_Vec3 diff = pb - pa;
+                const float cur_len = glm::length(diff);
+                if (cur_len < 1e-4f) continue;
+
+                const VG_Vec3 dir = diff / cur_len;
+                const float f_prox = std::clamp(mus.m_proximal_tendon_frac, 0.08f, 0.35f);
+                const float f_dist = std::clamp(mus.m_distal_tendon_frac, 0.08f, 0.42f);
+                const VG_Vec3 belly_a = pa + diff * f_prox;
+                const VG_Vec3 belly_b = pb - diff * f_dist;
+
+                // Tendones proximal y distal del propio músculo (blanco nacarado)
+                if (layers.m_show_tendons) {
+                    setPbrMat(VG_Vec4(0.93f, 0.90f, 0.84f, 1.0f), 0.03f, 0.34f);
+                    const float tr = std::max(0.0045f, mus.m_belly_radius_m * 0.34f);
+                    drawCylinderSeg(pa, belly_a, tr);
+                    drawCylinderSeg(belly_b, pb, tr);
+                }
+
+                // Vientre muscular rojo estriado con abultamiento por conservación de volumen (r = r0 * sqrt(L0 / L))
+                const float ratio = std::clamp(mus.m_rest_length_m / std::max(cur_len, 1e-4f), 0.72f, 1.85f);
+                const float act = std::clamp(mus.m_activation, 0.0f, 1.0f);
+                const float tens = std::clamp(mus.m_current_tension, 0.0f, 1.0f);
+                const float belly_r = mus.m_belly_radius_m * std::sqrt(ratio) * (1.0f + 0.14f * act);
+                const float belly_half_len = 0.5f * glm::length(belly_b - belly_a);
+
+                const VG_Vec4 mus_col(
+                    0.66f + 0.30f * std::max(act, tens),
+                    0.13f + 0.18f * tens,
+                    0.12f - 0.04f * act,
+                    1.0f
+                );
+                setPbrMat(mus_col, 0.04f, 0.36f);
+                drawEllipsoid(0.5f * (belly_a + belly_b), orientYToDir(dir), VG_Vec3(belly_r, belly_half_len, belly_r));
+            }
+        }
+
+        // 3. TENDONES ANATÓMICOS DEDICADOS (Aquiles, rotuliano, bicipital, manguito rotador, nucal...)
+        if (layers.m_show_tendons) {
+            for (const VG_TendonConstraint& ten : biomech.m_tendons) {
+                if (ten.m_ruptured != 0 || ten.m_body_a >= bcount || ten.m_body_b >= bcount) continue;
+                const VG_Vec3 pa = bodies.m_positions[ten.m_body_a] + bodies.m_orientations[ten.m_body_a] * ten.m_local_anchor_a;
+                const VG_Vec3 pb = bodies.m_positions[ten.m_body_b] + bodies.m_orientations[ten.m_body_b] * ten.m_local_anchor_b;
+                const float strain_t = std::clamp(ten.m_current_strain / 0.25f, 0.0f, 1.0f);
+                setPbrMat(VG_Vec4(0.95f, 0.93f - 0.25f * strain_t, 0.87f - 0.55f * strain_t, 1.0f), 0.04f, 0.30f);
+                drawCylinderSeg(pa, pb, ten.m_radius_m);
+            }
+        }
+
+        // 4. LIGAMENTOS CAPSULARES ARTICULARES (bandas fibrosas dorado-ámbar con mapa de calor de tensión)
+        if (layers.m_show_ligaments) {
+            for (const VG_LigamentConstraint& lig : biomech.m_ligaments) {
+                if (lig.m_torn != 0 || lig.m_body_a >= bcount || lig.m_body_b >= bcount) continue;
+                const VG_Vec3 pa = bodies.m_positions[lig.m_body_a] + bodies.m_orientations[lig.m_body_a] * lig.m_local_anchor_a;
+                const VG_Vec3 pb = bodies.m_positions[lig.m_body_b] + bodies.m_orientations[lig.m_body_b] * lig.m_local_anchor_b;
+                const float st = std::clamp(lig.m_current_strain / 0.40f, 0.0f, 1.0f);
+                setPbrMat(VG_Vec4(0.88f + 0.12f * st, 0.78f * (1.0f - 0.75f * st), 0.42f * (1.0f - st), 1.0f), 0.02f, 0.52f);
+                drawCylinderSeg(pa, pb, 0.0052f);
+            }
+        }
+    }
+
 private:
     bool m_initialized = false;
     int m_shadow_size = 2048;
@@ -633,6 +813,8 @@ private:
     Material m_pbr_mat{};
     Mesh m_box_mesh{};
     Mesh m_ground_mesh{};
+    Mesh m_sphere_mesh{};
+    Mesh m_cylinder_mesh{};
     Texture2D m_white_tex{};
 
     VG_Mat4 m_light_vp{1.0f};
