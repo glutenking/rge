@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vg/vg_asset_types.hpp"
+#include "vg/vg_camera_track.hpp"
 #include "vg/vg_flexbody.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -452,6 +453,41 @@ inline void vg_drawStaticLevel(
             const VG_Vec3 center = 0.5f * (node.m_min + node.m_max);
             const VG_Vec3 size = node.m_max - node.m_min;
             DrawCubeWiresV(vg_toRaylib(center), vg_toRaylib(size), Color{60, 220, 140, 140});
+        }
+    }
+}
+
+// Dibuja la trayectoria Catmull-Rom de la cámara cinematográfica y los marcadores de keyframes
+inline void vg_drawCameraTrackPath(const VG_CameraTrack& track) {
+    if (track.empty()) return;
+
+    const Color path_col{80, 225, 255, 220};
+    const Color kf_col{255, 210, 70, 255};
+    const Color look_col{255, 110, 90, 200};
+
+    if (track.keyframeCount() >= 2 && track.durationSec() > 1e-4f) {
+        const VG_Index samples = static_cast<VG_Index>(std::min<VG_Size>(128, track.keyframeCount() * 16));
+        const VG_Real t0 = track.startTimeSec();
+        const VG_Real dur = track.durationSec();
+        VG_CameraSample prev{};
+        track.evaluate(t0, prev);
+        for (VG_Index i = 1; i <= samples; ++i) {
+            const VG_Real t = t0 + dur * (static_cast<VG_Real>(i) / static_cast<VG_Real>(samples));
+            VG_CameraSample curr{};
+            if (track.evaluate(t, curr)) {
+                DrawLine3D(vg_toRaylib(prev.m_position), vg_toRaylib(curr.m_position), path_col);
+                prev = curr;
+            }
+        }
+    }
+
+    for (const VG_CameraKeyframe& kf : track.m_keyframes) {
+        DrawSphere(vg_toRaylib(kf.m_position), 0.12f, kf_col);
+        const VG_Vec3 dir = kf.m_target - kf.m_position;
+        const VG_Real dlen = glm::length(dir);
+        if (dlen > 1e-4f) {
+            const VG_Vec3 tip = kf.m_position + (dir / dlen) * std::min(dlen, 1.2f);
+            DrawLine3D(vg_toRaylib(kf.m_position), vg_toRaylib(tip), look_col);
         }
     }
 }
