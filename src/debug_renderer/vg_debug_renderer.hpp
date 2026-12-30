@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vg/vg_flexbody.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_types.hpp"
@@ -64,6 +65,58 @@ inline void vg_drawSurfaceTriangles(
         const Vector3 c = vg_toRaylib(particles.m_positions[tri.m_idx_c]);
         DrawTriangle3D(a, b, c, fill_color);
         DrawTriangle3D(a, c, b, fill_color);
+    }
+}
+
+inline void vg_drawFlexbodies(
+    const std::vector<VG_FlexbodyMesh>& flexbodies,
+    Color base_color = {185, 75, 65, 255},
+    bool draw_wireframe = true
+) {
+    const VG_Vec3 light_dir = glm::normalize(VG_Vec3(0.45f, 0.85f, 0.35f));
+    const Color wire_color{55, 25, 25, 180};
+
+    for (const VG_FlexbodyMesh& fb : flexbodies) {
+        const auto& verts = fb.m_deformed_vertices;
+        const auto& idx = fb.m_indices;
+        const VG_Size v_count = verts.size();
+
+        for (VG_Size i = 0; i + 2 < idx.size(); i += 3) {
+            const VG_Index i0 = idx[i];
+            const VG_Index i1 = idx[i + 1];
+            const VG_Index i2 = idx[i + 2];
+            if (i0 >= v_count || i1 >= v_count || i2 >= v_count) {
+                continue;
+            }
+
+            const VG_Vec3& p0 = verts[i0];
+            const VG_Vec3& p1 = verts[i1];
+            const VG_Vec3& p2 = verts[i2];
+            const VG_Vec3 cross_n = glm::cross(p1 - p0, p2 - p0);
+            const VG_Real n_len = glm::length(cross_n);
+            const VG_Vec3 n = (n_len > 1e-6f) ? (cross_n / n_len) : VG_Vec3(0.0f, 1.0f, 0.0f);
+            const float ndl = std::abs(glm::dot(n, light_dir));
+            const float shade = 0.28f + 0.72f * ndl;
+
+            const Color fc{
+                static_cast<unsigned char>(std::clamp(static_cast<float>(base_color.r) * shade, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp(static_cast<float>(base_color.g) * shade, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp(static_cast<float>(base_color.b) * shade, 0.0f, 255.0f)),
+                base_color.a
+            };
+
+            const Vector3 v0 = vg_toRaylib(p0);
+            const Vector3 v1 = vg_toRaylib(p1);
+            const Vector3 v2 = vg_toRaylib(p2);
+            DrawTriangle3D(v0, v1, v2, fc);
+            DrawTriangle3D(v0, v2, v1, fc);
+
+            if (draw_wireframe) {
+                DrawLine3D(v0, v1, wire_color);
+                DrawLine3D(v1, v2, wire_color);
+                DrawLine3D(v2, v0, wire_color);
+            }
+        }
     }
 }
 

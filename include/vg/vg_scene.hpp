@@ -1,8 +1,11 @@
 #pragma once
 
 #include "vg/vg_entity.hpp"
+#include "vg/vg_flexbody.hpp"
+#include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
+#include "vg/vg_skeleton.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
@@ -27,6 +30,8 @@ struct VG_Entity {
     VG_Vec3 m_initial_half_extents{0.5f};
     VG_Quat m_initial_orientation{1.0f, 0.0f, 0.0f, 0.0f};
     std::string m_mesh_path;
+    std::string m_skeleton_path;
+    VG_SignedIndex m_flexbody_index = -1;
 
     // Enlaces al estado físico en ejecución (SoA)
     VG_SignedIndex m_rigid_index = -1;
@@ -43,10 +48,12 @@ struct VG_Entity {
 class VG_Scene {
 public:
     std::vector<VG_Entity> m_entities;
+    std::vector<VG_FlexbodyMesh> m_flexbodies;
     VG_Index m_selected_id = VG_INVALID_ENTITY_ID;
 
     void clear(VG_ParticleSystem& particles, VG_XpbdSolver& solver, VG_RigidBodySystem& rigid_bodies) {
         m_entities.clear();
+        m_flexbodies.clear();
         m_selected_id = VG_INVALID_ENTITY_ID;
         m_next_entity_id = 1;
         m_next_body_id = 1;
@@ -331,6 +338,137 @@ public:
         solver.buildDistanceColorGroups(particles.size());
         m_entities.push_back(e);
         return e.m_id;
+    }
+
+    // Carga un esqueleto Node-Beam (.vgskel) y opcionalmente vincula su malla visual Flexbody (.obj).
+    VG_Index addSkeleton(
+        VG_ParticleSystem& particles,
+        VG_XpbdSolver& solver,
+        const VG_Skeleton& skel,
+        const VG_Vec3& offset,
+        VG_Real scale = 1.0f,
+        const VG_Vec3& initial_velocity = VG_Vec3(0.0f),
+        const std::string& skeleton_path = "",
+        VG_Index parent_id = VG_INVALID_ENTITY_ID
+    ) {
+        if (skel.m_nodes.empty()) {
+            return VG_INVALID_ENTITY_ID;
+        }
+
+        VG_Entity e;
+        e.m_id = m_next_entity_id++;
+        e.m_parent_id = parent_id;
+        e.m_name = skel.m_name.empty() ? "Skeleton" : skel.m_name;
+        e.m_mesh_path = skel.m_visual_mesh_path;
+        e.m_skeleton_path = skeleton_path;
+        e.m_descriptor.m_type = VG_BodyType::SoftBody;
+        e.m_descriptor.m_material = vg_materialCrashMetal();
+        e.m_body_id = m_next_body_id++;
+
+        e.m_particle_begin = static_cast<VG_Index>(particles.size());
+        e.m_dist_begin = static_cast<VG_Index>(solver.m_distance_constraints.size());
+        e.m_vol_begin = static_cast<VG_Index>(solver.m_volume_constraints.size());
+
+        VG_Vec3 mn = offset + skel.m_nodes[0].m_pos * scale;
+        VG_Vec3 mx = mn;
+        VG_Real total_mass = 0.0f;
+
+        for (const VG_SkeletonNode& n : skel.m_nodes) {
+            const VG_Vec3 pos = offset + n.m_pos * scale;
+            mn = glm::min(mn, pos);
+            mx = glm::max(mx, pos);
+            const VG_Real inv_mass = (n.m_mass_kg > 0.0f) ? (1.0f / n.m_mass_kg) : 0.0f;
+            total_mass += std::max(0.0f, n.m_mass_kg);
+            const VG_Index idx = particles.addParticle(pos, inv_mass, initial_velocity, n.m_friction);
+            solver.setParticleBodyId(idx, e.m_body_id);
+        }
+        e.m_particle_count = static_cast<VG_Index>(skel.m_nodes.size());
+        e.m_initial_position = 0.5f * (mn + mx);
+        e.m_initial_half_extents = 0.5f * (mx - mn);
+        e.m_descriptor.m_material.m_mass_kg = total_mass;
+
+        const VG_Size node_count = skel.m_nodes.size();
+        for (const VG_SkeletonBeam& b : skel.m_beams) {
+            if (b.m_a >= node_count || b.m_b >= node_count || b.m_a == b.m_b) {
+                continue;
+            }
+            solver.addDistanceConstraint(
+                particles,
+                e.m_particle_begin + b.m_a,
+                e.m_particle_begin + b.m_b,
+                b.m_compliance,
+                b.m_yield_strain,
+                b.m_plasticity_rate,
+                b.m_max_plastic_strain,
+                b.m_break_strain
+            );
+        }
+        e.m_dist_count = static_cast<VG_Index>(solver.m_distance_constraints.size()) - e.m_dist_begin;
+        e.m_vol_count = 0;
+
+        for (const VG_SkeletonTriangle& t : skel.m_triangles) {
+            if (t.m_a >= node_count || t.m_b >= node_count || t.m_c >= node_count) {
+                continue;
+            }
+            solver.addSurfaceTriangle(
+                e.m_particle_begin + t.m_a,
+                e.m_particle_begin + t.m_b,
+                e.m_particle_begin + t.m_c,
+                e.m_body_id
+            );
+        }
+
+        solver.buildDistanceColorGroups(particles.size());
+
+        if (!skel.m_visual_mesh_path.empty()) {
+            VG_ObjMesh visual_mesh;
+            if (vg_loadObj(skel.m_visual_mesh_path, visual_mesh)) {
+                VG_FlexbodyMesh fb;
+                fb.m_name = e.m_name;
+                fb.m_mesh_path = skel.m_visual_mesh_path;
+                fb.m_entity_id = e.m_id;
+                fb.bindToNodes(visual_mesh, offset, scale, particles, e.m_particle_begin, e.m_particle_count);
+                e.m_flexbody_index = static_cast<VG_SignedIndex>(m_flexbodies.size());
+                m_flexbodies.push_back(std::move(fb));
+            }
+        }
+
+        m_entities.push_back(e);
+        return e.m_id;
+    }
+
+    bool attachFlexbodyToEntity(
+        VG_Index entity_id,
+        const VG_ObjMesh& mesh,
+        const std::string& mesh_path,
+        const VG_Vec3& mesh_offset,
+        VG_Real mesh_scale,
+        const VG_ParticleSystem& particles
+    ) {
+        VG_Entity* e = findEntity(entity_id);
+        if (e == nullptr || e->m_particle_count == 0) {
+            return false;
+        }
+        VG_FlexbodyMesh fb;
+        fb.m_name = e->m_name;
+        fb.m_mesh_path = mesh_path;
+        fb.m_entity_id = e->m_id;
+        fb.bindToNodes(mesh, mesh_offset, mesh_scale, particles, e->m_particle_begin, e->m_particle_count);
+
+        e->m_mesh_path = mesh_path;
+        if (e->m_flexbody_index >= 0 && static_cast<VG_Size>(e->m_flexbody_index) < m_flexbodies.size()) {
+            m_flexbodies[static_cast<VG_Size>(e->m_flexbody_index)] = std::move(fb);
+        } else {
+            e->m_flexbody_index = static_cast<VG_SignedIndex>(m_flexbodies.size());
+            m_flexbodies.push_back(std::move(fb));
+        }
+        return true;
+    }
+
+    void updateFlexbodies(const VG_ParticleSystem& particles) {
+        for (VG_FlexbodyMesh& fb : m_flexbodies) {
+            fb.updateDeformedVertices(particles);
+        }
     }
 
     VG_Vec3 getEntityPosition(
