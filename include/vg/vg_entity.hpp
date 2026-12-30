@@ -48,6 +48,10 @@ struct VG_BodyMaterial {
     VG_Real m_sleep_linear_threshold = 0.025f;
     VG_Real m_sleep_angular_threshold = 0.060f;
     VG_Real m_sleep_time_sec = 0.25f;
+    VG_Real m_yield_strain = 0.0f;            // <= 0 desactiva plasticidad en vigas
+    VG_Real m_plasticity_rate = 0.5f;         // [0..1] fracción absorbida por substep
+    VG_Real m_max_plastic_strain = 0.55f;     // límite de deformación permanente
+    VG_Real m_break_strain = 0.0f;            // <= 0 desactiva fractura/rotura
 };
 
 struct VG_BodyDescriptor {
@@ -120,6 +124,23 @@ inline VG_BodyMaterial vg_materialMetal() {
     m.m_static_friction = 0.60f;
     m.m_dynamic_friction = 0.40f;
     m.m_linear_damping = 0.9995f;
+    return m;
+}
+
+inline VG_BodyMaterial vg_materialCrashMetal() {
+    VG_BodyMaterial m{};
+    m.m_mass_kg = 12.0f;
+    m.m_stiffness = 0.94f;
+    m.m_distance_compliance = 0.00004f;
+    m.m_volume_compliance = 0.0f;
+    m.m_restitution = 0.15f;
+    m.m_static_friction = 0.65f;
+    m.m_dynamic_friction = 0.45f;
+    m.m_linear_damping = 0.9995f;
+    m.m_yield_strain = 0.035f;
+    m.m_plasticity_rate = 0.65f;
+    m.m_max_plastic_strain = 0.60f;
+    m.m_break_strain = 0.42f;
     return m;
 }
 

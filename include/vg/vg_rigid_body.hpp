@@ -888,14 +888,16 @@ inline void vg_solveRigidParticleCollisions(
                 continue;
             }
 
-            const VG_Real eff_relax = (w_p <= 0.0f) ? 1.0f : relaxation;
+            const VG_Real eff_relax = (w_p <= 0.0f || w_b <= 0.0f) ? 1.0f : relaxation;
             const VG_Real lambda = (penetration * eff_relax) / w_sum;
             if (w_p > 0.0f) {
                 particles.m_positions[p_idx] += (w_p * lambda) * world_n;
-                // Amortiguar componente de velocidad hacia el interior para suavizar el rebote blando-rígido
+                // Amortiguar componente de velocidad hacia el interior y frenar levemente la tangencial (roce metal-muro)
                 const VG_Real vn = glm::dot(particles.m_velocities[p_idx], world_n);
                 if (vn < 0.0f) {
-                    particles.m_velocities[p_idx] -= (1.15f * vn) * world_n;
+                    const VG_Vec3 v_normal = vn * world_n;
+                    const VG_Vec3 v_tang = particles.m_velocities[p_idx] - v_normal;
+                    particles.m_velocities[p_idx] = v_tang * 0.85f - 0.15f * v_normal;
                 }
             }
             if (active_b) {

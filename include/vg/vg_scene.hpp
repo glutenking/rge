@@ -6,7 +6,9 @@
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
+#include <algorithm>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace vg {
@@ -145,7 +147,11 @@ public:
                     particles,
                     e.m_particle_begin + i,
                     e.m_particle_begin + j,
-                    material.m_distance_compliance
+                    material.m_distance_compliance,
+                    material.m_yield_strain,
+                    material.m_plasticity_rate,
+                    material.m_max_plastic_strain,
+                    material.m_break_strain
                 );
             }
         }
@@ -178,6 +184,148 @@ public:
                 e.m_particle_begin + tr[2],
                 e.m_body_id
             );
+        }
+
+        solver.buildDistanceColorGroups(particles.size());
+        m_entities.push_back(e);
+        return e.m_id;
+    }
+
+    // Esqueleto Node-Beam triangulado (sin VolumeConstraint) ideal para chasis/estructuras deformables estilo BeamNG.
+    VG_Index addBeamFrame(
+        VG_ParticleSystem& particles,
+        VG_XpbdSolver& solver,
+        const std::string& name,
+        const VG_Vec3& center,
+        const VG_Vec3& size_m,
+        VG_Index nx,
+        VG_Index ny,
+        VG_Index nz,
+        const VG_BodyMaterial& material = vg_materialCrashMetal(),
+        const VG_Vec3& initial_velocity = VG_Vec3(0.0f),
+        VG_Index parent_id = VG_INVALID_ENTITY_ID
+    ) {
+        nx = std::max<VG_Index>(2, nx);
+        ny = std::max<VG_Index>(2, ny);
+        nz = std::max<VG_Index>(2, nz);
+
+        VG_Entity e;
+        e.m_id = m_next_entity_id++;
+        e.m_parent_id = parent_id;
+        e.m_name = name;
+        e.m_descriptor.m_type = VG_BodyType::SoftBody;
+        e.m_descriptor.m_material = material;
+        e.m_initial_position = center;
+        e.m_initial_half_extents = size_m * 0.5f;
+        e.m_body_id = m_next_body_id++;
+
+        e.m_particle_begin = static_cast<VG_Index>(particles.size());
+        e.m_dist_begin = static_cast<VG_Index>(solver.m_distance_constraints.size());
+        e.m_vol_begin = static_cast<VG_Index>(solver.m_volume_constraints.size());
+
+        const VG_Index total_nodes = nx * ny * nz;
+        const VG_Real inv_mass = (material.m_mass_kg > 0.0f)
+            ? (static_cast<VG_Real>(total_nodes) / material.m_mass_kg)
+            : 0.0f;
+        const VG_Vec3 origin = center - size_m * 0.5f;
+        const VG_Vec3 step_m{
+            size_m.x / static_cast<VG_Real>(nx - 1),
+            size_m.y / static_cast<VG_Real>(ny - 1),
+            size_m.z / static_cast<VG_Real>(nz - 1)
+        };
+
+        auto nodeIdx = [&](VG_Index ix, VG_Index iy, VG_Index iz) -> VG_Index {
+            return e.m_particle_begin + (iz * ny + iy) * nx + ix;
+        };
+
+        for (VG_Index iz = 0; iz < nz; ++iz) {
+            for (VG_Index iy = 0; iy < ny; ++iy) {
+                for (VG_Index ix = 0; ix < nx; ++ix) {
+                    const VG_Vec3 pos = origin + VG_Vec3(
+                        static_cast<VG_Real>(ix) * step_m.x,
+                        static_cast<VG_Real>(iy) * step_m.y,
+                        static_cast<VG_Real>(iz) * step_m.z
+                    );
+                    const VG_Index idx = particles.addParticle(
+                        pos,
+                        inv_mass,
+                        initial_velocity,
+                        material.m_dynamic_friction * 0.06f
+                    );
+                    solver.setParticleBodyId(idx, e.m_body_id);
+                }
+            }
+        }
+        e.m_particle_count = total_nodes;
+
+        std::unordered_set<uint64_t> unique_edges;
+        unique_edges.reserve(static_cast<VG_Size>(nx * ny * nz) * 16u);
+        auto addBeam = [&](VG_Index a, VG_Index b) {
+            const VG_Index lo = std::min(a, b);
+            const VG_Index hi = std::max(a, b);
+            const uint64_t key = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+            if (unique_edges.insert(key).second) {
+                solver.addDistanceConstraint(
+                    particles,
+                    lo,
+                    hi,
+                    material.m_distance_compliance,
+                    material.m_yield_strain,
+                    material.m_plasticity_rate,
+                    material.m_max_plastic_strain,
+                    material.m_break_strain
+                );
+            }
+        };
+
+        for (VG_Index cz = 0; cz < nz - 1; ++cz) {
+            for (VG_Index cy = 0; cy < ny - 1; ++cy) {
+                for (VG_Index cx = 0; cx < nx - 1; ++cx) {
+                    const VG_Index cell[8] = {
+                        nodeIdx(cx,     cy,     cz),
+                        nodeIdx(cx + 1, cy,     cz),
+                        nodeIdx(cx,     cy + 1, cz),
+                        nodeIdx(cx + 1, cy + 1, cz),
+                        nodeIdx(cx,     cy,     cz + 1),
+                        nodeIdx(cx + 1, cy,     cz + 1),
+                        nodeIdx(cx,     cy + 1, cz + 1),
+                        nodeIdx(cx + 1, cy + 1, cz + 1)
+                    };
+                    for (VG_Index i = 0; i < 8; ++i) {
+                        for (VG_Index j = i + 1; j < 8; ++j) {
+                            addBeam(cell[i], cell[j]);
+                        }
+                    }
+                }
+            }
+        }
+        e.m_dist_count = static_cast<VG_Index>(solver.m_distance_constraints.size()) - e.m_dist_begin;
+        e.m_vol_count = 0;
+
+        auto addQuad = [&](VG_Index a, VG_Index b, VG_Index c, VG_Index d) {
+            solver.addSurfaceTriangle(a, b, c, e.m_body_id);
+            solver.addSurfaceTriangle(a, c, d, e.m_body_id);
+        };
+        // Caras -Z y +Z
+        for (VG_Index iy = 0; iy < ny - 1; ++iy) {
+            for (VG_Index ix = 0; ix < nx - 1; ++ix) {
+                addQuad(nodeIdx(ix, iy, 0), nodeIdx(ix, iy + 1, 0), nodeIdx(ix + 1, iy + 1, 0), nodeIdx(ix + 1, iy, 0));
+                addQuad(nodeIdx(ix, iy, nz - 1), nodeIdx(ix + 1, iy, nz - 1), nodeIdx(ix + 1, iy + 1, nz - 1), nodeIdx(ix, iy + 1, nz - 1));
+            }
+        }
+        // Caras -Y y +Y
+        for (VG_Index iz = 0; iz < nz - 1; ++iz) {
+            for (VG_Index ix = 0; ix < nx - 1; ++ix) {
+                addQuad(nodeIdx(ix, 0, iz), nodeIdx(ix + 1, 0, iz), nodeIdx(ix + 1, 0, iz + 1), nodeIdx(ix, 0, iz + 1));
+                addQuad(nodeIdx(ix, ny - 1, iz), nodeIdx(ix, ny - 1, iz + 1), nodeIdx(ix + 1, ny - 1, iz + 1), nodeIdx(ix + 1, ny - 1, iz));
+            }
+        }
+        // Caras -X y +X
+        for (VG_Index iz = 0; iz < nz - 1; ++iz) {
+            for (VG_Index iy = 0; iy < ny - 1; ++iy) {
+                addQuad(nodeIdx(0, iy, iz), nodeIdx(0, iy, iz + 1), nodeIdx(0, iy + 1, iz + 1), nodeIdx(0, iy + 1, iz));
+                addQuad(nodeIdx(nx - 1, iy, iz), nodeIdx(nx - 1, iy + 1, iz), nodeIdx(nx - 1, iy + 1, iz + 1), nodeIdx(nx - 1, iy, iz + 1));
+            }
         }
 
         solver.buildDistanceColorGroups(particles.size());

@@ -1,5 +1,6 @@
 #include "vg/vg_xpbd_solver.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -46,7 +47,11 @@ void VG_XpbdSolver::addDistanceConstraint(
     const VG_ParticleSystem& particles,
     VG_Index idx_a,
     VG_Index idx_b,
-    VG_Real compliance
+    VG_Real compliance,
+    VG_Real yield_strain,
+    VG_Real plasticity_rate,
+    VG_Real max_plastic_strain,
+    VG_Real break_strain
 ) {
     const VG_Vec3 diff = particles.m_positions[idx_a] - particles.m_positions[idx_b];
     const VG_Real rest_length_m = glm::length(diff);
@@ -54,8 +59,14 @@ void VG_XpbdSolver::addDistanceConstraint(
         idx_a,
         idx_b,
         rest_length_m,
+        rest_length_m,
         compliance,
-        0.0f
+        0.0f,
+        yield_strain,
+        plasticity_rate,
+        max_plastic_strain,
+        break_strain,
+        0
     });
 }
 
@@ -187,6 +198,10 @@ void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Re
     const VG_Real inv_h2 = 1.0f / (h_sec * h_sec);
 
     auto solveOne = [&](VG_DistanceConstraint& c) {
+        if (c.m_broken != 0) {
+            return;
+        }
+
         const VG_Real w_a = particles.m_inv_masses[c.m_idx_a];
         const VG_Real w_b = particles.m_inv_masses[c.m_idx_b];
         const VG_Real w_sum = w_a + w_b;
@@ -201,6 +216,36 @@ void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Re
         const VG_Real dist = glm::length(delta);
         if (dist <= 1e-6f) {
             return;
+        }
+
+        const VG_Real diff_len = dist - c.m_rest_length_m;
+        const VG_Real strain = (c.m_rest_length_m > 1e-6f)
+            ? (std::abs(diff_len) / c.m_rest_length_m)
+            : 0.0f;
+        const VG_Real total_strain = (c.m_initial_rest_length_m > 1e-6f)
+            ? (std::abs(dist - c.m_initial_rest_length_m) / c.m_initial_rest_length_m)
+            : strain;
+
+        // Rotura / fractura de viga por sobrecarga
+        if (c.m_break_strain > 0.0f && (strain >= c.m_break_strain || total_strain >= c.m_break_strain)) {
+            c.m_broken = 1;
+            c.m_lambda = 0.0f;
+            return;
+        }
+
+        // Plasticidad: deformación permanente (abolladura) al superar el límite elástico
+        if (c.m_yield_strain > 0.0f && strain > c.m_yield_strain) {
+            const VG_Real elastic_limit = c.m_yield_strain * c.m_rest_length_m;
+            const VG_Real excess = std::abs(diff_len) - elastic_limit;
+            const VG_Real sign = (diff_len >= 0.0f) ? 1.0f : -1.0f;
+            const VG_Real rate = std::clamp(c.m_plasticity_rate, 0.0f, 1.0f);
+            c.m_rest_length_m += sign * excess * rate;
+            if (c.m_initial_rest_length_m > 1e-6f) {
+                const VG_Real max_p = std::clamp(c.m_max_plastic_strain, 0.0f, 0.85f);
+                const VG_Real min_len = std::max(0.15f, 1.0f - max_p) * c.m_initial_rest_length_m;
+                const VG_Real max_len = (1.0f + max_p) * c.m_initial_rest_length_m;
+                c.m_rest_length_m = std::clamp(c.m_rest_length_m, min_len, max_len);
+            }
         }
 
         const VG_Vec3 grad = delta / dist;

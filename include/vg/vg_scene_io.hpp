@@ -43,6 +43,10 @@ inline bool vg_saveSceneJson(
         out << "      \"restitution\": " << m.m_restitution << ",\n";
         out << "      \"static_fric\": " << m.m_static_friction << ",\n";
         out << "      \"dynamic_fric\": " << m.m_dynamic_friction << ",\n";
+        out << "      \"yield_strain\": " << m.m_yield_strain << ",\n";
+        out << "      \"plasticity_rate\": " << m.m_plasticity_rate << ",\n";
+        out << "      \"max_plastic_strain\": " << m.m_max_plastic_strain << ",\n";
+        out << "      \"break_strain\": " << m.m_break_strain << ",\n";
         out << "      \"mesh\": \"" << e.m_mesh_path << "\"\n";
         out << "    }" << (i + 1 < scene.m_entities.size() ? "," : "") << "\n";
     }
@@ -145,6 +149,10 @@ inline bool vg_loadSceneJson(
         mat.m_restitution = vg_extractJsonFloat(block, "restitution", 0.35f);
         mat.m_static_friction = vg_extractJsonFloat(block, "static_fric", 0.70f);
         mat.m_dynamic_friction = vg_extractJsonFloat(block, "dynamic_fric", 0.50f);
+        mat.m_yield_strain = vg_extractJsonFloat(block, "yield_strain", 0.0f);
+        mat.m_plasticity_rate = vg_extractJsonFloat(block, "plasticity_rate", 0.5f);
+        mat.m_max_plastic_strain = vg_extractJsonFloat(block, "max_plastic_strain", 0.55f);
+        mat.m_break_strain = vg_extractJsonFloat(block, "break_strain", 0.0f);
 
         VG_Index new_id = VG_INVALID_ENTITY_ID;
         if (!mesh_path.empty()) {
