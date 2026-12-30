@@ -550,9 +550,12 @@ void main() {
         DrawMesh(m_ground_mesh, m_pbr_mat, vg_glmToRaylibMatrix(model));
     }
 
-    void drawRigidBodies(const VG_RigidBodySystem& bodies, bool shadow_pass) {
+    void drawRigidBodies(const VG_RigidBodySystem& bodies, bool shadow_pass, bool skip_grouped_bones = false) {
         if (!m_initialized) return;
         for (VG_Size i = 0; i < bodies.size(); ++i) {
+            if (skip_grouped_bones && i < bodies.m_no_collide_group.size() && bodies.m_no_collide_group[i] >= 0) {
+                continue;
+            }
             const VG_Mat4 t = glm::translate(VG_Mat4(1.0f), bodies.m_positions[i]);
             const VG_Mat4 r = glm::mat4_cast(bodies.m_orientations[i]);
             const VG_Mat4 s = glm::scale(VG_Mat4(1.0f), bodies.m_half_extents[i] * 2.0f);
