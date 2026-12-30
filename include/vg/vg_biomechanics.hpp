@@ -454,11 +454,6 @@ struct VG_BiomechSystem {
                 continue;
             }
 
-            if (act > 0.05f) {
-                if (bodies.m_inv_masses[mus.m_body_a] > 0.0f) bodies.wakeBody(mus.m_body_a);
-                if (bodies.m_inv_masses[mus.m_body_b] > 0.0f) bodies.wakeBody(mus.m_body_b);
-            }
-
             const VG_Vec3 p_a = bodies.m_positions[mus.m_body_a] + (bodies.m_orientations[mus.m_body_a] * mus.m_local_origin_a);
             const VG_Vec3 p_b = bodies.m_positions[mus.m_body_b] + (bodies.m_orientations[mus.m_body_b] * mus.m_local_insert_b);
             const VG_Vec3 diff = p_a - p_b;
@@ -471,6 +466,10 @@ struct VG_BiomechSystem {
             }
 
             const VG_Real error = dist - target_len;
+            if (act > 0.05f && error > 0.004f) {
+                if (bodies.m_inv_masses[mus.m_body_a] > 0.0f) bodies.wakeBody(mus.m_body_a);
+                if (bodies.m_inv_masses[mus.m_body_b] > 0.0f) bodies.wakeBody(mus.m_body_b);
+            }
             mus.m_current_tension = std::clamp(act * (0.4f + error / std::max(mus.m_rest_length_m * 0.25f, 1e-4f)), 0.0f, 1.5f);
 
             // A menor activación, mayor compliance (músculo más blando); a activación 1.0, máxima rigidez contráctil
