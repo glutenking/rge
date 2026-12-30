@@ -1175,6 +1175,73 @@ void testFleshLayerInertiaAndGroundCompression() {
     check(ok, "flesh_layer_inertia_and_ground_compression", "(flesh NaN, no bulge, or failed ground compression)");
 }
 
+void testAnatomicalHumanFullRig() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "anatomical_human_full_rig", "(could not load assets/anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    const bool built = vg::vg_buildBiomechRigFromArmature(
+        asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 3
+    );
+
+    // Activar flexión de bíceps + core brace y simular 60 frames
+    biomech.setMuscleActivationByKeyword("biceps", 0.85f);
+    biomech.setMuscleActivationByKeyword("abdominals", 0.6f);
+    biomech.setMuscleActivationByKeyword("erector", 0.6f);
+
+    for (int f = 0; f < 60; ++f) {
+        vg::vg_stepRigidBodiesWithConstraints(
+            bodies, {0.0f, -9.81f, 0.0f}, 0.0f,
+            vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS,
+            [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                biomech.solve(rb, h);
+            }
+        );
+    }
+
+    std::vector<vg::VG_Mat4> global_pose;
+    std::vector<vg::VG_Mat4> skin_mats;
+    std::vector<vg::VG_Vec3> skinned_pos;
+    std::vector<vg::VG_Vec3> skinned_nrm;
+    binding.syncGlobalPoseFromRigids(bodies, global_pose);
+    asset.m_armature.computeSkinMatrices(global_pose, skin_mats);
+    vg::vg_skinMeshCpu(asset.m_mesh, skin_mats, skinned_pos, skinned_nrm);
+
+    bool all_finite = true;
+    for (const vg::VG_Vec3& v : skinned_pos) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) all_finite = false;
+    }
+
+    vg::VG_Real max_sep = 0.0f;
+    for (const vg::VG_JointConstraint& j : biomech.m_joints) {
+        const vg::VG_Vec3 pa = bodies.m_positions[j.m_body_a] + bodies.m_orientations[j.m_body_a] * j.m_local_anchor_a;
+        const vg::VG_Vec3 pb = bodies.m_positions[j.m_body_b] + bodies.m_orientations[j.m_body_b] * j.m_local_anchor_b;
+        max_sep = std::max(max_sep, glm::length(pa - pb));
+    }
+
+    const bool ok =
+        built &&
+        bodies.size() == 17 &&
+        biomech.m_joints.size() == 16 &&
+        biomech.m_ligaments.size() == 32 &&
+        biomech.m_tendons.size() >= 11 &&
+        biomech.m_muscles.size() == 32 &&
+        all_finite &&
+        max_sep < 0.045f;
+    if (!ok) {
+        std::printf("  [diag] built=%d b=%zu j=%zu lig=%zu ten=%zu mus=%zu fin=%d sep=%.4f\n",
+            built ? 1 : 0, bodies.size(), biomech.m_joints.size(), biomech.m_ligaments.size(),
+            biomech.m_tendons.size(), biomech.m_muscles.size(), all_finite ? 1 : 0, max_sep);
+    }
+    check(ok, "anatomical_human_full_rig", "(failed to build/simulate 17-bone anatomical human with tendons & muscles)");
+}
+
 } // namespace
 
 int main() {
@@ -1206,9 +1273,10 @@ int main() {
     testHumanoidArmatureRagdollStabilityAndSkinning();
     testActiveMuscleContractsAndGeneratesTorque();
     testFleshLayerInertiaAndGroundCompression();
+    testAnatomicalHumanFullRig();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (27/27)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (28/28)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
