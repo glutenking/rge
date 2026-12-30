@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vg/vg_asset_types.hpp"
+#include "vg/vg_biomechanics.hpp"
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_flexbody.hpp"
 #include "vg/vg_particle_system.hpp"
@@ -489,6 +490,40 @@ inline void vg_drawCameraTrackPath(const VG_CameraTrack& track) {
             const VG_Vec3 tip = kf.m_position + (dir / dlen) * std::min(dlen, 1.2f);
             DrawLine3D(vg_toRaylib(kf.m_position), vg_toRaylib(tip), look_col);
         }
+    }
+}
+
+// Dibuja articulaciones anatómicas y fibras de ligamentos con mapa de calor de tensión en vivo
+inline void vg_drawBiomechOverlay(
+    const VG_RigidBodySystem& bodies,
+    const VG_BiomechSystem& biomech
+) {
+    const VG_Size bcount = bodies.size();
+    for (const VG_JointConstraint& j : biomech.m_joints) {
+        if (j.m_body_a >= bcount || j.m_body_b >= bcount) continue;
+        const VG_Vec3 pa = bodies.m_positions[j.m_body_a] + (bodies.m_orientations[j.m_body_a] * j.m_local_anchor_a);
+        const Color jcol = (j.m_type == VG_JointType::Hinge)
+            ? Color{55, 225, 255, 255}
+            : Color{255, 200, 50, 255};
+        DrawSphere(vg_toRaylib(pa), 0.032f, jcol);
+    }
+    for (const VG_LigamentConstraint& lig : biomech.m_ligaments) {
+        if (lig.m_body_a >= bcount || lig.m_body_b >= bcount) continue;
+        const VG_Vec3 pa = bodies.m_positions[lig.m_body_a] + (bodies.m_orientations[lig.m_body_a] * lig.m_local_anchor_a);
+        const VG_Vec3 pb = bodies.m_positions[lig.m_body_b] + (bodies.m_orientations[lig.m_body_b] * lig.m_local_anchor_b);
+        Color col{70, 220, 120, 230};
+        if (lig.m_torn != 0) {
+            col = Color{130, 130, 140, 120};
+        } else if (lig.m_current_strain > 0.005f) {
+            const float t = std::clamp(lig.m_current_strain / 0.45f, 0.0f, 1.0f);
+            col = Color{
+                static_cast<unsigned char>(std::clamp(70.0f + 185.0f * t, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp(220.0f * (1.0f - 0.85f * t), 0.0f, 255.0f)),
+                40,
+                255
+            };
+        }
+        DrawLine3D(vg_toRaylib(pa), vg_toRaylib(pb), col);
     }
 }
 

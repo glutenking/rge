@@ -1,3 +1,4 @@
+#include "vg/vg_biomechanics.hpp"
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_entity.hpp"
 #include "vg/vg_flexbody.hpp"
@@ -919,6 +920,150 @@ void testCameraTrackSplineAndRoundtrip() {
     check(endpoints_ok && roundtrip_ok, "camera_track_spline_and_roundtrip", "(spline evaluation or JSON roundtrip failed)");
 }
 
+void testJointPivotAndLigamentTension() {
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(4);
+    const vg::VG_Index b_fixed = bodies.addBox({0.0f, 3.0f, 0.0f}, {0.15f, 0.25f, 0.15f}, 0.0f);
+    const vg::VG_Index b_limb = bodies.addBox({0.0f, 2.4f, 0.0f}, {0.08f, 0.25f, 0.08f}, 3.0f);
+    bodies.m_no_collide_group[b_fixed] = 1;
+    bodies.m_no_collide_group[b_limb] = 1;
+    bodies.m_linear_velocities[b_limb] = {4.5f, 0.0f, 0.0f}; // Impulso lateral para forzar swing
+
+    vg::VG_BiomechSystem biomech;
+    vg::VG_JointConstraint j{};
+    j.m_body_a = b_fixed;
+    j.m_body_b = b_limb;
+    j.m_type = vg::VG_JointType::ConeTwist;
+    j.m_local_anchor_a = {0.0f, -0.25f, 0.0f};
+    j.m_local_anchor_b = {0.0f,  0.25f, 0.0f};
+    j.m_local_axis_a = {0.0f, -1.0f, 0.0f};
+    j.m_local_axis_b = {0.0f, -1.0f, 0.0f};
+    j.m_swing_limit_rad = 0.65f; // ~37 deg máx
+    j.m_ang_compliance = 0.00005f;
+    biomech.m_joints.push_back(j);
+
+    vg::VG_LigamentConstraint lig{};
+    lig.m_body_a = b_fixed;
+    lig.m_body_b = b_limb;
+    lig.m_local_anchor_a = {-0.08f, -0.20f, 0.0f};
+    lig.m_local_anchor_b = {-0.08f,  0.20f, 0.0f};
+    lig.m_rest_length_m = 0.20f;
+    lig.m_max_length_m = 0.22f;
+    lig.m_compliance = 0.00005f;
+    lig.m_tear_strain = 2.0f;
+    biomech.m_ligaments.push_back(lig);
+
+    vg::VG_Real max_pivot_err = 0.0f;
+    vg::VG_Real max_swing_rad = 0.0f;
+    for (int f = 0; f < 90; ++f) {
+        vg::vg_stepRigidBodiesWithConstraints(
+            bodies, {0.0f, -9.81f, 0.0f}, 0.0f,
+            vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS,
+            [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                biomech.solve(rb, h);
+            }
+        );
+        const vg::VG_Vec3 pa = bodies.m_positions[b_fixed] + bodies.m_orientations[b_fixed] * j.m_local_anchor_a;
+        const vg::VG_Vec3 pb = bodies.m_positions[b_limb] + bodies.m_orientations[b_limb] * j.m_local_anchor_b;
+        max_pivot_err = std::max(max_pivot_err, glm::length(pa - pb));
+        const vg::VG_Vec3 ax_a = bodies.m_orientations[b_fixed] * j.m_local_axis_a;
+        const vg::VG_Vec3 ax_b = bodies.m_orientations[b_limb] * j.m_local_axis_b;
+        max_swing_rad = std::max(max_swing_rad, std::acos(std::clamp(glm::dot(ax_a, ax_b), -1.0f, 1.0f)));
+    }
+
+    const bool ok =
+        std::isfinite(bodies.m_positions[b_limb].x) &&
+        max_pivot_err < 0.03f &&
+        max_swing_rad < (j.m_swing_limit_rad + 0.18f);
+    if (!ok) {
+        std::printf("  [diag] max_pivot_err=%.4f max_swing_rad=%.3f (limit=%.3f)\n",
+            max_pivot_err, max_swing_rad, j.m_swing_limit_rad);
+    }
+    check(ok, "joint_pivot_and_ligament_tension", "(joint separated or exceeded angular cone limit)");
+}
+
+void testHumanoidArmatureRagdollStabilityAndSkinning() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/humanoid_rig.glb", asset)) {
+        check(false, "humanoid_armature_ragdoll_stability", "(could not load humanoid_rig.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    const bool built = vg::vg_buildBiomechRigFromArmature(
+        asset.m_armature, bodies, biomech, binding, {0.0f, 0.8f, 0.0f}, 1
+    );
+
+    // Verificar pose inicial exacta en skinning (error ~0 en t=0)
+    std::vector<vg::VG_Mat4> global_pose;
+    std::vector<vg::VG_Mat4> skin_mats;
+    std::vector<vg::VG_Vec3> skinned_pos;
+    std::vector<vg::VG_Vec3> skinned_nrm;
+    binding.syncGlobalPoseFromRigids(bodies, global_pose);
+    asset.m_armature.computeSkinMatrices(global_pose, skin_mats);
+    vg::vg_skinMeshCpu(asset.m_mesh, skin_mats, skinned_pos, skinned_nrm);
+
+    vg::VG_Real max_init_err = 0.0f;
+    for (vg::VG_Size i = 0; i < asset.m_mesh.m_positions.size(); ++i) {
+        const vg::VG_Vec3 expected = asset.m_mesh.m_positions[i] + vg::VG_Vec3(0.0f, 0.8f, 0.0f);
+        max_init_err = std::max(max_init_err, glm::length(skinned_pos[i] - expected));
+    }
+
+    // Dar un leve empujón lateral en el pecho y simular 120 frames de caída sobre el suelo
+    if (binding.m_bone_to_rigid.size() > 2) {
+        bodies.m_linear_velocities[binding.m_bone_to_rigid[2]] = {1.5f, 0.0f, 0.8f};
+    }
+
+    for (int f = 0; f < 120; ++f) {
+        vg::vg_stepRigidBodiesWithConstraints(
+            bodies, {0.0f, -9.81f, 0.0f}, 0.0f,
+            vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS,
+            [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                biomech.solve(rb, h);
+            }
+        );
+    }
+
+    binding.syncGlobalPoseFromRigids(bodies, global_pose);
+    asset.m_armature.computeSkinMatrices(global_pose, skin_mats);
+    vg::vg_skinMeshCpu(asset.m_mesh, skin_mats, skinned_pos, skinned_nrm);
+
+    bool all_finite = true;
+    for (vg::VG_Size b = 0; b < bodies.size(); ++b) {
+        const vg::VG_Vec3 p = bodies.m_positions[b];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) all_finite = false;
+    }
+    for (const vg::VG_Vec3& v : skinned_pos) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) all_finite = false;
+    }
+
+    vg::VG_Real max_joint_sep = 0.0f;
+    for (const vg::VG_JointConstraint& j : biomech.m_joints) {
+        const vg::VG_Vec3 pa = bodies.m_positions[j.m_body_a] + bodies.m_orientations[j.m_body_a] * j.m_local_anchor_a;
+        const vg::VG_Vec3 pb = bodies.m_positions[j.m_body_b] + bodies.m_orientations[j.m_body_b] * j.m_local_anchor_b;
+        max_joint_sep = std::max(max_joint_sep, glm::length(pa - pb));
+    }
+
+    const vg::VG_Real pelvis_y = bodies.m_positions[binding.m_bone_to_rigid[0]].y;
+    const bool ok =
+        built &&
+        bodies.size() == 12 &&
+        biomech.m_joints.size() == 11 &&
+        biomech.m_ligaments.size() == 22 &&
+        max_init_err < 1e-3f &&
+        all_finite &&
+        max_joint_sep < 0.04f &&
+        pelvis_y > 0.02f && pelvis_y < 1.25f;
+    if (!ok) {
+        std::printf("  [diag] built=%d init_err=%.5f finite=%d max_sep=%.4f pelvis_y=%.3f\n",
+            built ? 1 : 0, max_init_err, all_finite ? 1 : 0, max_joint_sep, pelvis_y);
+    }
+    check(ok, "humanoid_armature_ragdoll_stability", "(ragdoll NaN, exploded joints, or skinning mismatch)");
+}
+
 } // namespace
 
 int main() {
@@ -946,9 +1091,11 @@ int main() {
     testTriangleBvhRaycastAndSphereQuery();
     testStaticLevelBvhParticleAndRigidCollision();
     testCameraTrackSplineAndRoundtrip();
+    testJointPivotAndLigamentTension();
+    testHumanoidArmatureRagdollStabilityAndSkinning();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (23/23)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (25/25)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

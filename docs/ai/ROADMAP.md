@@ -85,7 +85,7 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/cinematic-cameras`: cámaras animables en el *Timeline* y captura directa de secuencias/frames en alta calidad desde `vg_editor`.
 
 ## Hito 17: Biomecánica XPBD (Esqueleto Articulado, Ligamentos y Musculatura)
-- [ ] `feat/articulated-joints-ligaments`: restricciones articulares XPBD (`VG_JointConstraint`) entre cuerpos rígidos con límites anatómicos (bisagra, cono esférico) y ligamentos de tensión con límite de distensión/rotura.
+- [x] `feat/articulated-joints-ligaments`: restricciones articulares XPBD (`VG_JointConstraint`) entre cuerpos rígidos con límites anatómicos (bisagra, cono esférico) y ligamentos de tensión con límite de distensión/rotura.
 - [ ] `feat/active-muscles-flesh`: fibras musculares contráctiles ($L_0(a)$ gobernado por activación $a(t) \in [0, 1]$) que generan torque real sobre los huesos + capa de tejido blando/carne acoplada al esqueleto y músculos.
 
 ## Hito 18: Movimiento Real (*Active Ragdoll* estilo Euphoria) y Exportación

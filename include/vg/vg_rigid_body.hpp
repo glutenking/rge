@@ -24,6 +24,7 @@ struct VG_RigidBodySystem {
     std::vector<VG_Vec3> m_half_extents;
     std::vector<VG_Real> m_sleep_timers;
     std::vector<uint8_t> m_is_sleeping;
+    std::vector<VG_SignedIndex> m_no_collide_group; // >= 0: evita auto-colisión entre huesos del mismo personaje
 
     void reserve(VG_Size capacity) {
         m_positions.reserve(capacity);
@@ -37,6 +38,7 @@ struct VG_RigidBodySystem {
         m_half_extents.reserve(capacity);
         m_sleep_timers.reserve(capacity);
         m_is_sleeping.reserve(capacity);
+        m_no_collide_group.reserve(capacity);
     }
 
     void clear() {
@@ -51,6 +53,7 @@ struct VG_RigidBodySystem {
         m_half_extents.clear();
         m_sleep_timers.clear();
         m_is_sleeping.clear();
+        m_no_collide_group.clear();
     }
 
     void wakeBody(VG_Index index) {
@@ -148,6 +151,7 @@ struct VG_RigidBodySystem {
         m_half_extents.push_back(half_extents);
         m_sleep_timers.push_back(0.0f);
         m_is_sleeping.push_back(0);
+        m_no_collide_group.push_back(-1);
         return index;
     }
 
@@ -410,12 +414,14 @@ inline bool vg_computeObbManifold(
 
 } // namespace detail
 
-inline void vg_stepRigidBodies(
+template <typename ConstraintFn>
+inline void vg_stepRigidBodiesWithConstraints(
     VG_RigidBodySystem& bodies,
     const VG_Vec3& gravity,
     VG_Real ground_y_m,
     VG_Real dt_sec,
-    VG_Index substeps = VG_DEFAULT_SUBSTEPS
+    VG_Index substeps,
+    ConstraintFn&& solve_constraints
 ) {
     if (substeps == 0 || bodies.size() == 0) {
         return;
@@ -452,9 +458,14 @@ inline void vg_stepRigidBodies(
         }
 
         // 2. Colisión caja-caja (OBB vs OBB con SAT 15 ejes + manifold simétrico Jacobi + Coulomb)
-        bool had_support_contact[64] = {false};
+        bool had_support_contact[256] = {false};
         for (VG_Size i = 0; i < count; ++i) {
             for (VG_Size j = i + 1; j < count; ++j) {
+                if (i < bodies.m_no_collide_group.size() && j < bodies.m_no_collide_group.size() &&
+                    bodies.m_no_collide_group[i] >= 0 &&
+                    bodies.m_no_collide_group[i] == bodies.m_no_collide_group[j]) {
+                    continue;
+                }
                 const bool sleep_a = (bodies.m_is_sleeping[i] != 0) || (bodies.m_inv_masses[i] <= 0.0f);
                 const bool sleep_b = (bodies.m_is_sleeping[j] != 0) || (bodies.m_inv_masses[j] <= 0.0f);
                 if (sleep_a && sleep_b) {
@@ -490,8 +501,8 @@ inline void vg_stepRigidBodies(
                     continue;
                 }
 
-                if (i < 64 && manifold.m_normal.y < -0.35f) had_support_contact[i] = true;
-                if (j < 64 && manifold.m_normal.y >  0.35f) had_support_contact[j] = true;
+                if (i < 256 && manifold.m_normal.y < -0.35f) had_support_contact[i] = true;
+                if (j < 256 && manifold.m_normal.y >  0.35f) had_support_contact[j] = true;
 
                 const VG_Vec3 n = manifold.m_normal;
                 const VG_Quat q_a = bodies.m_orientations[i];
@@ -642,7 +653,12 @@ inline void vg_stepRigidBodies(
             }
         }
 
-        // 3. Contacto contra el suelo (y = ground_y_m), actualización de velocidades y Sleep
+        // 2b. Restricciones XPBD de articulaciones / ligamentos / músculos antes del suelo
+        solve_constraints(bodies, h);
+
+        // 3. Contacto contra el suelo (y = ground_y_m)
+        VG_Real pre_vys[256] = {0.0f};
+        uint8_t hit_ground[256] = {0};
         for (VG_Size i = 0; i < count; ++i) {
             const VG_Real w = bodies.m_inv_masses[i];
             if (w <= 0.0f || bodies.m_is_sleeping[i] != 0) {
@@ -650,6 +666,7 @@ inline void vg_stepRigidBodies(
             }
 
             const VG_Real pre_vy = bodies.m_linear_velocities[i].y;
+            if (i < 256) pre_vys[i] = pre_vy;
 
             const VG_Vec3 he = bodies.m_half_extents[i];
             const VG_Vec3 corners[8] = {
@@ -770,15 +787,28 @@ inline void vg_stepRigidBodies(
                 bodies.m_orientations[i] = glm::normalize(
                     bodies.m_orientations[i] + 0.5f * (dq_f * bodies.m_orientations[i])
                 );
+                if (i < 256) hit_ground[i] = 1;
+            }
+        }
+
+        // 3b. Segundo pase de articulaciones/ligamentos tras contacto con suelo/nivel
+        solve_constraints(bodies, h);
+
+        // 4. Actualización de velocidades XPBD y Sleep
+        for (VG_Size i = 0; i < count; ++i) {
+            const VG_Real w = bodies.m_inv_masses[i];
+            if (w <= 0.0f || bodies.m_is_sleeping[i] != 0) {
+                continue;
             }
 
-            const bool supported = (hit_count > 0) || (i < 64 && had_support_contact[i]);
+            const bool hit_g = (i < 256 && hit_ground[i] != 0);
+            const bool supported = hit_g || (i < 256 && had_support_contact[i]);
 
             bodies.m_linear_velocities[i] =
                 (bodies.m_positions[i] - bodies.m_prev_positions[i]) * inv_h * 0.9995f;
 
-            if (hit_count > 0 && pre_vy < -0.5f) {
-                bodies.m_linear_velocities[i].y = -pre_vy * 0.35f;
+            if (hit_g && i < 256 && pre_vys[i] < -0.5f) {
+                bodies.m_linear_velocities[i].y = -pre_vys[i] * 0.35f;
             }
 
             const VG_Quat dq = bodies.m_orientations[i] * glm::conjugate(bodies.m_prev_orientations[i]);
@@ -805,6 +835,23 @@ inline void vg_stepRigidBodies(
             }
         }
     }
+}
+
+inline void vg_stepRigidBodies(
+    VG_RigidBodySystem& bodies,
+    const VG_Vec3& gravity,
+    VG_Real ground_y_m,
+    VG_Real dt_sec,
+    VG_Index substeps = VG_DEFAULT_SUBSTEPS
+) {
+    vg_stepRigidBodiesWithConstraints(
+        bodies,
+        gravity,
+        ground_y_m,
+        dt_sec,
+        substeps,
+        [](VG_RigidBodySystem&, VG_Real) {}
+    );
 }
 
 // Acoplamiento bidireccional entre cajas rígidas (OBB) y partículas / soft-bodies XPBD.
