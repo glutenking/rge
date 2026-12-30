@@ -24,14 +24,15 @@ Convención de nombres de rama:
 - **Compilador:** MSVC 19.52 (Visual Studio 18 2026) con CMake 4.5+.
 - **Dependencias (`FetchContent`):**
   - `glm` (`1.0.1`) — Enlazada `PUBLIC` a `vg_engine`.
-  - `raylib` (`5.5`) — Enlazada `PRIVATE` únicamente a `vg_sandbox`.
-- **Comandos:**
+  - `raylib` (`5.5`), `imgui` (`docking`), `rlImGui`, `ImGuizmo` — Enlazadas únicamente a `vg_editor` / `vg_sandbox` (nunca a `vg_engine`).
+- **Comandos de compilación (importante):**
   ```powershell
   cmake -B build
-  cmake --build build
-  .\build\Debug\vg_sandbox.exe
+  cmake --build build --target vg_engine vg_editor vg_sandbox vg_unit_tests
+  .\build\Debug\vg_unit_tests.exe
+  .\build\Debug\vg_editor.exe
   ```
-- **Nota sobre warnings:** `add_compile_options(/W4)` en `CMakeLists.txt` es global y genera warnings `C4244`/`C4100` en archivos C internos de Raylib (`stb_vorbis.c`, `raudio.c`, `rcore.c`). Conviene moverlo a `target_compile_options` solo para `vg_engine` y `vg_sandbox` en una tarea de limpieza.
+- **Nota sobre `ALL_BUILD` e `ImGuizmo`:** Evitar `cmake --build build` sin `--target`, porque el subproyecto huérfano `imguizmo.vcxproj` de `FetchContent` falla al buscar `imgui.h` (`CMakeLists.txt` compila `ImGuizmo.cpp` directamente dentro de `vg_imgui_rl`). Compilar siempre indicando `--target vg_engine vg_editor vg_sandbox vg_unit_tests`.
 
 ## 3. Aprendizajes XPBD
 - **Mapa de calor de tensión:** No usar `|lambda|` sin escalar para colorear aristas, ya que con `substeps = 8` (`h = 1/480 s`) el término $\tilde{\alpha} = \alpha / h^2$ hace que `lambda` sea muy pequeño y apenas se vea cambio de color. Usar **deformación relativa (*strain*)** `|dist - rest_length| / rest_length`, que es independiente de `compliance` y `substeps`.
@@ -60,3 +61,12 @@ Convención de nombres de rama:
 - **Formato `.jton` (Animaciones para Clysm):**
   - Estructuralmente es JSON estándar, con extensión `.jton` para filtrar clips de animación física al instante.
   - `Export .jton (Clysm)` guarda con numeración automática en `exports/clysm_anim_NNN.jton` (incluyendo transforms rígidos y caché de vértices de *soft-bodies*); `Import .jton...` lista los archivos disponibles en `exports/`.
+- **Regla estricta de etiquetas en el panel *Inspector*:** Como el *Inspector* aplica `ImGui::PushItemWidth(-FLT_MIN)`, **nunca** pasar texto visible como primer parámetro de `SliderFloat`, `DragFloat*`, `Combo` o `ColorEdit3` (se recorta fuera del borde derecho). Usar siempre `ImGui::TextDisabled("Etiqueta");` encima y `"##IdUnico"` en el widget.
+
+## 5. Aprendizajes de Biomecánica, Active Ragdoll y Render PBR (Hitos 15–18)
+- **Orden de restricciones vs. suelo (fin del deslizamiento indefinido):** En `vg_stepRigidBodiesWithConstraints()`, ejecutar **todos** los pases de `solve_constraints()` (articulaciones, ligamentos, tendones y músculos) **antes** del contacto y fricción de Coulomb contra el suelo. Si un pase de articulaciones corre después del suelo y antes de derivar velocidades, los micro-desplazamientos laterales nunca se frenan y el ragdoll desliza indefinidamente.
+- **No despertar el *Sleep* con tono muscular en reposo:** Un músculo activo solo debe llamar a `wakeBody()` cuando exista error real de contracción (`dist > target_len + 0.004f`), y los huesos articulados (`m_no_collide_group >= 0`) usan rebote bajo (`0.04`) y amortiguación tangencial en suelo para asentarse de forma natural.
+- **Regla de la mano derecha en bisagras XPBD (`VG_JointConstraint::Hinge`):** Con el eje óseo apuntando hacia abajo `(0, -1, 0)`, flexionar hacia atrás (`-Z`, rodilla) rota positivamente alrededor de **`+X`**, mientras que flexionar hacia delante (`+Z`, codo) rota positivamente alrededor de **`-X`**.
+- **Soporte axial en `VG_ActiveRagdollController`:** En un humano de ~74 kg, aplicar soporte vertical únicamente a la pelvis (`11 kg`) hace que el torso y cabeza (`~28 kg`) se plieguen hacia delante. Distribuir el soporte postural a lo largo de la cadena axial (`Pelvis`, `Spine`, `Chest`, `Head`) modulado por `m_balance_health` permite mantenerse erguido, caminar con estabilidad y desplomarse orgánicamente al perder equilibrio tras un impacto fuerte.
+- **Normal Maps TBN + SSS en Raylib 5.5 (`VG_PbrRenderer`):** Raylib `Matrix` guarda filas en los campos `m0, m4, m8, m12...` y transpone al subir; usar `vg_glmToRaylibMatrix()` para `uLightVP` y `DrawMesh()`. Subir `mesh.tangents` (`4 * vertexCount` floats) al crear mallas GPU habilita `vertexTangent` para Normal Mapping TBN tanto en `assets/anatomical_human.glb` como en cualquier `.glb` importado de Blender.
+- **Preservación de compresión en `VG_FleshLayer`:** El límite de desplazamiento máximo de inercia del tejido blando debe aplicarse *antes* de la proyección contra suelo/BVH; aplicarlo después anularía la compresión real contra la superficie.
