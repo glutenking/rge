@@ -678,7 +678,7 @@ int main(int argc, char** argv) {
         anatomy_layers.m_show_physics_fibers = false;
         show_biomech_overlay = false;
         show_biomech_hitboxes = false;
-        demo_muscle_wave = true;
+        demo_muscle_wave = false;
         demo_muscle_phase_sec = 0.0f;
 
         pbr_cfg.m_enabled = true;
@@ -1464,7 +1464,8 @@ int main(int argc, char** argv) {
                 if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
                     vg::VG_Vec3 pos = scene.getEntityPosition(*sel, particles, rigid_bodies);
                     vg::VG_Vec3 new_pos = pos;
-                    if (ImGui::DragFloat3("Position", &new_pos.x, 0.05f)) {
+                    ImGui::TextDisabled("Position (X / Y / Z)");
+                    if (ImGui::DragFloat3("##TransformPos", &new_pos.x, 0.05f)) {
                         const vg::VG_Vec3 delta = new_pos - pos;
                         if (is_rigid) {
                             const vg::VG_Size r_idx = static_cast<vg::VG_Size>(sel->m_rigid_index);
@@ -1483,7 +1484,8 @@ int main(int argc, char** argv) {
                     if (is_rigid) {
                         const vg::VG_Size r_idx = static_cast<vg::VG_Size>(sel->m_rigid_index);
                         vg::VG_Vec3 he = rigid_bodies.m_half_extents[r_idx];
-                        if (ImGui::DragFloat3("Half Extents", &he.x, 0.02f, 0.1f, 5.0f)) {
+                        ImGui::TextDisabled("Half Extents (X / Y / Z)");
+                        if (ImGui::DragFloat3("##HalfExtents", &he.x, 0.02f, 0.1f, 5.0f)) {
                             rigid_bodies.m_half_extents[r_idx] = he;
                             sel->m_initial_half_extents = he;
                             rigid_bodies.wakeBody(static_cast<vg::VG_Index>(r_idx));
@@ -1771,23 +1773,35 @@ int main(int argc, char** argv) {
                     sun_elevation_deg = 58.0f;
                 }
                 bool sun_moved = false;
-                sun_moved |= ImGui::SliderFloat("Sun Azimuth", &sun_azimuth_deg, -180.0f, 180.0f, "%.0f deg");
-                sun_moved |= ImGui::SliderFloat("Sun Elevation", &sun_elevation_deg, 6.0f, 85.0f, "%.0f deg");
+                ImGui::TextDisabled("Sun Azimuth (deg)");
+                sun_moved |= ImGui::SliderFloat("##SunAzimuth", &sun_azimuth_deg, -180.0f, 180.0f, "%.0f deg");
+                ImGui::TextDisabled("Sun Elevation (deg)");
+                sun_moved |= ImGui::SliderFloat("##SunElevation", &sun_elevation_deg, 6.0f, 85.0f, "%.0f deg");
                 if (sun_moved) {
                     updateSunFromAngles(env_settings);
                 }
-                ImGui::SliderFloat("Sun Intensity", &env_settings.m_sun_intensity, 0.2f, 2.5f, "%.2f");
-                ImGui::SliderFloat("Exposure (ACES)", &pbr_cfg.m_exposure, 0.4f, 2.4f, "%.2f");
-                ImGui::SliderFloat("Normal Map Depth", &pbr_cfg.m_normal_strength, 0.0f, 2.0f, "%.2f");
-                ImGui::SliderFloat("Subsurface (SSS)", &pbr_cfg.m_sss_strength, 0.0f, 2.0f, "%.2f");
-                ImGui::SliderFloat("Studio Rim Light", &pbr_cfg.m_rim_strength, 0.0f, 1.0f, "%.2f");
-                ImGui::SliderFloat("Ambient Sky IBL", &pbr_cfg.m_ambient_strength, 0.05f, 1.5f, "%.2f");
-                ImGui::ColorEdit3("Sky Zenith", &env_settings.m_sky_zenith_rgb.x);
-                ImGui::ColorEdit3("Sky Horizon", &env_settings.m_sky_horizon_rgb.x);
+                ImGui::TextDisabled("Sun Intensity");
+                ImGui::SliderFloat("##SunIntensity", &env_settings.m_sun_intensity, 0.2f, 2.5f, "%.2f");
+                ImGui::TextDisabled("Exposure (ACES)");
+                ImGui::SliderFloat("##ExposureACES", &pbr_cfg.m_exposure, 0.4f, 2.4f, "%.2f");
+                ImGui::TextDisabled("Normal Map Depth");
+                ImGui::SliderFloat("##NormalDepth", &pbr_cfg.m_normal_strength, 0.0f, 2.0f, "%.2f");
+                ImGui::TextDisabled("Subsurface Scattering (SSS)");
+                ImGui::SliderFloat("##SubsurfaceSSS", &pbr_cfg.m_sss_strength, 0.0f, 2.0f, "%.2f");
+                ImGui::TextDisabled("Studio Rim Light");
+                ImGui::SliderFloat("##StudioRim", &pbr_cfg.m_rim_strength, 0.0f, 1.0f, "%.2f");
+                ImGui::TextDisabled("Ambient Sky IBL");
+                ImGui::SliderFloat("##AmbientIBL", &pbr_cfg.m_ambient_strength, 0.05f, 1.5f, "%.2f");
+                ImGui::TextDisabled("Sky Zenith Color");
+                ImGui::ColorEdit3("##SkyZenith", &env_settings.m_sky_zenith_rgb.x);
+                ImGui::TextDisabled("Sky Horizon Color");
+                ImGui::ColorEdit3("##SkyHorizon", &env_settings.m_sky_horizon_rgb.x);
                 ImGui::Checkbox("Warm Fill Point Light", &pbr_cfg.m_point_light_enabled);
                 if (pbr_cfg.m_point_light_enabled) {
-                    ImGui::DragFloat3("Point Light Pos", &pbr_cfg.m_point_light_pos.x, 0.1f);
-                    ImGui::SliderFloat("Point Intensity", &pbr_cfg.m_point_light_intensity, 0.0f, 40.0f, "%.1f");
+                    ImGui::TextDisabled("Point Light Position");
+                    ImGui::DragFloat3("##PointLightPos", &pbr_cfg.m_point_light_pos.x, 0.1f);
+                    ImGui::TextDisabled("Point Light Intensity");
+                    ImGui::SliderFloat("##PointIntensity", &pbr_cfg.m_point_light_intensity, 0.0f, 40.0f, "%.1f");
                 }
                 ImGui::Separator();
                 if (static_level_active) {
@@ -1870,7 +1884,8 @@ int main(int argc, char** argv) {
                     ImGui::Text("Muscles: %zu | Dedicated Tendons: %zu",
                         biomech_system.m_muscles.size(),
                         biomech_system.m_tendons.size());
-                    ImGui::Combo("Skin Layer", &anatomy_layers.m_skin_mode, "Hidden (Ecorche)\0X-Ray Wireframe\0Solid PBR Skin\0");
+                    ImGui::TextDisabled("Skin Layer");
+                    ImGui::Combo("##SkinLayer", &anatomy_layers.m_skin_mode, "Hidden (Ecorche)\0X-Ray Wireframe\0Solid PBR Skin\0");
                     ImGui::Checkbox("3D Ivory Bones", &anatomy_layers.m_show_bones);
                     ImGui::Checkbox("3D Volumetric Muscles", &anatomy_layers.m_show_muscles);
                     ImGui::Checkbox("3D Collagen Tendons", &anatomy_layers.m_show_tendons);
@@ -1881,8 +1896,10 @@ int main(int argc, char** argv) {
                     ImGui::Checkbox("Auto Demo Flex Wave (in Play)", &demo_muscle_wave);
                     ImGui::Checkbox("Soft Tissue / Flesh Simulation", &biomech_flesh.m_enabled);
                     if (biomech_flesh.m_enabled) {
-                        ImGui::SliderFloat("Flesh Stiffness", &biomech_flesh.m_stiffness, 60.0f, 500.0f, "%.0f");
-                        ImGui::SliderFloat("Muscle Bulge (m)", &biomech_flesh.m_bulge_amplitude_m, 0.0f, 0.03f, "%.3f");
+                        ImGui::TextDisabled("Flesh Stiffness");
+                        ImGui::SliderFloat("##FleshStiffness", &biomech_flesh.m_stiffness, 60.0f, 500.0f, "%.0f");
+                        ImGui::TextDisabled("Muscle Bulge (m)");
+                        ImGui::SliderFloat("##MuscleBulge", &biomech_flesh.m_bulge_amplitude_m, 0.0f, 0.03f, "%.3f");
                     }
                     if (ImGui::Button("Spawn Biomech Ragdoll")) {
                         biomech_system.clear();
@@ -1938,13 +1955,16 @@ int main(int argc, char** argv) {
                             if (ImGui::SmallButton("Full Tense")) {
                                 biomech_system.setAllMuscleActivation(0.90f);
                             }
-                            if (ImGui::BeginChild("MuscleSliders", ImVec2(-FLT_MIN, 120.0f), true)) {
+                            if (ImGui::BeginChild("MuscleSliders", ImVec2(-FLT_MIN, 150.0f), true)) {
+                                ImGui::PushItemWidth(-FLT_MIN);
                                 for (vg::VG_Size mi = 0; mi < biomech_system.m_muscles.size(); ++mi) {
                                     ImGui::PushID(static_cast<int>(mi) + 9100);
-                                    ImGui::SliderFloat(biomech_system.m_muscles[mi].m_name.c_str(),
+                                    ImGui::TextUnformatted(biomech_system.m_muscles[mi].m_name.c_str());
+                                    ImGui::SliderFloat("##MusAct",
                                         &biomech_system.m_muscles[mi].m_activation, 0.0f, 1.0f, "%.2f");
                                     ImGui::PopID();
                                 }
+                                ImGui::PopItemWidth();
                             }
                             ImGui::EndChild();
                         }
@@ -1959,7 +1979,7 @@ int main(int argc, char** argv) {
                             ImVec4(mat.m_base_color_factor.r, mat.m_base_color_factor.g, mat.m_base_color_factor.b, 1.0f),
                             ImGuiColorEditFlags_NoTooltip, ImVec2(14, 14));
                         ImGui::SameLine();
-                        ImGui::Text("%s (M:%.2f R:%.2f)", mat.m_name.c_str(), mat.m_metallic_factor, mat.m_roughness_factor);
+                        ImGui::TextWrapped("%s (M:%.2f R:%.2f)", mat.m_name.c_str(), mat.m_metallic_factor, mat.m_roughness_factor);
                     }
                 }
             }

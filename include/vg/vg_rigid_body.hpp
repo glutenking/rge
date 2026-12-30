@@ -653,7 +653,9 @@ inline void vg_stepRigidBodiesWithConstraints(
             }
         }
 
-        // 2b. Restricciones XPBD de articulaciones / ligamentos / músculos antes del suelo
+        // 2b. Restricciones XPBD de articulaciones / ligamentos / músculos (2 pases antes del contacto con el suelo
+        // para que la fricción de Coulomb del suelo tenga la última palabra y evite deslizamiento indefinido)
+        solve_constraints(bodies, h);
         solve_constraints(bodies, h);
 
         // 3. Contacto contra el suelo (y = ground_y_m)
@@ -791,10 +793,7 @@ inline void vg_stepRigidBodiesWithConstraints(
             }
         }
 
-        // 3b. Segundo pase de articulaciones/ligamentos tras contacto con suelo/nivel
-        solve_constraints(bodies, h);
-
-        // 4. Actualización de velocidades XPBD y Sleep
+        // 4. Actualización de velocidades XPBD, fricción de reposo en suelo y Sleep
         for (VG_Size i = 0; i < count; ++i) {
             const VG_Real w = bodies.m_inv_masses[i];
             if (w <= 0.0f || bodies.m_is_sleeping[i] != 0) {
@@ -803,24 +802,41 @@ inline void vg_stepRigidBodiesWithConstraints(
 
             const bool hit_g = (i < 256 && hit_ground[i] != 0);
             const bool supported = hit_g || (i < 256 && had_support_contact[i]);
+            const bool is_articulated = (i < bodies.m_no_collide_group.size() && bodies.m_no_collide_group[i] >= 0);
 
             bodies.m_linear_velocities[i] =
-                (bodies.m_positions[i] - bodies.m_prev_positions[i]) * inv_h * 0.9995f;
+                (bodies.m_positions[i] - bodies.m_prev_positions[i]) * inv_h * (is_articulated ? 0.996f : 0.9995f);
 
             if (hit_g && i < 256 && pre_vys[i] < -0.5f) {
-                bodies.m_linear_velocities[i].y = -pre_vys[i] * 0.35f;
+                // Los huesos/cuerpos articulados absorben el impacto (bajo rebote) frente a cajas rígidas
+                bodies.m_linear_velocities[i].y = -pre_vys[i] * (is_articulated ? 0.04f : 0.35f);
+            }
+
+            if (hit_g && is_articulated) {
+                // Fricción tangencial realista en contacto con el suelo para frenar deslizamiento residual
+                bodies.m_linear_velocities[i].x *= 0.88f;
+                bodies.m_linear_velocities[i].z *= 0.88f;
+                const VG_Real horiz_sq =
+                    bodies.m_linear_velocities[i].x * bodies.m_linear_velocities[i].x +
+                    bodies.m_linear_velocities[i].z * bodies.m_linear_velocities[i].z;
+                if (horiz_sq < 0.05f * 0.05f) {
+                    bodies.m_linear_velocities[i].x = 0.0f;
+                    bodies.m_linear_velocities[i].z = 0.0f;
+                }
             }
 
             const VG_Quat dq = bodies.m_orientations[i] * glm::conjugate(bodies.m_prev_orientations[i]);
             const VG_Real sign = (dq.w < 0.0f) ? -1.0f : 1.0f;
-            const VG_Real ang_damp = supported ? 0.985f : 0.998f;
+            const VG_Real ang_damp = supported ? (is_articulated ? 0.94f : 0.985f) : (is_articulated ? 0.992f : 0.998f);
             bodies.m_angular_velocities[i] =
                 VG_Vec3(dq.x, dq.y, dq.z) * (2.0f * sign * inv_h * ang_damp);
 
             if (supported) {
                 const VG_Real lin_sq = glm::dot(bodies.m_linear_velocities[i], bodies.m_linear_velocities[i]);
                 const VG_Real ang_sq = glm::dot(bodies.m_angular_velocities[i], bodies.m_angular_velocities[i]);
-                if (lin_sq < sleep_lin_sq && ang_sq < sleep_ang_sq) {
+                const VG_Real eff_lin_sq = is_articulated ? (0.065f * 0.065f) : sleep_lin_sq;
+                const VG_Real eff_ang_sq = is_articulated ? (0.140f * 0.140f) : sleep_ang_sq;
+                if (lin_sq < eff_lin_sq && ang_sq < eff_ang_sq) {
                     bodies.m_sleep_timers[i] += h;
                     if (bodies.m_sleep_timers[i] >= sleep_time_sec) {
                         bodies.m_is_sleeping[i] = 1;

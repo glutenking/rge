@@ -1245,6 +1245,59 @@ void testAnatomicalHumanFullRig() {
     check(ok, "anatomical_human_full_rig", "(failed to build/simulate 17-bone anatomical human with tendons & muscles)");
 }
 
+void testAnatomicalRagdollSettlesWithoutSliding() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "anatomical_ragdoll_settles_without_sliding", "(could not load anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.05f, 0.0f}, 1);
+
+    // Empujón inicial en el pecho para provocar caída con velocidad horizontal
+    if (binding.m_bone_to_rigid.size() > 2) {
+        bodies.m_linear_velocities[binding.m_bone_to_rigid[2]] += vg::VG_Vec3(2.2f, 0.0f, 1.1f);
+    }
+
+    auto stepFrames = [&](int frames) {
+        for (int f = 0; f < frames; ++f) {
+            vg::vg_stepRigidBodiesWithConstraints(
+                bodies, {0.0f, -9.81f, 0.0f}, 0.0f,
+                vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                    biomech.solve(rb, h);
+                }
+            );
+        }
+    };
+
+    // 3 segundos para caer y frenarse
+    stepFrames(180);
+    const vg::VG_Vec3 pelvis_at_3s = bodies.m_positions[binding.m_bone_to_rigid[0]];
+
+    // Otros 3 segundos: no debe seguir deslizándose por el suelo
+    stepFrames(180);
+    const vg::VG_Vec3 pelvis_at_6s = bodies.m_positions[binding.m_bone_to_rigid[0]];
+    const vg::VG_Real slide_xz = glm::length(vg::VG_Vec2(pelvis_at_6s.x - pelvis_at_3s.x, pelvis_at_6s.z - pelvis_at_3s.z));
+
+    vg::VG_Real avg_horiz_speed = 0.0f;
+    for (vg::VG_Size b = 0; b < bodies.size(); ++b) {
+        const vg::VG_Vec3 v = bodies.m_linear_velocities[b];
+        avg_horiz_speed += std::hypot(v.x, v.z);
+    }
+    avg_horiz_speed /= static_cast<vg::VG_Real>(std::max<vg::VG_Size>(1, bodies.size()));
+
+    const bool ok = (slide_xz < 0.04f) && (avg_horiz_speed < 0.03f);
+    if (!ok) {
+        std::printf("  [diag] slide_xz_3s_to_6s=%.4fm avg_horiz_speed=%.4fm/s\n", slide_xz, avg_horiz_speed);
+    }
+    check(ok, "anatomical_ragdoll_settles_without_sliding", "(ragdoll kept sliding indefinitely on ground)");
+}
+
 } // namespace
 
 int main() {
@@ -1277,9 +1330,10 @@ int main() {
     testActiveMuscleContractsAndGeneratesTorque();
     testFleshLayerInertiaAndGroundCompression();
     testAnatomicalHumanFullRig();
+    testAnatomicalRagdollSettlesWithoutSliding();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (28/28)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (29/29)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
