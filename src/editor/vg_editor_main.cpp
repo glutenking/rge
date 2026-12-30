@@ -516,6 +516,54 @@ int main(int argc, char** argv) {
     vg::VG_Vec3 grabbed_rigid_prev_pos{0.0f};
     vg::VG_Vec3 grabbed_rigid_vel{0.0f};
 
+    // Previsualización de assets Blender (.glb con Armature + PBR)
+    struct GlbRigPreviewState {
+        bool m_active = false;
+        bool m_show_bones = true;
+        vg::VG_GlbAsset m_asset;
+        vg::VG_Vec3 m_offset{0.0f, 0.0f, 2.5f};
+        vg::VG_SignedIndex m_selected_bone = 0;
+        float m_bone_rot_z_deg = 0.0f;
+        float m_bone_rot_x_deg = 0.0f;
+        std::vector<vg::VG_Mat4> m_local_pose;
+        std::vector<vg::VG_Mat4> m_global_pose;
+        std::vector<vg::VG_Mat4> m_skin_mats;
+        std::vector<vg::VG_Vec3> m_skinned_pos;
+        std::vector<vg::VG_Vec3> m_skinned_nrm;
+
+        void load(const std::string& path) {
+            if (vg::vg_loadGlbAsset(path, m_asset)) {
+                m_active = true;
+                m_selected_bone = m_asset.hasArmature() ? 0 : -1;
+                m_bone_rot_z_deg = 0.0f;
+                m_bone_rot_x_deg = 0.0f;
+                m_asset.m_armature.fillRestLocalPose(m_local_pose);
+                updateSkinning();
+            }
+        }
+
+        void updateSkinning() {
+            if (!m_active) return;
+            if (m_asset.hasArmature()) {
+                m_asset.m_armature.fillRestLocalPose(m_local_pose);
+                if (m_selected_bone >= 0 && static_cast<vg::VG_Size>(m_selected_bone) < m_local_pose.size()) {
+                    vg::VG_Mat4 rot = glm::rotate(vg::VG_Mat4(1.0f), glm::radians(m_bone_rot_z_deg), vg::VG_Vec3(0.0f, 0.0f, 1.0f));
+                    rot = glm::rotate(rot, glm::radians(m_bone_rot_x_deg), vg::VG_Vec3(1.0f, 0.0f, 0.0f));
+                    m_local_pose[static_cast<vg::VG_Size>(m_selected_bone)] =
+                        m_asset.m_armature.m_bones[static_cast<vg::VG_Size>(m_selected_bone)].m_rest_local_matrix * rot;
+                }
+                m_asset.m_armature.computeGlobalTransforms(m_local_pose, m_global_pose);
+                m_asset.m_armature.computeSkinMatrices(m_global_pose, m_skin_mats);
+                vg::vg_skinMeshCpu(m_asset.m_mesh, m_skin_mats, m_skinned_pos, m_skinned_nrm);
+            } else {
+                m_skinned_pos = m_asset.m_mesh.m_positions;
+                m_skinned_nrm = m_asset.m_mesh.m_normals;
+                m_global_pose.clear();
+            }
+        }
+    };
+    GlbRigPreviewState rig_preview;
+
     auto resetGrab = [&]() {
         grabbed_part_idx = -1;
         grabbed_rigid_idx = -1;
@@ -650,6 +698,17 @@ int main(int argc, char** argv) {
         vg::vg_drawRigidBodies(rigid_bodies, solid_shading);
         if (show_flexbodies) {
             vg::vg_drawFlexbodies(scene.m_flexbodies);
+        }
+        if (rig_preview.m_active) {
+            vg::vg_drawGlbAssetPreview(
+                rig_preview.m_asset,
+                rig_preview.m_skinned_pos,
+                rig_preview.m_skinned_nrm,
+                rig_preview.m_global_pose,
+                rig_preview.m_offset,
+                rig_preview.m_show_bones,
+                rig_preview.m_selected_bone
+            );
         }
         const vg::VG_Entity* sel_draw = scene.findEntity(scene.m_selected_id);
         const bool skel_edit_active =
@@ -1306,6 +1365,69 @@ int main(int argc, char** argv) {
                 }
                 ImGui::Text("step(): %.3f ms", solver.m_last_step_ms);
             }
+            if (rig_preview.m_active && ImGui::CollapsingHeader("Blender GLB Rig & PBR", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::TextWrapped("Asset: %s", rig_preview.m_asset.m_source_path.c_str());
+                ImGui::Text("Verts: %zu | Tris: %zu | Submeshes: %zu",
+                    rig_preview.m_asset.m_mesh.m_positions.size(),
+                    rig_preview.m_asset.m_mesh.m_indices.size() / 3,
+                    rig_preview.m_asset.m_mesh.m_submeshes.size());
+                ImGui::Text("Bones: %zu | Materials: %zu | Embedded Imgs: %zu",
+                    rig_preview.m_asset.m_armature.boneCount(),
+                    rig_preview.m_asset.m_materials.size(),
+                    rig_preview.m_asset.m_images.size());
+                ImGui::Checkbox("Show Armature Bones", &rig_preview.m_show_bones);
+                ImGui::TextDisabled("Preview Offset");
+                ImGui::DragFloat3("##RigOffset", &rig_preview.m_offset.x, 0.05f);
+
+                if (rig_preview.m_asset.hasArmature()) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Select Bone (Test FK + Skinning)");
+                    if (ImGui::BeginListBox("##RigBones", ImVec2(-FLT_MIN, 110.0f))) {
+                        for (vg::VG_Size b = 0; b < rig_preview.m_asset.m_armature.boneCount(); ++b) {
+                            const auto& bone = rig_preview.m_asset.m_armature.m_bones[b];
+                            const bool is_sel = (static_cast<vg::VG_SignedIndex>(b) == rig_preview.m_selected_bone);
+                            char label[128];
+                            std::snprintf(label, sizeof(label), "[%zu] %s (len %.2fm)", b, bone.m_name.c_str(), bone.m_length_m);
+                            if (ImGui::Selectable(label, is_sel)) {
+                                rig_preview.m_selected_bone = static_cast<vg::VG_SignedIndex>(b);
+                                rig_preview.m_bone_rot_z_deg = 0.0f;
+                                rig_preview.m_bone_rot_x_deg = 0.0f;
+                                rig_preview.updateSkinning();
+                            }
+                        }
+                        ImGui::EndListBox();
+                    }
+                    bool pose_changed = false;
+                    ImGui::TextDisabled("Bone Rot Z (deg)");
+                    pose_changed |= ImGui::SliderFloat("##BoneRotZ", &rig_preview.m_bone_rot_z_deg, -135.0f, 135.0f);
+                    ImGui::TextDisabled("Bone Rot X (deg)");
+                    pose_changed |= ImGui::SliderFloat("##BoneRotX", &rig_preview.m_bone_rot_x_deg, -135.0f, 135.0f);
+                    if (pose_changed) {
+                        rig_preview.updateSkinning();
+                    }
+                    if (ImGui::Button("Reset Pose")) {
+                        rig_preview.m_bone_rot_z_deg = 0.0f;
+                        rig_preview.m_bone_rot_x_deg = 0.0f;
+                        rig_preview.updateSkinning();
+                    }
+                    ImGui::SameLine();
+                }
+                if (ImGui::Button("Close Rig Preview")) {
+                    rig_preview.m_active = false;
+                }
+                if (!rig_preview.m_asset.m_materials.empty()) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("PBR Materials");
+                    for (vg::VG_Size m = 0; m < rig_preview.m_asset.m_materials.size(); ++m) {
+                        const auto& mat = rig_preview.m_asset.m_materials[m];
+                        ImGui::ColorButton(mat.m_name.c_str(),
+                            ImVec4(mat.m_base_color_factor.r, mat.m_base_color_factor.g, mat.m_base_color_factor.b, 1.0f),
+                            ImGuiColorEditFlags_NoTooltip, ImVec2(14, 14));
+                        ImGui::SameLine();
+                        ImGui::Text("%s (M:%.2f R:%.2f)", mat.m_name.c_str(), mat.m_metallic_factor, mat.m_roughness_factor);
+                    }
+                }
+            }
             ImGui::PopItemWidth();
         }
         ImGui::End();
@@ -1371,6 +1493,12 @@ int main(int argc, char** argv) {
                                     particles, solver, skel, {0.0f, 1.5f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), ""
                                 );
                                 scene.m_selected_id = new_id;
+                            }
+                        }
+                        if (ext == ".glb") {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Rig")) {
+                                rig_preview.load(rel);
                             }
                         }
                     } else if (ext == ".vgskel") {

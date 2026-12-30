@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vg/vg_asset_types.hpp"
 #include "vg/vg_flexbody.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -222,6 +223,93 @@ inline void vg_drawRigidBodies(const VG_RigidBodySystem& bodies, bool solid_shad
         }
         if (!solid_shading) {
             DrawSphere(vg_toRaylib(bodies.m_positions[i]), 0.05f, sleeping ? GREEN : ORANGE);
+        }
+    }
+}
+
+// Dibuja un asset glTF 2.0 (.glb) con materiales PBR (color base + sombreado direccional)
+// y superposición opcional del esqueleto de Blender (Armature).
+inline void vg_drawGlbAssetPreview(
+    const VG_GlbAsset& asset,
+    const std::vector<VG_Vec3>& skinned_positions,
+    const std::vector<VG_Vec3>& skinned_normals,
+    const std::vector<VG_Mat4>& global_bone_mats,
+    const VG_Vec3& world_offset = VG_Vec3(0.0f),
+    bool show_bones = true,
+    VG_SignedIndex selected_bone = -1
+) {
+    const VG_SkinnedMesh& mesh = asset.m_mesh;
+    const std::vector<VG_Vec3>& verts = (skinned_positions.size() == mesh.m_positions.size())
+        ? skinned_positions
+        : mesh.m_positions;
+    const bool has_nrm = (skinned_normals.size() == verts.size());
+    const VG_Vec3 light_dir = glm::normalize(VG_Vec3(0.45f, 0.82f, 0.36f));
+
+    auto drawRange = [&](VG_Index offset, VG_Index count, VG_SignedIndex mat_idx) {
+        VG_Vec4 base_col(0.75f, 0.78f, 0.82f, 1.0f);
+        VG_Real roughness = 0.55f;
+        if (mat_idx >= 0 && static_cast<VG_Size>(mat_idx) < asset.m_materials.size()) {
+            base_col = asset.m_materials[static_cast<VG_Size>(mat_idx)].m_base_color_factor;
+            roughness = asset.m_materials[static_cast<VG_Size>(mat_idx)].m_roughness_factor;
+        }
+        const VG_Real br = base_col.r * 255.0f;
+        const VG_Real bg = base_col.g * 255.0f;
+        const VG_Real bb = base_col.b * 255.0f;
+        const VG_Real spec_boost = (1.0f - std::clamp(roughness, 0.0f, 1.0f)) * 0.18f;
+
+        for (VG_Index i = offset; i + 2 < offset + count && i + 2 < mesh.m_indices.size(); i += 3) {
+            const VG_Index i0 = mesh.m_indices[i];
+            const VG_Index i1 = mesh.m_indices[i + 1];
+            const VG_Index i2 = mesh.m_indices[i + 2];
+            if (i0 >= verts.size() || i1 >= verts.size() || i2 >= verts.size()) continue;
+
+            const VG_Vec3 p0 = verts[i0] + world_offset;
+            const VG_Vec3 p1 = verts[i1] + world_offset;
+            const VG_Vec3 p2 = verts[i2] + world_offset;
+
+            VG_Vec3 n;
+            if (has_nrm) {
+                n = skinned_normals[i0] + skinned_normals[i1] + skinned_normals[i2];
+                const VG_Real nlen = glm::length(n);
+                n = (nlen > 1e-6f) ? (n / nlen) : VG_Vec3(0.0f, 1.0f, 0.0f);
+            } else {
+                const VG_Vec3 cr = glm::cross(p1 - p0, p2 - p0);
+                const VG_Real clen = glm::length(cr);
+                n = (clen > 1e-6f) ? (cr / clen) : VG_Vec3(0.0f, 1.0f, 0.0f);
+            }
+
+            const VG_Real ndl = std::max(0.0f, glm::dot(n, light_dir));
+            const VG_Real shade = 0.28f + 0.72f * ndl + spec_boost * (ndl * ndl);
+            const Color fc{
+                static_cast<unsigned char>(std::clamp(br * shade, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp(bg * shade, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp(bb * shade, 0.0f, 255.0f)),
+                255
+            };
+            DrawTriangle3D(vg_toRaylib(p0), vg_toRaylib(p1), vg_toRaylib(p2), fc);
+            DrawTriangle3D(vg_toRaylib(p0), vg_toRaylib(p2), vg_toRaylib(p1), fc);
+        }
+    };
+
+    if (!mesh.m_submeshes.empty()) {
+        for (const VG_SubMesh& sub : mesh.m_submeshes) {
+            drawRange(sub.m_index_offset, sub.m_index_count, sub.m_material_index);
+        }
+    } else {
+        drawRange(0, static_cast<VG_Index>(mesh.m_indices.size()), -1);
+    }
+
+    if (show_bones && !asset.m_armature.empty() && global_bone_mats.size() == asset.m_armature.boneCount()) {
+        for (VG_Size i = 0; i < asset.m_armature.boneCount(); ++i) {
+            const VG_Bone& bone = asset.m_armature.m_bones[i];
+            const VG_Vec3 head = VG_Vec3(global_bone_mats[i][3]) + world_offset;
+            const bool is_sel = (static_cast<VG_SignedIndex>(i) == selected_bone);
+            const Color joint_col = is_sel ? YELLOW : Color{40, 235, 255, 255};
+            DrawSphere(vg_toRaylib(head), is_sel ? 0.042f : 0.028f, joint_col);
+            if (bone.m_parent_bone >= 0 && static_cast<VG_Size>(bone.m_parent_bone) < global_bone_mats.size()) {
+                const VG_Vec3 parent_head = VG_Vec3(global_bone_mats[static_cast<VG_Size>(bone.m_parent_bone)][3]) + world_offset;
+                DrawLine3D(vg_toRaylib(parent_head), vg_toRaylib(head), is_sel ? YELLOW : Color{255, 195, 60, 255});
+            }
         }
     }
 }
