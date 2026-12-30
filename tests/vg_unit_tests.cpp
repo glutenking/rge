@@ -6,6 +6,7 @@
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
 #include "vg/vg_skeleton.hpp"
+#include "vg/vg_triangle_bvh.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_vehicle.hpp"
 #include "vg/vg_xpbd_solver.hpp"
@@ -802,6 +803,84 @@ void testGlbCpuSkinningDeformsMesh() {
     check(ok, "glb_cpu_skinning_deforms_mesh", "(bind pose mismatch or bone rotation did not deform mesh)");
 }
 
+void testTriangleBvhRaycastAndSphereQuery() {
+    vg::VG_GlbAsset level;
+    const bool loaded = vg::vg_loadGlbAsset("assets/demo_arena_level.glb", level);
+    vg::VG_TriangleBvh bvh;
+    if (loaded) {
+        bvh.build(level.m_mesh.m_positions, level.m_mesh.m_indices);
+    }
+
+    vg::VG_RaycastHit hit_plat{};
+    const bool ray_plat = bvh.raycast({6.5f, 5.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 20.0f, hit_plat);
+
+    vg::VG_RaycastHit hit_ramp{};
+    const bool ray_ramp = bvh.raycast({1.5f, 5.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 20.0f, hit_ramp);
+
+    vg::VG_RaycastHit miss{};
+    const bool ray_miss = bvh.raycast({50.0f, 5.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 20.0f, miss);
+
+    vg::VG_Index overlap_count = 0;
+    bvh.querySphere({6.5f, 1.62f, 0.0f}, 0.25f, [&](vg::VG_Index, const vg::VG_BvhTriangle&) {
+        ++overlap_count;
+    });
+
+    const bool ok =
+        loaded &&
+        !bvh.empty() &&
+        bvh.nodeCount() > 1 &&
+        ray_plat && std::abs(hit_plat.m_point.y - 1.6f) < 0.02f && hit_plat.m_normal.y > 0.95f &&
+        ray_ramp && hit_ramp.m_point.y > 0.5f && hit_ramp.m_point.y < 1.2f && hit_ramp.m_normal.y > 0.7f &&
+        !ray_miss &&
+        overlap_count > 0;
+    if (!ok) {
+        std::printf("  [diag] loaded=%d tris=%zu nodes=%zu plat_y=%.2f ramp_y=%.2f ov=%u\n",
+            loaded ? 1 : 0, bvh.triangleCount(), bvh.nodeCount(), hit_plat.m_point.y, hit_ramp.m_point.y, overlap_count);
+    }
+    check(ok, "triangle_bvh_raycast_and_sphere_query", "(BVH build, raycast, or sphere overlap failed)");
+}
+
+void testStaticLevelBvhParticleAndRigidCollision() {
+    vg::VG_GlbAsset level;
+    if (!vg::vg_loadGlbAsset("assets/demo_arena_level.glb", level)) {
+        check(false, "static_level_bvh_particle_and_rigid_collision", "(could not load demo_arena_level.glb)");
+        return;
+    }
+
+    vg::VG_TriangleBvh bvh;
+    bvh.build(level.m_mesh.m_positions, level.m_mesh.m_indices);
+
+    // Partícula cayendo sobre la plataforma elevada (y = 1.6 m)
+    vg::VG_ParticleSystem particles;
+    const vg::VG_Index p_idx = particles.addParticle({6.5f, 2.4f, 0.0f}, 1.0f);
+    vg::VG_XpbdSolver solver;
+    solver.m_enable_sphere_collisions = false;
+    solver.m_particle_radius_m = 0.08f;
+    solver.m_static_level_bvh = &bvh;
+
+    // Caja rígida cayendo sobre la plataforma elevada (y = 1.6 m, half_extents.y = 0.3 -> reposo en y ~ 1.9 m)
+    vg::VG_RigidBodySystem rigids;
+    const vg::VG_Index r_idx = rigids.addBox({6.5f, 2.5f, 1.4f}, {0.3f, 0.3f, 0.3f}, 5.0f);
+
+    const vg::VG_Real sub_dt = vg::VG_DEFAULT_FIXED_DT_SEC / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    for (int f = 0; f < 90; ++f) {
+        solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS);
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            vg::vg_stepRigidBodies(rigids, {0.0f, -9.81f, 0.0f}, 0.0f, sub_dt, 1);
+            vg::vg_solveRigidBodiesVsStaticBvh(rigids, bvh);
+        }
+    }
+
+    const vg::VG_Real py = particles.m_positions[p_idx].y;
+    const vg::VG_Real ry = rigids.m_positions[r_idx].y;
+    const bool finite_ok = std::isfinite(py) && std::isfinite(ry);
+    const bool ok = finite_ok && (py > 1.55f && py < 1.85f) && (ry > 1.75f && ry < 2.15f);
+    if (!ok) {
+        std::printf("  [diag] particle_y=%.3f rigid_y=%.3f\n", py, ry);
+    }
+    check(ok, "static_level_bvh_particle_and_rigid_collision", "(particle or rigid box fell through elevated BVH platform)");
+}
+
 } // namespace
 
 int main() {
@@ -826,9 +905,11 @@ int main() {
     testVehicleDriveAcceleratesAndSteers();
     testGlbAssetPbrAndArmature();
     testGlbCpuSkinningDeformsMesh();
+    testTriangleBvhRaycastAndSphereQuery();
+    testStaticLevelBvhParticleAndRigidCollision();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (20/20)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (22/22)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

@@ -564,6 +564,27 @@ int main(int argc, char** argv) {
     };
     GlbRigPreviewState rig_preview;
 
+    // Entorno / Skybox y Nivel Estático con colisión BVH (Hito 15.2)
+    vg::VG_EnvironmentSettings env_settings = vg::vg_envDaylight();
+    vg::VG_GlbAsset static_level_asset;
+    vg::VG_TriangleBvh static_level_bvh;
+    bool static_level_active = false;
+    bool show_bvh_bounds = false;
+
+    auto loadStaticLevel = [&](const std::string& path) {
+        if (vg::vg_loadGlbAsset(path, static_level_asset)) {
+            static_level_bvh.build(static_level_asset.m_mesh.m_positions, static_level_asset.m_mesh.m_indices);
+            static_level_active = !static_level_bvh.empty();
+            solver.m_static_level_bvh = static_level_active ? &static_level_bvh : nullptr;
+        }
+    };
+    auto unloadStaticLevel = [&]() {
+        static_level_active = false;
+        static_level_bvh.clear();
+        static_level_asset.clear();
+        solver.m_static_level_bvh = nullptr;
+    };
+
     auto resetGrab = [&]() {
         grabbed_part_idx = -1;
         grabbed_rigid_idx = -1;
@@ -651,6 +672,9 @@ int main(int argc, char** argv) {
                     }
                     solver.step(particles, sub_dt, 1);
                     vg::vg_stepRigidBodies(rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1);
+                    if (static_level_active) {
+                        vg::vg_solveRigidBodiesVsStaticBvh(rigid_bodies, static_level_bvh);
+                    }
                     vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
                 }
                 accumulator_sec -= fixed_dt_sec;
@@ -694,6 +718,10 @@ int main(int argc, char** argv) {
         BeginTextureMode(viewport_rt);
         ClearBackground({24, 26, 32, 255});
         BeginMode3D(camera);
+        vg::vg_drawEnvironmentSkyDome(env_settings, camera);
+        if (static_level_active) {
+            vg::vg_drawStaticLevel(static_level_asset, env_settings, show_bvh_bounds, &static_level_bvh);
+        }
         vg::vg_drawGridAndAxes(12, 1.0f);
         vg::vg_drawRigidBodies(rigid_bodies, solid_shading);
         if (show_flexbodies) {
@@ -894,6 +922,9 @@ int main(int argc, char** argv) {
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
                     solver.step(particles, sub_dt, 1);
                     vg::vg_stepRigidBodies(rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1);
+                    if (static_level_active) {
+                        vg::vg_solveRigidBodiesVsStaticBvh(rigid_bodies, static_level_bvh);
+                    }
                     vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
                 }
                 ++physics_steps;
@@ -1365,6 +1396,31 @@ int main(int argc, char** argv) {
                 }
                 ImGui::Text("step(): %.3f ms", solver.m_last_step_ms);
             }
+            if (ImGui::CollapsingHeader("Environment & Static Level")) {
+                ImGui::Checkbox("Draw Sky Dome", &env_settings.m_draw_sky_dome);
+                if (ImGui::SmallButton("Daylight")) env_settings = vg::vg_envDaylight();
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Sunset")) env_settings = vg::vg_envSunset();
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Night")) env_settings = vg::vg_envNightStudio();
+                ImGui::ColorEdit3("Sky Zenith", &env_settings.m_sky_zenith_rgb.x);
+                ImGui::ColorEdit3("Sky Horizon", &env_settings.m_sky_horizon_rgb.x);
+                ImGui::SliderFloat("Sun Intensity", &env_settings.m_sun_intensity, 0.2f, 2.0f, "%.2f");
+                ImGui::Separator();
+                if (static_level_active) {
+                    ImGui::TextWrapped("Level: %s", static_level_asset.m_source_path.c_str());
+                    ImGui::Text("BVH Tris: %zu | Nodes: %zu", static_level_bvh.triangleCount(), static_level_bvh.nodeCount());
+                    ImGui::Checkbox("Show BVH Leaf Bounds", &show_bvh_bounds);
+                    if (ImGui::Button("Unload Static Level")) {
+                        unloadStaticLevel();
+                    }
+                } else {
+                    ImGui::TextDisabled("No static level loaded");
+                    if (ImGui::Button("Load Demo Arena Level")) {
+                        loadStaticLevel("assets/demo_arena_level.glb");
+                    }
+                }
+            }
             if (rig_preview.m_active && ImGui::CollapsingHeader("Blender GLB Rig & PBR", ImGuiTreeNodeFlags_DefaultOpen)) {
                 ImGui::TextWrapped("Asset: %s", rig_preview.m_asset.m_source_path.c_str());
                 ImGui::Text("Verts: %zu | Tris: %zu | Submeshes: %zu",
@@ -1499,6 +1555,10 @@ int main(int argc, char** argv) {
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Rig")) {
                                 rig_preview.load(rel);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Level")) {
+                                loadStaticLevel(rel);
                             }
                         }
                     } else if (ext == ".vgskel") {

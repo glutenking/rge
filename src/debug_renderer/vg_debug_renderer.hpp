@@ -4,10 +4,12 @@
 #include "vg/vg_flexbody.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
+#include "vg/vg_triangle_bvh.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
 #include <raylib.h>
+#include <rlgl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -310,6 +312,146 @@ inline void vg_drawGlbAssetPreview(
                 const VG_Vec3 parent_head = VG_Vec3(global_bone_mats[static_cast<VG_Size>(bone.m_parent_bone)][3]) + world_offset;
                 DrawLine3D(vg_toRaylib(parent_head), vg_toRaylib(head), is_sel ? YELLOW : Color{255, 195, 60, 255});
             }
+        }
+    }
+}
+
+// Dibuja un domo atmosférico procedural (zenit -> horizonte -> suelo + disco solar)
+inline void vg_drawEnvironmentSkyDome(const VG_EnvironmentSettings& env, const Camera3D& camera) {
+    if (!env.m_draw_sky_dome) return;
+
+    auto toColor = [](const VG_Vec3& rgb) -> Color {
+        return Color{
+            static_cast<unsigned char>(std::clamp(rgb.r * 255.0f, 0.0f, 255.0f)),
+            static_cast<unsigned char>(std::clamp(rgb.g * 255.0f, 0.0f, 255.0f)),
+            static_cast<unsigned char>(std::clamp(rgb.b * 255.0f, 0.0f, 255.0f)),
+            255
+        };
+    };
+
+    const float radius = 85.0f;
+    constexpr int rings = 10;
+    constexpr int slices = 24;
+    const VG_Vec3 cam_pos{camera.position.x, camera.position.y, camera.position.z};
+
+    rlDisableDepthMask();
+    rlDisableBackfaceCulling();
+    rlBegin(RL_TRIANGLES);
+    for (int r = 0; r < rings; ++r) {
+        const float t0 = static_cast<float>(r) / static_cast<float>(rings);
+        const float t1 = static_cast<float>(r + 1) / static_cast<float>(rings);
+        const float phi0 = -1.5707963f + t0 * 3.1415926f;
+        const float phi1 = -1.5707963f + t1 * 3.1415926f;
+
+        auto sampleSky = [&](float phi) -> Color {
+            const float s = std::sin(phi);
+            if (s >= 0.0f) {
+                const float k = std::pow(s, 0.65f);
+                return toColor(glm::mix(env.m_sky_horizon_rgb, env.m_sky_zenith_rgb, k));
+            }
+            const float k = std::pow(-s, 0.5f);
+            return toColor(glm::mix(env.m_sky_horizon_rgb, env.m_ground_rgb, k));
+        };
+
+        const Color c0 = sampleSky(phi0);
+        const Color c1 = sampleSky(phi1);
+        const float y0 = std::sin(phi0);
+        const float y1 = std::sin(phi1);
+        const float rc0 = std::cos(phi0);
+        const float rc1 = std::cos(phi1);
+
+        for (int s = 0; s < slices; ++s) {
+            const float a0 = (static_cast<float>(s) / static_cast<float>(slices)) * 6.2831853f;
+            const float a1 = (static_cast<float>(s + 1) / static_cast<float>(slices)) * 6.2831853f;
+
+            const VG_Vec3 p00 = cam_pos + VG_Vec3(rc0 * std::cos(a0), y0, rc0 * std::sin(a0)) * radius;
+            const VG_Vec3 p10 = cam_pos + VG_Vec3(rc0 * std::cos(a1), y0, rc0 * std::sin(a1)) * radius;
+            const VG_Vec3 p01 = cam_pos + VG_Vec3(rc1 * std::cos(a0), y1, rc1 * std::sin(a0)) * radius;
+            const VG_Vec3 p11 = cam_pos + VG_Vec3(rc1 * std::cos(a1), y1, rc1 * std::sin(a1)) * radius;
+
+            rlColor4ub(c0.r, c0.g, c0.b, 255); rlVertex3f(p00.x, p00.y, p00.z);
+            rlColor4ub(c1.r, c1.g, c1.b, 255); rlVertex3f(p01.x, p01.y, p01.z);
+            rlColor4ub(c1.r, c1.g, c1.b, 255); rlVertex3f(p11.x, p11.y, p11.z);
+
+            rlColor4ub(c0.r, c0.g, c0.b, 255); rlVertex3f(p00.x, p00.y, p00.z);
+            rlColor4ub(c1.r, c1.g, c1.b, 255); rlVertex3f(p11.x, p11.y, p11.z);
+            rlColor4ub(c0.r, c0.g, c0.b, 255); rlVertex3f(p10.x, p10.y, p10.z);
+        }
+    }
+    rlEnd();
+    rlEnableBackfaceCulling();
+
+    // Disco solar en la dirección de la luz principal
+    const VG_Real sun_len = glm::length(env.m_sun_dir);
+    if (sun_len > 1e-4f) {
+        const VG_Vec3 sun_pos = cam_pos + (env.m_sun_dir / sun_len) * (radius * 0.92f);
+        DrawSphere(vg_toRaylib(sun_pos), 3.2f, Color{255, 245, 210, 255});
+    }
+    rlEnableDepthMask();
+}
+
+// Dibuja un nivel estático (.glb) iluminado con la luz del entorno y cajas BVH opcionales
+inline void vg_drawStaticLevel(
+    const VG_GlbAsset& level_asset,
+    const VG_EnvironmentSettings& env,
+    bool show_bvh_bounds = false,
+    const VG_TriangleBvh* bvh = nullptr
+) {
+    const VG_SkinnedMesh& mesh = level_asset.m_mesh;
+    const VG_Real sun_len = glm::length(env.m_sun_dir);
+    const VG_Vec3 light_dir = (sun_len > 1e-4f) ? (env.m_sun_dir / sun_len) : VG_Vec3(0.45f, 0.82f, 0.36f);
+    const VG_Vec3 amb_rgb = env.m_sky_horizon_rgb * 0.32f;
+
+    auto drawRange = [&](VG_Index offset, VG_Index count, VG_SignedIndex mat_idx) {
+        VG_Vec3 base_rgb(0.42f, 0.44f, 0.48f);
+        VG_Real roughness = 0.75f;
+        if (mat_idx >= 0 && static_cast<VG_Size>(mat_idx) < level_asset.m_materials.size()) {
+            const auto& mat = level_asset.m_materials[static_cast<VG_Size>(mat_idx)];
+            base_rgb = VG_Vec3(mat.m_base_color_factor);
+            roughness = mat.m_roughness_factor;
+        }
+        const VG_Real spec_boost = (1.0f - std::clamp(roughness, 0.0f, 1.0f)) * 0.16f;
+
+        for (VG_Index i = offset; i + 2 < offset + count && i + 2 < mesh.m_indices.size(); i += 3) {
+            const VG_Index i0 = mesh.m_indices[i];
+            const VG_Index i1 = mesh.m_indices[i + 1];
+            const VG_Index i2 = mesh.m_indices[i + 2];
+            if (i0 >= mesh.m_positions.size() || i1 >= mesh.m_positions.size() || i2 >= mesh.m_positions.size()) {
+                continue;
+            }
+            const VG_Vec3& p0 = mesh.m_positions[i0];
+            const VG_Vec3& p1 = mesh.m_positions[i1];
+            const VG_Vec3& p2 = mesh.m_positions[i2];
+            const VG_Vec3 cr = glm::cross(p1 - p0, p2 - p0);
+            const VG_Real clen = glm::length(cr);
+            const VG_Vec3 n = (clen > 1e-6f) ? (cr / clen) : VG_Vec3(0.0f, 1.0f, 0.0f);
+
+            const VG_Real ndl = std::max(0.0f, glm::dot(n, light_dir));
+            const VG_Vec3 col = base_rgb * (amb_rgb + VG_Vec3(0.75f * ndl * env.m_sun_intensity + spec_boost * ndl * ndl));
+            const Color fc{
+                static_cast<unsigned char>(std::clamp(col.r * 255.0f, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp(col.g * 255.0f, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp(col.b * 255.0f, 0.0f, 255.0f)),
+                255
+            };
+            DrawTriangle3D(vg_toRaylib(p0), vg_toRaylib(p1), vg_toRaylib(p2), fc);
+        }
+    };
+
+    if (!mesh.m_submeshes.empty()) {
+        for (const VG_SubMesh& sub : mesh.m_submeshes) {
+            drawRange(sub.m_index_offset, sub.m_index_count, sub.m_material_index);
+        }
+    } else {
+        drawRange(0, static_cast<VG_Index>(mesh.m_indices.size()), -1);
+    }
+
+    if (show_bvh_bounds && bvh != nullptr && !bvh->empty()) {
+        for (const VG_BvhNode& node : bvh->m_nodes) {
+            if (!node.isLeaf()) continue;
+            const VG_Vec3 center = 0.5f * (node.m_min + node.m_max);
+            const VG_Vec3 size = node.m_max - node.m_min;
+            DrawCubeWiresV(vg_toRaylib(center), vg_toRaylib(size), Color{60, 220, 140, 140});
         }
     }
 }
