@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -202,6 +203,25 @@ inline std::string toLowerCopy(const std::string& s) {
     return out;
 }
 
+// Búsqueda insensible a mayúsculas sin asignaciones en heap (seguro dentro de step()).
+inline bool containsIgnoreCase(std::string_view hay, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (needle.size() > hay.size()) return false;
+    for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            const unsigned char a = static_cast<unsigned char>(hay[i + j]);
+            const unsigned char b = static_cast<unsigned char>(needle[j]);
+            if (std::tolower(a) != std::tolower(b)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
 } // namespace detail
 
 // Sistema biomecánico XPBD: articulaciones anatómicas + ligamentos de tensión + músculos activos.
@@ -237,11 +257,10 @@ struct VG_BiomechSystem {
         }
     }
 
-    void setMuscleActivationByKeyword(const std::string& keyword, VG_Real activation) {
-        const std::string kw = detail::toLowerCopy(keyword);
+    void setMuscleActivationByKeyword(std::string_view keyword, VG_Real activation) {
         const VG_Real a = std::clamp(activation, 0.0f, 1.0f);
         for (VG_MuscleFiberConstraint& m : m_muscles) {
-            if (detail::toLowerCopy(m.m_name).find(kw) != std::string::npos) {
+            if (detail::containsIgnoreCase(m.m_name, keyword)) {
                 m.m_activation = a;
             }
         }
@@ -376,13 +395,14 @@ struct VG_BiomechSystem {
                 }
             }
 
-            // C) Amortiguamiento relativo suave de velocidad angular en la articulación
+            // C) Amortiguamiento relativo independiente del substep (evita frenar el balanceo natural de extremidades)
             if (j.m_angular_damping > 0.0f) {
                 const bool act_a = (bodies.m_inv_masses[j.m_body_a] > 0.0f) && (bodies.m_is_sleeping[j.m_body_a] == 0);
                 const bool act_b = (bodies.m_inv_masses[j.m_body_b] > 0.0f) && (bodies.m_is_sleeping[j.m_body_b] == 0);
                 if (act_a && act_b) {
                     const VG_Vec3 rel_w = bodies.m_angular_velocities[j.m_body_b] - bodies.m_angular_velocities[j.m_body_a];
-                    const VG_Vec3 damp = rel_w * std::clamp(j.m_angular_damping, 0.0f, 0.35f);
+                    const VG_Real damp_k = std::clamp(j.m_angular_damping * h_sec * 40.0f, 0.0f, 0.20f);
+                    const VG_Vec3 damp = rel_w * damp_k;
                     bodies.m_angular_velocities[j.m_body_a] += damp * 0.5f;
                     bodies.m_angular_velocities[j.m_body_b] -= damp * 0.5f;
                 }
@@ -427,9 +447,11 @@ struct VG_BiomechSystem {
             const VG_Vec3 p_b = bodies.m_positions[ten.m_body_b] + (bodies.m_orientations[ten.m_body_b] * ten.m_local_anchor_b);
             const VG_Vec3 diff = p_a - p_b;
             const VG_Real dist = glm::length(diff);
-            const VG_Real slack_len = ten.m_rest_length_m * 1.04f;
+            // Un tendón en serie con un músculo (ej. rotuliano o Aquiles) permite la excursión fisiológica
+            // del vientre muscular antes de tensarse al límite de recorrido articular.
+            const VG_Real slack_len = ten.m_rest_length_m * 1.48f;
             if (dist <= slack_len) {
-                ten.m_current_strain = 0.0f;
+                ten.m_current_strain = std::max(0.0f, (dist - ten.m_rest_length_m) / std::max(ten.m_rest_length_m, 1e-4f)) * 0.35f;
                 continue;
             }
             const VG_Real stretch = dist - slack_len;
@@ -441,7 +463,7 @@ struct VG_BiomechSystem {
             detail::applyRigidPosImpulseXPBD(
                 bodies, ten.m_body_a, ten.m_body_b,
                 ten.m_local_anchor_a, ten.m_local_anchor_b,
-                diff / dist, stretch, ten.m_compliance, h_sec
+                diff / dist, stretch, std::max(ten.m_compliance, 0.0012f), h_sec
             );
         }
 
@@ -854,15 +876,19 @@ inline bool vg_buildBiomechRigFromArmature(
             joint.m_hinge_min_rad = -0.05f;
             joint.m_hinge_max_rad = 2.25f;
         } else if (lname.find("forearm") != std::string::npos || lname.find("elbow") != std::string::npos) {
-            // Codo: bisagra anatómica
+            // Codo: detectar automáticamente brazo en A-pose (cuelga en -Y -> bisagra en -X flexiona hacia +Z)
+            // vs brazo en T-pose (extiende en +/-X -> bisagra en Y)
             joint.m_type = VG_JointType::Hinge;
-            const VG_Vec3 elbow_hinge_w(0.0f, 1.0f, 0.0f);
+            const bool a_pose_arm = (std::abs(shared_axis_w.y) > 0.5f);
+            const VG_Vec3 elbow_hinge_w = a_pose_arm
+                ? VG_Vec3(-1.0f, 0.0f, 0.0f)
+                : VG_Vec3(0.0f, (lname.find("_l") != std::string::npos) ? 1.0f : -1.0f, 0.0f);
             joint.m_local_axis_a = qa_inv * shared_axis_w;
             joint.m_local_axis_b = qb_inv * shared_axis_w;
             joint.m_local_ortho_a = qa_inv * elbow_hinge_w;
             joint.m_local_ortho_b = qb_inv * elbow_hinge_w;
-            joint.m_hinge_min_rad = -2.20f;
-            joint.m_hinge_max_rad = 2.20f;
+            joint.m_hinge_min_rad = -0.05f;
+            joint.m_hinge_max_rad = 2.35f;
         } else if (lname.find("spine") != std::string::npos || lname.find("chest") != std::string::npos) {
             joint.m_type = VG_JointType::ConeTwist;
             joint.m_local_axis_a = qa_inv * shared_axis_w;
@@ -924,9 +950,9 @@ inline bool vg_buildBiomechRigFromArmature(
             lig.m_local_anchor_a = qa_inv * (anchor_a_w - bodies.m_positions[body_a]);
             lig.m_local_anchor_b = qb_inv * (anchor_b_w - bodies.m_positions[body_b]);
             lig.m_rest_length_m = rest_len;
-            lig.m_max_length_m = rest_len * 1.18f; // 18% holgura fisiológica antes de entrar en tensión
-            lig.m_compliance = 0.00008f;
-            lig.m_tear_strain = 1.25f;
+            lig.m_max_length_m = rest_len * 1.28f; // Holgura fisiológica capsular para permitir flexión amplia
+            lig.m_compliance = 0.00018f;
+            lig.m_tear_strain = 1.40f;
             biomech.m_ligaments.push_back(lig);
         }
 

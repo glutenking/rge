@@ -1323,6 +1323,7 @@ void testActiveRagdollStandsUpright() {
             vg::vg_stepRigidBodiesWithConstraints(
                 bodies, {0.0f, -9.81f, 0.0f}, 0.0f, sub_dt, 1,
                 [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                    ctrl.solvePoseMotorsXPBD(rb, binding, h);
                     biomech.solve(rb, h);
                 }
             );
@@ -1388,6 +1389,7 @@ void testActiveRagdollWalksAndTimelineImpulse() {
                 vg::vg_stepRigidBodiesWithConstraints(
                     bodies, gravity, 0.0f, sub_dt, 1,
                     [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                        ctrl.solvePoseMotorsXPBD(rb, binding, h);
                         biomech.solve(rb, h);
                     }
                 );
@@ -1412,6 +1414,81 @@ void testActiveRagdollWalksAndTimelineImpulse() {
             events_fired ? 1 : 0, pelvis_walk.x, pelvis_walk.y, pelvis_walk.z, pelvis_hit.x, pelvis_hit.y, pelvis_hit.z);
     }
     check(ok, "active_ragdoll_walks_and_timeline_impulse", "(walk progression or scheduled timeline impulse failed)");
+}
+
+void testActiveRagdollCleanBipedalGait() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "active_ragdoll_clean_bipedal_gait", "(could not load anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    ctrl.init(bodies, binding);
+    ctrl.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+    ctrl.m_walk_speed_mps = 1.25f;
+
+    const vg::VG_Index rb_pelvis = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)];
+    const vg::VG_Index rb_chest  = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_chest_bone)];
+    const vg::VG_Index rb_fl     = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_foot_l_bone)];
+    const vg::VG_Index rb_fr     = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_foot_r_bone)];
+
+    vg::VG_Real min_chest_up = 1.0f;
+    vg::VG_Real min_pelvis_y = 10.0f;
+    vg::VG_Real max_pelvis_y = -10.0f;
+    vg::VG_Real max_fl_y = 0.0f, min_fl_y = 10.0f;
+    vg::VG_Real max_fr_y = 0.0f, min_fr_y = 10.0f;
+    vg::VG_Real max_joint_sep = 0.0f;
+
+    const vg::VG_Real sub_dt = vg::VG_DEFAULT_FIXED_DT_SEC / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    for (int f = 0; f < 180; ++f) {
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, sub_dt);
+            vg::vg_stepRigidBodiesWithConstraints(
+                bodies, {0.0f, -9.81f, 0.0f}, 0.0f, sub_dt, 1,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                    ctrl.solvePoseMotorsXPBD(rb, binding, h);
+                    biomech.solve(rb, h);
+                }
+            );
+        }
+        if (f >= 20) {
+            const vg::VG_Real cy = (bodies.m_orientations[rb_chest] * vg::VG_Vec3(0.0f, 1.0f, 0.0f)).y;
+            min_chest_up = std::min(min_chest_up, cy);
+            min_pelvis_y = std::min(min_pelvis_y, bodies.m_positions[rb_pelvis].y);
+            max_pelvis_y = std::max(max_pelvis_y, bodies.m_positions[rb_pelvis].y);
+            max_fl_y = std::max(max_fl_y, bodies.m_positions[rb_fl].y);
+            min_fl_y = std::min(min_fl_y, bodies.m_positions[rb_fl].y);
+            max_fr_y = std::max(max_fr_y, bodies.m_positions[rb_fr].y);
+            min_fr_y = std::min(min_fr_y, bodies.m_positions[rb_fr].y);
+        }
+        for (const vg::VG_JointConstraint& j : biomech.m_joints) {
+            const vg::VG_Vec3 pa = bodies.m_positions[j.m_body_a] + bodies.m_orientations[j.m_body_a] * j.m_local_anchor_a;
+            const vg::VG_Vec3 pb = bodies.m_positions[j.m_body_b] + bodies.m_orientations[j.m_body_b] * j.m_local_anchor_b;
+            max_joint_sep = std::max(max_joint_sep, glm::length(pa - pb));
+        }
+    }
+
+    const vg::VG_Vec3 final_pelvis = bodies.m_positions[rb_pelvis];
+    const bool ok =
+        min_chest_up > 0.88f &&
+        min_pelvis_y > 0.84f && max_pelvis_y < 1.12f &&
+        final_pelvis.z > 2.0f && std::abs(final_pelvis.x) < 0.45f &&
+        max_fl_y > 0.14f && min_fl_y < 0.10f &&
+        max_fr_y > 0.14f && min_fr_y < 0.10f &&
+        max_joint_sep < 0.035f;
+    if (!ok) {
+        std::printf("  [diag] chest_up=%.3f py=[%.3f..%.3f] pos=(%.2f,%.2f,%.2f) fl=[%.3f..%.3f] fr=[%.3f..%.3f] sep=%.4f\n",
+            min_chest_up, min_pelvis_y, max_pelvis_y, final_pelvis.x, final_pelvis.y, final_pelvis.z,
+            min_fl_y, max_fl_y, min_fr_y, max_fr_y, max_joint_sep);
+    }
+    check(ok, "active_ragdoll_clean_bipedal_gait", "(gait failed uprightness, foot lift clearance, or straight progression)");
 }
 
 } // namespace
@@ -1449,9 +1526,10 @@ int main() {
     testAnatomicalRagdollSettlesWithoutSliding();
     testActiveRagdollStandsUpright();
     testActiveRagdollWalksAndTimelineImpulse();
+    testActiveRagdollCleanBipedalGait();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (31/31)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (32/32)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
