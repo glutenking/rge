@@ -1,5 +1,6 @@
 #include "vg/vg_entity.hpp"
 #include "vg/vg_flexbody.hpp"
+#include "vg/vg_gltf_loader.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -602,6 +603,40 @@ void testOverlappingCarsNoExplosionAndBoundedFlexbody() {
     check(ok, "overlapping_cars_no_explosion_and_bounded_flexbody", "(NaN, speed explosion, or stretched flexbody)");
 }
 
+void testGlbLoaderRoundtrip() {
+    vg::VG_ObjMesh mesh;
+    const bool loaded = vg::vg_loadMesh("assets/sports_wedge.glb", mesh);
+    bool finite_verts = true;
+    for (const vg::VG_Vec3& v : mesh.m_vertices) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+            finite_verts = false;
+        }
+    }
+
+    bool bind_ok = false;
+    if (loaded && finite_verts) {
+        const vg::VG_Skeleton skel = vg::vg_generateSkeletonFromObj(
+            mesh, 3, 2, 2, vg::vg_materialCrashMetal(), "Wedge", "assets/sports_wedge.glb"
+        );
+        vg::VG_Scene scene;
+        vg::VG_ParticleSystem particles;
+        vg::VG_XpbdSolver solver;
+        solver.initBroadphase(64);
+        const vg::VG_Index id = scene.addSkeleton(particles, solver, skel, vg::VG_Vec3(0.0f));
+        const vg::VG_Entity* e = scene.findEntity(id);
+        bind_ok = (e != nullptr && e->m_flexbody_index >= 0 && !scene.m_flexbodies.empty());
+    }
+
+    const bool ok =
+        loaded &&
+        finite_verts &&
+        mesh.m_vertices.size() >= 24 &&
+        mesh.m_indices.size() >= 36 &&
+        (mesh.m_indices.size() % 3) == 0 &&
+        bind_ok;
+    check(ok, "glb_loader_roundtrip", "(failed to load assets/sports_wedge.glb or bind flexbody)");
+}
+
 } // namespace
 
 int main() {
@@ -622,9 +657,10 @@ int main() {
     testVertexTriangleBroadphaseAndFriction();
     testCarVsCarCollisionNoExplosion();
     testOverlappingCarsNoExplosionAndBoundedFlexbody();
+    testGlbLoaderRoundtrip();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (16/16)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (17/17)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
