@@ -6,6 +6,7 @@
 #include "vg/vg_scene.hpp"
 #include "vg/vg_scene_io.hpp"
 #include "vg/vg_types.hpp"
+#include "vg/vg_vehicle.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
 #include "debug_renderer/vg_capture_recorder.hpp"
@@ -190,6 +191,55 @@ void buildCarVsCarCrashScene(
         skel_path
     );
     scene.m_selected_id = id_a;
+}
+
+void buildBeamNGArenaScene(
+    vg::VG_Scene& scene,
+    vg::VG_ParticleSystem& particles,
+    vg::VG_XpbdSolver& solver,
+    vg::VG_RigidBodySystem& rigid_bodies
+) {
+    const std::string skel_path = resolveAssetPath("assets/crash_car.vgskel");
+    vg::VG_Skeleton car_skel;
+    if (!vg::vg_loadSkeletonJson(skel_path, car_skel)) {
+        buildCrashTestScene(scene, particles, solver, rigid_bodies);
+        return;
+    }
+
+    scene.clear(particles, solver, rigid_bodies);
+    const vg::VG_Index car_id = scene.addSkeleton(
+        particles,
+        solver,
+        car_skel,
+        {-5.0f, 0.12f, 0.0f},
+        1.0f,
+        vg::VG_Vec3(0.0f),
+        skel_path
+    );
+
+    // Rampa inclinada 14 grados
+    scene.addRigidBox(
+        rigid_bodies,
+        "Launch Ramp",
+        {1.5f, 0.25f, -2.6f},
+        {2.2f, 0.18f, 1.3f},
+        vg::vg_materialStatic(),
+        glm::angleAxis(glm::radians(14.0f), vg::VG_Vec3(0.0f, 0.0f, 1.0f))
+    );
+    // Pilar de hormigón central
+    scene.addRigidBox(
+        rigid_bodies,
+        "Concrete Pillar",
+        {5.0f, 1.1f, 0.0f},
+        {0.40f, 1.1f, 0.40f},
+        vg::vg_materialStatic()
+    );
+    // Pila de cajas de madera para embestir
+    scene.addRigidBox(rigid_bodies, "Crate_1", {4.8f, 0.4f, 2.6f}, {0.4f, 0.4f, 0.4f}, vg::vg_materialWood());
+    scene.addRigidBox(rigid_bodies, "Crate_2", {4.8f, 1.2f, 2.6f}, {0.4f, 0.4f, 0.4f}, vg::vg_materialWood());
+    scene.addRigidBox(rigid_bodies, "Crate_3", {4.8f, 2.0f, 2.6f}, {0.4f, 0.4f, 0.4f}, vg::vg_materialWood());
+
+    scene.m_selected_id = car_id;
 }
 
 void setupDefaultDockLayout(ImGuiID dockspace_id) {
@@ -421,6 +471,9 @@ int main(int argc, char** argv) {
     bool solid_shading = true;
     bool show_flexbodies = true;
     bool show_beams_nodes = !(verify_flexbody || verify_car_vs_car);
+    bool drive_mode = false;
+    bool follow_camera = false;
+    vg::VG_VehicleDriveState vehicle_drive;
     bool skeleton_edit_mode = false;
     int32_t skel_tool = 0; // 0=Select/Move, 1=Add Node, 2=Connect, 3=Delete Beam
     vg::VG_SignedIndex selected_node_idx = -1;
@@ -526,10 +579,28 @@ int main(int argc, char** argv) {
         }
 
         if (is_playing && !anim_playing_back) {
+            vg::VG_VehicleInput v_input{};
+            if (drive_mode && !io.WantTextInput) {
+                if (IsKeyDown(KEY_UP))    v_input.m_throttle += 1.0f;
+                if (IsKeyDown(KEY_DOWN))  v_input.m_throttle -= 1.0f;
+                if (IsKeyDown(KEY_RIGHT)) v_input.m_steer += 1.0f;
+                if (IsKeyDown(KEY_LEFT))  v_input.m_steer -= 1.0f;
+                v_input.m_handbrake = IsKeyDown(KEY_B);
+
+                if (const vg::VG_Entity* sel = scene.findEntity(scene.m_selected_id)) {
+                    if (sel->m_particle_count > 0 && vehicle_drive.m_entity_id != sel->m_id) {
+                        vg::vg_initVehicleDrive(vehicle_drive, sel->m_id, sel->m_particle_begin, sel->m_particle_count, particles);
+                    }
+                }
+            }
+
             accumulator_sec += frame_dt_sec;
             while (accumulator_sec >= fixed_dt_sec) {
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
+                    if (drive_mode && vehicle_drive.m_entity_id == scene.m_selected_id) {
+                        vg::vg_stepVehicleDrive(vehicle_drive, particles, v_input, solver.m_ground_y_m, sub_dt);
+                    }
                     solver.step(particles, sub_dt, 1);
                     vg::vg_stepRigidBodies(rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1);
                     vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
@@ -542,6 +613,16 @@ int main(int argc, char** argv) {
                     anim_time_sec += fixed_dt_sec;
                 }
                 capture_recorder.recordPhysicsStep(physics_steps, 5, particles, rigid_bodies);
+            }
+
+            if (follow_camera && drive_mode) {
+                if (const vg::VG_Entity* sel = scene.findEntity(scene.m_selected_id)) {
+                    const vg::VG_Vec3 target_pos = scene.getEntityPosition(*sel, particles, rigid_bodies);
+                    const float blend = std::clamp(frame_dt_sec * 6.0f, 0.0f, 1.0f);
+                    camera.target.x += (target_pos.x - camera.target.x) * blend;
+                    camera.target.y += (target_pos.y - camera.target.y) * blend;
+                    camera.target.z += (target_pos.z - camera.target.z) * blend;
+                }
             }
         } else if (anim_playing_back && anim_clip.frameCount() > 0) {
             static vg::VG_Real pb_accum = 0.0f;
@@ -698,7 +779,24 @@ int main(int argc, char** argv) {
                     is_playing = false;
                     has_play_snapshot = false;
                     show_beams_nodes = false;
+                    drive_mode = false;
                     buildCarVsCarCrashScene(scene, particles, solver, rigid_bodies);
+                    physics_steps = 0;
+                }
+                if (ImGui::MenuItem("Load BeamNG Arena (Drivable)")) {
+                    resetGrab();
+                    pinned_nodes.clear();
+                    skeleton_edit_mode = false;
+                    connect_node_a = -1;
+                    show_beams_nodes = false;
+                    buildBeamNGArenaScene(scene, particles, solver, rigid_bodies);
+                    if (const vg::VG_Entity* car = scene.findEntity(scene.m_selected_id)) {
+                        vg::vg_initVehicleDrive(vehicle_drive, car->m_id, car->m_particle_begin, car->m_particle_count, particles);
+                    }
+                    capturePlaySnapshot();
+                    drive_mode = true;
+                    follow_camera = true;
+                    is_playing = true;
                     physics_steps = 0;
                 }
                 if (ImGui::MenuItem("Reset Scene")) {
@@ -779,6 +877,9 @@ int main(int argc, char** argv) {
                 scene.m_entities.size(),
                 static_cast<unsigned long long>(physics_steps),
                 GetFPS());
+            if (drive_mode) {
+                ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "  |  Speed: %.0f km/h [Arrows + B]", vehicle_drive.m_last_speed_kmh);
+            }
             ImGui::EndMainMenuBar();
         }
 
@@ -875,6 +976,20 @@ int main(int argc, char** argv) {
                 skel_tool = 0;
                 selected_node_idx = -1;
                 connect_node_a = -1;
+            }
+            if (ImGui::Button("+ Ramp")) {
+                char name[64];
+                std::snprintf(name, sizeof(name), "Ramp_%d", spawn_counter++);
+                const vg::VG_Vec3 spawn_pos = findSpawnPosition(2.0f, 0.25f, 0.0f, 2.0f);
+                const vg::VG_Index id = scene.addRigidBox(
+                    rigid_bodies,
+                    name,
+                    spawn_pos,
+                    {2.2f, 0.18f, 1.3f},
+                    vg::vg_materialStatic(),
+                    glm::angleAxis(glm::radians(14.0f), vg::VG_Vec3(0.0f, 0.0f, 1.0f))
+                );
+                scene.m_selected_id = id;
             }
             ImGui::Separator();
 
@@ -1178,6 +1293,8 @@ int main(int argc, char** argv) {
                 ImGui::Checkbox("Solid Flat Shading", &solid_shading);
                 ImGui::Checkbox("Show Flexbodies", &show_flexbodies);
                 ImGui::Checkbox("Show Beams / Nodes", &show_beams_nodes);
+                ImGui::Checkbox("Drive Selected Car (Arrows + B)", &drive_mode);
+                ImGui::Checkbox("Follow Camera", &follow_camera);
                 ImGui::TextDisabled("Node Grab Strength (Play, [P] pin)");
                 ImGui::SliderFloat("##NodeGrabStr", &node_grab_stiffness, 0.05f, 1.0f, "%.2f");
                 if (!pinned_nodes.empty()) {

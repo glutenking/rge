@@ -932,8 +932,13 @@ inline void vg_solveRigidParticleCollisions(
                     const VG_Vec3 v_normal = vn * world_n;
                     const VG_Vec3 v_tang = particles.m_velocities[p_idx] - v_normal;
                     if (w_b <= 0.0f) {
-                        // Impacto inelástico contra muro/obstáculo estático para absorber energía en abolladuras
-                        particles.m_velocities[p_idx] = v_tang * 0.75f;
+                        if (world_n.y >= 0.5f) {
+                            // Superficie de rampa/suelo: deslizar suavemente para poder subir y saltar
+                            particles.m_velocities[p_idx] = v_tang * 0.995f;
+                        } else {
+                            // Impacto inelástico contra muro/pilar vertical para absorber energía en abolladuras
+                            particles.m_velocities[p_idx] = v_tang * 0.75f;
+                        }
                     } else {
                         particles.m_velocities[p_idx] = v_tang * 0.85f - 0.15f * v_normal;
                     }

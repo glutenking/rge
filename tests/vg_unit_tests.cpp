@@ -7,6 +7,7 @@
 #include "vg/vg_scene.hpp"
 #include "vg/vg_skeleton.hpp"
 #include "vg/vg_types.hpp"
+#include "vg/vg_vehicle.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
 #include <cmath>
@@ -637,6 +638,62 @@ void testGlbLoaderRoundtrip() {
     check(ok, "glb_loader_roundtrip", "(failed to load assets/sports_wedge.glb or bind flexbody)");
 }
 
+void testVehicleDriveAcceleratesAndSteers() {
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    particles.reserve(64);
+    vg::VG_XpbdSolver solver;
+    solver.initBroadphase(64, 256);
+    solver.reserveConstraints(256);
+    solver.m_enable_sphere_collisions = false;
+
+    const vg::VG_Index car_id = scene.addBeamFrame(
+        particles, solver, "DriveCar", {0.0f, 0.36f, 0.0f}, {1.8f, 0.7f, 0.9f}, 3, 2, 2,
+        vg::vg_materialCrashMetal()
+    );
+    const vg::VG_Entity* car = scene.findEntity(car_id);
+    vg::VG_VehicleDriveState drive;
+    vg::vg_initVehicleDrive(drive, car_id, car->m_particle_begin, car->m_particle_count, particles);
+
+    const vg::VG_Real sub_dt = vg::VG_DEFAULT_FIXED_DT_SEC / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    vg::VG_VehicleInput gas{1.0f, 0.0f, false};
+    for (int f = 0; f < 45; ++f) {
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            vg::vg_stepVehicleDrive(drive, particles, gas, 0.0f, sub_dt);
+            solver.step(particles, sub_dt, 1);
+        }
+    }
+
+    vg::VG_Vec3 center_after_gas = scene.getEntityPosition(*car, particles, vg::VG_RigidBodySystem{});
+    vg::VG_Real avg_vx = 0.0f;
+    for (vg::VG_Index i = 0; i < car->m_particle_count; ++i) {
+        avg_vx += particles.m_velocities[car->m_particle_begin + i].x;
+    }
+    avg_vx /= static_cast<vg::VG_Real>(car->m_particle_count);
+
+    vg::VG_VehicleInput turn{0.8f, 1.0f, false};
+    for (int f = 0; f < 30; ++f) {
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            vg::vg_stepVehicleDrive(drive, particles, turn, 0.0f, sub_dt);
+            solver.step(particles, sub_dt, 1);
+        }
+    }
+
+    vg::VG_Vec3 center_after_turn = scene.getEntityPosition(*car, particles, vg::VG_RigidBodySystem{});
+    bool no_nan = true;
+    for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+        const vg::VG_Vec3 p = particles.m_positions[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) no_nan = false;
+    }
+
+    const bool ok = no_nan && (avg_vx > 4.0f) && (center_after_gas.x > 1.0f) && (std::abs(center_after_turn.z) > 0.2f);
+    if (!ok) {
+        std::printf("  [diag] no_nan=%d avg_vx=%.2f x=%.2f z=%.2f\n",
+            no_nan ? 1 : 0, avg_vx, center_after_gas.x, center_after_turn.z);
+    }
+    check(ok, "vehicle_drive_accelerates_and_steers", "(vehicle failed to accelerate, steer, or produced NaN)");
+}
+
 } // namespace
 
 int main() {
@@ -658,9 +715,10 @@ int main() {
     testCarVsCarCollisionNoExplosion();
     testOverlappingCarsNoExplosionAndBoundedFlexbody();
     testGlbLoaderRoundtrip();
+    testVehicleDriveAcceleratesAndSteers();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (17/17)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (18/18)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

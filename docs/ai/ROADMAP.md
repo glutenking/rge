@@ -74,4 +74,4 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 
 ## Hito 14: Assets Modernos (glTF/GLB) y Vehículos Conducibles
 - [x] `feat/gltf-glb-loader`: importador puro C++20 de mallas `.glb` (glTF 2.0 binario) y dispatcher unificado `vg_loadMesh` en `vg_engine` + panel *Assets* en `vg_editor`.
-- [ ] `feat/vehicle-drive-ramps`: tracción/ruedas conducibles (`WASD` / flechas en `[PLAY]`) y rampas/obstáculos para pruebas de choque interactivas.
+- [x] `feat/vehicle-drive-ramps`: tracción/ruedas conducibles (`WASD` / flechas en `[PLAY]`) y rampas/obstáculos para pruebas de choque interactivas.
