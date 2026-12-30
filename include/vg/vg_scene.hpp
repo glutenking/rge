@@ -471,6 +471,224 @@ public:
         }
     }
 
+    // Crea un esqueleto mínimo editable (tetraedro base de 4 nodos y 6 vigas).
+    VG_Index addEmptySkeleton(
+        VG_ParticleSystem& particles,
+        VG_XpbdSolver& solver,
+        const std::string& name,
+        const VG_Vec3& center,
+        const VG_BodyMaterial& material = vg_materialCrashMetal()
+    ) {
+        VG_Skeleton skel;
+        skel.m_name = name;
+        const VG_Real r = 0.45f;
+        const VG_Real m = (material.m_mass_kg > 0.0f) ? (material.m_mass_kg / 4.0f) : 0.0f;
+        skel.m_nodes = {
+            {{-r, -r, -r}, m, material.m_dynamic_friction * 0.06f},
+            {{ r, -r, -r}, m, material.m_dynamic_friction * 0.06f},
+            {{ 0.0f, -r,  r}, m, material.m_dynamic_friction * 0.06f},
+            {{ 0.0f,  r, 0.0f}, m, material.m_dynamic_friction * 0.06f}
+        };
+        const VG_Index pairs[6][2] = {{0,1},{1,2},{2,0},{0,3},{1,3},{2,3}};
+        for (const auto& p : pairs) {
+            VG_SkeletonBeam b{};
+            b.m_a = p[0];
+            b.m_b = p[1];
+            b.m_compliance = material.m_distance_compliance;
+            b.m_yield_strain = material.m_yield_strain;
+            b.m_plasticity_rate = material.m_plasticity_rate;
+            b.m_max_plastic_strain = material.m_max_plastic_strain;
+            b.m_break_strain = material.m_break_strain;
+            b.m_group = "chassis";
+            skel.m_beams.push_back(b);
+        }
+        return addSkeleton(particles, solver, skel, center);
+    }
+
+    // Inserta un nuevo nodo dentro de una entidad Node-Beam reindexando de forma segura los buffers SoA.
+    VG_SignedIndex addNodeToEntity(
+        VG_Index entity_id,
+        VG_ParticleSystem& particles,
+        VG_XpbdSolver& solver,
+        const VG_Vec3& world_pos,
+        VG_Real mass_kg = 1.0f,
+        VG_Real friction = 0.03f
+    ) {
+        VG_Entity* e = findEntity(entity_id);
+        if (e == nullptr || e->m_rigid_index >= 0) {
+            return -1;
+        }
+        const VG_Index insert_idx = e->m_particle_begin + e->m_particle_count;
+        if (insert_idx > particles.size()) {
+            return -1;
+        }
+
+        const VG_Real inv_mass = (mass_kg > 0.0f) ? (1.0f / mass_kg) : 0.0f;
+        particles.m_positions.insert(particles.m_positions.begin() + insert_idx, world_pos);
+        particles.m_prev_positions.insert(particles.m_prev_positions.begin() + insert_idx, world_pos);
+        particles.m_velocities.insert(particles.m_velocities.begin() + insert_idx, VG_Vec3(0.0f));
+        particles.m_inv_masses.insert(particles.m_inv_masses.begin() + insert_idx, inv_mass);
+        particles.m_frictions.insert(particles.m_frictions.begin() + insert_idx, friction);
+
+        if (insert_idx <= solver.m_particle_body_ids.size()) {
+            solver.m_particle_body_ids.insert(solver.m_particle_body_ids.begin() + insert_idx, e->m_body_id);
+        } else {
+            solver.m_particle_body_ids.resize(particles.size(), e->m_body_id);
+        }
+
+        for (VG_Entity& other : m_entities) {
+            if (other.m_id == entity_id) {
+                ++other.m_particle_count;
+            } else if (other.m_particle_begin >= insert_idx && other.m_rigid_index < 0) {
+                ++other.m_particle_begin;
+            }
+        }
+        for (VG_DistanceConstraint& dc : solver.m_distance_constraints) {
+            if (dc.m_idx_a >= insert_idx) ++dc.m_idx_a;
+            if (dc.m_idx_b >= insert_idx) ++dc.m_idx_b;
+        }
+        for (VG_VolumeConstraint& vc : solver.m_volume_constraints) {
+            if (vc.m_idx_a >= insert_idx) ++vc.m_idx_a;
+            if (vc.m_idx_b >= insert_idx) ++vc.m_idx_b;
+            if (vc.m_idx_c >= insert_idx) ++vc.m_idx_c;
+            if (vc.m_idx_d >= insert_idx) ++vc.m_idx_d;
+        }
+        for (VG_SurfaceTriangle& tri : solver.m_surface_triangles) {
+            if (tri.m_idx_a >= insert_idx) ++tri.m_idx_a;
+            if (tri.m_idx_b >= insert_idx) ++tri.m_idx_b;
+            if (tri.m_idx_c >= insert_idx) ++tri.m_idx_c;
+        }
+        for (VG_FlexbodyMesh& fb : m_flexbodies) {
+            for (VG_Index& n : fb.m_bind_n0) { if (n >= insert_idx) ++n; }
+            for (VG_Index& n : fb.m_bind_n1) { if (n >= insert_idx) ++n; }
+            for (VG_Index& n : fb.m_bind_n2) { if (n >= insert_idx) ++n; }
+            for (VG_Index& n : fb.m_bind_n3) { if (n >= insert_idx) ++n; }
+        }
+
+        solver.buildDistanceColorGroups(particles.size());
+        return static_cast<VG_SignedIndex>(insert_idx);
+    }
+
+    // Conecta dos nodos pertenecientes a la misma entidad con una viga XPBD (evitando duplicados).
+    bool addBeamToEntity(
+        VG_Index entity_id,
+        const VG_ParticleSystem& particles,
+        VG_XpbdSolver& solver,
+        VG_Index global_a,
+        VG_Index global_b
+    ) {
+        VG_Entity* e = findEntity(entity_id);
+        if (e == nullptr || global_a == global_b || e->m_particle_count < 2) {
+            return false;
+        }
+        const VG_Index p_end = e->m_particle_begin + e->m_particle_count;
+        if (global_a < e->m_particle_begin || global_a >= p_end ||
+            global_b < e->m_particle_begin || global_b >= p_end) {
+            return false;
+        }
+
+        const VG_Index d_end = e->m_dist_begin + e->m_dist_count;
+        for (VG_Index i = e->m_dist_begin; i < d_end && i < solver.m_distance_constraints.size(); ++i) {
+            const VG_DistanceConstraint& dc = solver.m_distance_constraints[i];
+            if ((dc.m_idx_a == global_a && dc.m_idx_b == global_b) ||
+                (dc.m_idx_a == global_b && dc.m_idx_b == global_a)) {
+                return false;
+            }
+        }
+
+        const VG_BodyMaterial& m = e->m_descriptor.m_material;
+        const VG_Real rest_len = glm::length(particles.m_positions[global_a] - particles.m_positions[global_b]);
+        const VG_DistanceConstraint new_dc{
+            global_a,
+            global_b,
+            rest_len,
+            rest_len,
+            m.m_distance_compliance,
+            0.0f,
+            m.m_yield_strain,
+            m.m_plasticity_rate,
+            m.m_max_plastic_strain,
+            m.m_break_strain,
+            0
+        };
+
+        const VG_Index insert_pos = std::min<VG_Index>(d_end, static_cast<VG_Index>(solver.m_distance_constraints.size()));
+        solver.m_distance_constraints.insert(solver.m_distance_constraints.begin() + insert_pos, new_dc);
+
+        for (VG_Entity& other : m_entities) {
+            if (other.m_id == entity_id) {
+                ++other.m_dist_count;
+            } else if (other.m_dist_begin >= insert_pos && other.m_rigid_index < 0) {
+                ++other.m_dist_begin;
+            }
+        }
+
+        solver.buildDistanceColorGroups(particles.size());
+        return true;
+    }
+
+    // Elimina una viga por índice global perteneciente a la entidad indicada.
+    bool removeBeamFromEntity(
+        VG_Index entity_id,
+        const VG_ParticleSystem& particles,
+        VG_XpbdSolver& solver,
+        VG_Index global_beam_idx
+    ) {
+        VG_Entity* e = findEntity(entity_id);
+        if (e == nullptr || e->m_dist_count == 0) {
+            return false;
+        }
+        const VG_Index d_end = e->m_dist_begin + e->m_dist_count;
+        if (global_beam_idx < e->m_dist_begin ||
+            global_beam_idx >= d_end ||
+            global_beam_idx >= solver.m_distance_constraints.size()) {
+            return false;
+        }
+
+        solver.m_distance_constraints.erase(solver.m_distance_constraints.begin() + global_beam_idx);
+        for (VG_Entity& other : m_entities) {
+            if (other.m_id == entity_id) {
+                --other.m_dist_count;
+            } else if (other.m_dist_begin > global_beam_idx && other.m_rigid_index < 0) {
+                --other.m_dist_begin;
+            }
+        }
+
+        solver.buildDistanceColorGroups(particles.size());
+        return true;
+    }
+
+    // Recalcula el binding Flexbody usando las posiciones actuales de los nodos de la entidad.
+    bool rebindEntityFlexbody(VG_Index entity_id, const VG_ParticleSystem& particles) {
+        VG_Entity* e = findEntity(entity_id);
+        if (e == nullptr || e->m_flexbody_index < 0 || e->m_mesh_path.empty() ||
+            static_cast<VG_Size>(e->m_flexbody_index) >= m_flexbodies.size()) {
+            return false;
+        }
+        VG_ObjMesh mesh;
+        if (!vg_loadObj(e->m_mesh_path, mesh) || mesh.m_vertices.empty()) {
+            return false;
+        }
+
+        VG_Vec3 mesh_mn = mesh.m_vertices[0], mesh_mx = mesh.m_vertices[0];
+        for (const VG_Vec3& v : mesh.m_vertices) {
+            mesh_mn = glm::min(mesh_mn, v);
+            mesh_mx = glm::max(mesh_mx, v);
+        }
+        VG_Vec3 node_mn = particles.m_positions[e->m_particle_begin];
+        VG_Vec3 node_mx = node_mn;
+        for (VG_Index i = 1; i < e->m_particle_count; ++i) {
+            const VG_Vec3 p = particles.m_positions[e->m_particle_begin + i];
+            node_mn = glm::min(node_mn, p);
+            node_mx = glm::max(node_mx, p);
+        }
+        const VG_Vec3 offset = 0.5f * (node_mn + node_mx) - 0.5f * (mesh_mn + mesh_mx);
+        m_flexbodies[static_cast<VG_Size>(e->m_flexbody_index)].bindToNodes(
+            mesh, offset, 1.0f, particles, e->m_particle_begin, e->m_particle_count
+        );
+        return true;
+    }
+
     VG_Vec3 getEntityPosition(
         const VG_Entity& e,
         const VG_ParticleSystem& particles,

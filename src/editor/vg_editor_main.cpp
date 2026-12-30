@@ -371,6 +371,10 @@ int main(int argc, char** argv) {
     bool solid_shading = true;
     bool show_flexbodies = true;
     bool show_beams_nodes = !verify_flexbody;
+    bool skeleton_edit_mode = false;
+    int32_t skel_tool = 0; // 0=Select/Move, 1=Add Node, 2=Connect, 3=Delete Beam
+    vg::VG_SignedIndex selected_node_idx = -1;
+    vg::VG_SignedIndex connect_node_a = -1;
     vg::VG_Real launch_speed_mps = 12.0f;
     ImGuizmo::OPERATION gizmo_op = ImGuizmo::TRANSLATE;
     vg::VG_Real accumulator_sec = 0.0f;
@@ -430,6 +434,10 @@ int main(int argc, char** argv) {
                     capturePlaySnapshot();
                 }
                 is_playing = !is_playing;
+                if (is_playing) {
+                    skeleton_edit_mode = false;
+                    connect_node_a = -1;
+                }
             }
             if (!IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
                 if (IsKeyPressed(KEY_W)) {
@@ -495,12 +503,37 @@ int main(int argc, char** argv) {
         if (show_flexbodies) {
             vg::vg_drawFlexbodies(scene.m_flexbodies);
         }
-        if (show_beams_nodes) {
+        const vg::VG_Entity* sel_draw = scene.findEntity(scene.m_selected_id);
+        const bool skel_edit_active =
+            skeleton_edit_mode &&
+            !is_playing &&
+            sel_draw != nullptr &&
+            sel_draw->m_particle_count > 0 &&
+            (sel_draw->m_particle_begin + sel_draw->m_particle_count) <= particles.size();
+        if (show_beams_nodes || skel_edit_active) {
             if (!show_flexbodies || scene.m_flexbodies.empty()) {
                 vg::vg_drawSurfaceTriangles(particles, solver);
             }
             vg::vg_drawDistanceConstraints(particles, solver);
             vg::vg_drawParticles(particles, solver, false);
+        }
+        if (skel_edit_active) {
+            if (selected_node_idx >= static_cast<vg::VG_SignedIndex>(sel_draw->m_particle_begin) &&
+                selected_node_idx < static_cast<vg::VG_SignedIndex>(sel_draw->m_particle_begin + sel_draw->m_particle_count)) {
+                DrawSphere(
+                    vg::vg_toRaylib(particles.m_positions[static_cast<vg::VG_Size>(selected_node_idx)]),
+                    solver.m_particle_radius_m * 1.6f,
+                    YELLOW
+                );
+            }
+            if (connect_node_a >= static_cast<vg::VG_SignedIndex>(sel_draw->m_particle_begin) &&
+                connect_node_a < static_cast<vg::VG_SignedIndex>(sel_draw->m_particle_begin + sel_draw->m_particle_count)) {
+                DrawSphere(
+                    vg::vg_toRaylib(particles.m_positions[static_cast<vg::VG_Size>(connect_node_a)]),
+                    solver.m_particle_radius_m * 1.75f,
+                    SKYBLUE
+                );
+            }
         }
 
         // Resaltar entidad seleccionada de forma discreta (caja wireframe ajustada en lugar de esfera gigante)
@@ -600,6 +633,10 @@ int main(int argc, char** argv) {
                     capturePlaySnapshot();
                 }
                 is_playing = !is_playing;
+                if (is_playing) {
+                    skeleton_edit_mode = false;
+                    connect_node_a = -1;
+                }
             }
             if (ImGui::Button("Stop/Restore")) {
                 is_playing = false;
@@ -733,6 +770,24 @@ int main(int argc, char** argv) {
                     vg::vg_materialCrashMetal()
                 );
                 scene.m_selected_id = id;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("+ Skeleton")) {
+                char name[64];
+                std::snprintf(name, sizeof(name), "Skeleton_%d", spawn_counter++);
+                const vg::VG_Vec3 spawn_pos = findSpawnPosition(0.0f, 1.0f, 0.0f, 1.2f);
+                const vg::VG_Index id = scene.addEmptySkeleton(
+                    particles,
+                    solver,
+                    name,
+                    spawn_pos,
+                    vg::vg_materialCrashMetal()
+                );
+                scene.m_selected_id = id;
+                skeleton_edit_mode = true;
+                skel_tool = 0;
+                selected_node_idx = -1;
+                connect_node_a = -1;
             }
             ImGui::Separator();
 
@@ -941,6 +996,57 @@ int main(int argc, char** argv) {
                     changed |= ImGui::SliderFloat("##DynamicFriction", &m.m_dynamic_friction, 0.0f, 1.5f);
                     if (changed) {
                         applyEntityMaterial();
+                    }
+                }
+
+                // --- Skeleton Editor (Node-Beam) ---
+                if (is_soft && ImGui::CollapsingHeader("Skeleton Editor (Node-Beam)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    if (ImGui::Checkbox("Edit Skeleton", &skeleton_edit_mode)) {
+                        if (skeleton_edit_mode && is_playing) {
+                            is_playing = false;
+                        }
+                        connect_node_a = -1;
+                    }
+                    if (skeleton_edit_mode) {
+                        if (ImGui::SmallButton(skel_tool == 0 ? "[Select/Move]" : "Select/Move")) { skel_tool = 0; connect_node_a = -1; }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton(skel_tool == 1 ? "[Add Node]" : "Add Node")) { skel_tool = 1; connect_node_a = -1; }
+                        if (ImGui::SmallButton(skel_tool == 2 ? "[Connect]" : "Connect")) { skel_tool = 2; connect_node_a = -1; }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton(skel_tool == 3 ? "[Delete Beam]" : "Delete Beam")) { skel_tool = 3; connect_node_a = -1; }
+
+                        if (selected_node_idx >= static_cast<vg::VG_SignedIndex>(sel->m_particle_begin) &&
+                            selected_node_idx < static_cast<vg::VG_SignedIndex>(sel->m_particle_begin + sel->m_particle_count)) {
+                            const vg::VG_Size n_idx = static_cast<vg::VG_Size>(selected_node_idx);
+                            vg::VG_Vec3 np = particles.m_positions[n_idx];
+                            ImGui::TextDisabled("Node #%d Pos", static_cast<int>(n_idx - sel->m_particle_begin));
+                            if (ImGui::DragFloat3("##SkelNodePos", &np.x, 0.02f)) {
+                                particles.m_positions[n_idx] = np;
+                                particles.m_prev_positions[n_idx] = np;
+                                particles.m_velocities[n_idx] = vg::VG_Vec3(0.0f);
+                                for (vg::VG_Index i = 0; i < sel->m_dist_count; ++i) {
+                                    vg::VG_DistanceConstraint& dc = solver.m_distance_constraints[sel->m_dist_begin + i];
+                                    if (dc.m_idx_a == n_idx || dc.m_idx_b == n_idx) {
+                                        const vg::VG_Real nl = glm::length(particles.m_positions[dc.m_idx_a] - particles.m_positions[dc.m_idx_b]);
+                                        dc.m_rest_length_m = nl;
+                                        dc.m_initial_rest_length_m = nl;
+                                        dc.m_broken = 0;
+                                    }
+                                }
+                            }
+                            vg::VG_Real n_mass = (particles.m_inv_masses[n_idx] > 0.0f) ? (1.0f / particles.m_inv_masses[n_idx]) : 0.0f;
+                            ImGui::TextDisabled("Node Mass (0 = pinned)");
+                            if (ImGui::DragFloat("##SkelNodeMass", &n_mass, 0.05f, 0.0f, 50.0f, "%.2f")) {
+                                particles.m_inv_masses[n_idx] = (n_mass > 0.0f) ? (1.0f / n_mass) : 0.0f;
+                            }
+                        } else {
+                            ImGui::TextWrapped("Haz clic en un nodo del Viewport para editarlo.");
+                        }
+                    }
+                    if (sel->m_flexbody_index >= 0) {
+                        if (ImGui::Button("Re-bind Flexbody")) {
+                            scene.rebindEntityFlexbody(sel->m_id, particles);
+                        }
                     }
                 }
 
@@ -1236,86 +1342,123 @@ int main(int argc, char** argv) {
                         scale = rigid_bodies.m_half_extents[r_idx] * 2.0f;
                     }
 
-                    glm::mat4 model = glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(rot) * glm::scale(glm::mat4(1.0f), scale);
-                    glm::mat4 delta_mat(1.0f);
+                    const bool node_gizmo =
+                        skeleton_edit_mode &&
+                        !is_playing &&
+                        is_soft &&
+                        skel_tool == 0 &&
+                        selected_node_idx >= static_cast<vg::VG_SignedIndex>(sel->m_particle_begin) &&
+                        selected_node_idx < static_cast<vg::VG_SignedIndex>(sel->m_particle_begin + sel->m_particle_count);
 
-                    ImGuizmo::SetOrthographic(false);
-                    ImGuizmo::SetDrawlist();
-                    ImGuizmo::SetRect(vp_screen_pos.x, vp_screen_pos.y, vp_screen_size.x, vp_screen_size.y);
-
-                    if (ImGuizmo::Manipulate(
-                            glm::value_ptr(view),
-                            glm::value_ptr(proj),
-                            gizmo_op,
-                            ImGuizmo::LOCAL,
-                            glm::value_ptr(model),
-                            glm::value_ptr(delta_mat)
-                        )) {
-                        vg::VG_Vec3 new_pos(model[3]);
-                        vg::VG_Vec3 col0(model[0]), col1(model[1]), col2(model[2]);
-                        const vg::VG_Vec3 new_scale(
-                            std::max(0.05f, glm::length(col0)),
-                            std::max(0.05f, glm::length(col1)),
-                            std::max(0.05f, glm::length(col2))
-                        );
-                        glm::mat3 rot_m(col0 / new_scale.x, col1 / new_scale.y, col2 / new_scale.z);
-                        const vg::VG_Quat new_rot = glm::normalize(glm::quat_cast(rot_m));
-
-                        if (is_rigid) {
-                            const vg::VG_Size r_idx = static_cast<vg::VG_Size>(sel->m_rigid_index);
-                            rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(r_idx));
-                            rigid_bodies.m_positions[r_idx] = new_pos;
-                            rigid_bodies.m_prev_positions[r_idx] = new_pos;
-                            rigid_bodies.m_orientations[r_idx] = new_rot;
-                            rigid_bodies.m_prev_orientations[r_idx] = new_rot;
-                            rigid_bodies.m_linear_velocities[r_idx] = vg::VG_Vec3(0.0f);
-                            rigid_bodies.m_angular_velocities[r_idx] = vg::VG_Vec3(0.0f);
-                            if (gizmo_op == ImGuizmo::SCALE) {
-                                rigid_bodies.m_half_extents[r_idx] = new_scale * 0.5f;
-                                sel->m_initial_half_extents = new_scale * 0.5f;
+                    if (node_gizmo) {
+                        const vg::VG_Size n_idx = static_cast<vg::VG_Size>(selected_node_idx);
+                        glm::mat4 node_model = glm::translate(glm::mat4(1.0f), particles.m_positions[n_idx]);
+                        ImGuizmo::SetOrthographic(false);
+                        ImGuizmo::SetDrawlist();
+                        ImGuizmo::SetRect(vp_screen_pos.x, vp_screen_pos.y, vp_screen_size.x, vp_screen_size.y);
+                        if (ImGuizmo::Manipulate(
+                                glm::value_ptr(view),
+                                glm::value_ptr(proj),
+                                ImGuizmo::TRANSLATE,
+                                ImGuizmo::WORLD,
+                                glm::value_ptr(node_model)
+                            )) {
+                            const vg::VG_Vec3 np(node_model[3]);
+                            particles.m_positions[n_idx] = np;
+                            particles.m_prev_positions[n_idx] = np;
+                            particles.m_velocities[n_idx] = vg::VG_Vec3(0.0f);
+                            for (vg::VG_Index i = 0; i < sel->m_dist_count; ++i) {
+                                vg::VG_DistanceConstraint& dc = solver.m_distance_constraints[sel->m_dist_begin + i];
+                                if (dc.m_idx_a == n_idx || dc.m_idx_b == n_idx) {
+                                    const vg::VG_Real nl = glm::length(particles.m_positions[dc.m_idx_a] - particles.m_positions[dc.m_idx_b]);
+                                    dc.m_rest_length_m = nl;
+                                    dc.m_initial_rest_length_m = nl;
+                                    dc.m_broken = 0;
+                                }
                             }
-                        } else if (is_soft) {
-                            // Usar delta_mat evita la explosión exponencial al rotar/escalar soft-bodies frame a frame
-                            const vg::VG_Vec3 d_pos = new_pos - pos;
-                            const vg::VG_Vec3 dc0(delta_mat[0]), dc1(delta_mat[1]), dc2(delta_mat[2]);
-                            const vg::VG_Vec3 d_scale(
-                                std::clamp(glm::length(dc0), 0.90f, 1.10f),
-                                std::clamp(glm::length(dc1), 0.90f, 1.10f),
-                                std::clamp(glm::length(dc2), 0.90f, 1.10f)
+                        }
+                    } else {
+                        glm::mat4 model = glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(rot) * glm::scale(glm::mat4(1.0f), scale);
+                        glm::mat4 delta_mat(1.0f);
+
+                        ImGuizmo::SetOrthographic(false);
+                        ImGuizmo::SetDrawlist();
+                        ImGuizmo::SetRect(vp_screen_pos.x, vp_screen_pos.y, vp_screen_size.x, vp_screen_size.y);
+
+                        if (ImGuizmo::Manipulate(
+                                glm::value_ptr(view),
+                                glm::value_ptr(proj),
+                                gizmo_op,
+                                ImGuizmo::LOCAL,
+                                glm::value_ptr(model),
+                                glm::value_ptr(delta_mat)
+                            )) {
+                            vg::VG_Vec3 new_pos(model[3]);
+                            vg::VG_Vec3 col0(model[0]), col1(model[1]), col2(model[2]);
+                            const vg::VG_Vec3 new_scale(
+                                std::max(0.05f, glm::length(col0)),
+                                std::max(0.05f, glm::length(col1)),
+                                std::max(0.05f, glm::length(col2))
                             );
-                            const glm::mat3 d_rot_m(dc0 / glm::length(dc0), dc1 / glm::length(dc1), dc2 / glm::length(dc2));
-                            const vg::VG_Quat d_rot = glm::normalize(glm::quat_cast(d_rot_m));
+                            glm::mat3 rot_m(col0 / new_scale.x, col1 / new_scale.y, col2 / new_scale.z);
+                            const vg::VG_Quat new_rot = glm::normalize(glm::quat_cast(rot_m));
 
-                            for (vg::VG_Index i = 0; i < sel->m_particle_count; ++i) {
-                                const vg::VG_Size p_idx = sel->m_particle_begin + i;
-                                if (gizmo_op == ImGuizmo::TRANSLATE) {
-                                    particles.m_positions[p_idx] += d_pos;
-                                } else if (gizmo_op == ImGuizmo::ROTATE) {
-                                    const vg::VG_Vec3 rel = particles.m_positions[p_idx] - pos;
-                                    particles.m_positions[p_idx] = pos + d_rot * rel;
-                                } else if (gizmo_op == ImGuizmo::SCALE) {
-                                    const vg::VG_Vec3 rel = particles.m_positions[p_idx] - pos;
-                                    particles.m_positions[p_idx] = pos + rel * d_scale;
+                            if (is_rigid) {
+                                const vg::VG_Size r_idx = static_cast<vg::VG_Size>(sel->m_rigid_index);
+                                rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(r_idx));
+                                rigid_bodies.m_positions[r_idx] = new_pos;
+                                rigid_bodies.m_prev_positions[r_idx] = new_pos;
+                                rigid_bodies.m_orientations[r_idx] = new_rot;
+                                rigid_bodies.m_prev_orientations[r_idx] = new_rot;
+                                rigid_bodies.m_linear_velocities[r_idx] = vg::VG_Vec3(0.0f);
+                                rigid_bodies.m_angular_velocities[r_idx] = vg::VG_Vec3(0.0f);
+                                if (gizmo_op == ImGuizmo::SCALE) {
+                                    rigid_bodies.m_half_extents[r_idx] = new_scale * 0.5f;
+                                    sel->m_initial_half_extents = new_scale * 0.5f;
                                 }
-                                particles.m_prev_positions[p_idx] = particles.m_positions[p_idx];
-                                particles.m_velocities[p_idx] = vg::VG_Vec3(0.0f);
-                            }
+                            } else if (is_soft) {
+                                // Usar delta_mat evita la explosión exponencial al rotar/escalar soft-bodies frame a frame
+                                const vg::VG_Vec3 d_pos = new_pos - pos;
+                                const vg::VG_Vec3 dc0(delta_mat[0]), dc1(delta_mat[1]), dc2(delta_mat[2]);
+                                const vg::VG_Vec3 d_scale(
+                                    std::clamp(glm::length(dc0), 0.90f, 1.10f),
+                                    std::clamp(glm::length(dc1), 0.90f, 1.10f),
+                                    std::clamp(glm::length(dc2), 0.90f, 1.10f)
+                                );
+                                const glm::mat3 d_rot_m(dc0 / glm::length(dc0), dc1 / glm::length(dc1), dc2 / glm::length(dc2));
+                                const vg::VG_Quat d_rot = glm::normalize(glm::quat_cast(d_rot_m));
 
-                            if (gizmo_op == ImGuizmo::SCALE) {
-                                // Recalcular rest_length y rest_volume tras escalar para no inyectar energía elástica
-                                for (vg::VG_Index i = 0; i < sel->m_dist_count; ++i) {
-                                    vg::VG_DistanceConstraint& c = solver.m_distance_constraints[sel->m_dist_begin + i];
-                                    const vg::VG_Real new_len = glm::length(particles.m_positions[c.m_idx_a] - particles.m_positions[c.m_idx_b]);
-                                    c.m_initial_rest_length_m = new_len;
-                                    c.m_rest_length_m = new_len;
-                                    c.m_broken = 0;
+                                for (vg::VG_Index i = 0; i < sel->m_particle_count; ++i) {
+                                    const vg::VG_Size p_idx = sel->m_particle_begin + i;
+                                    if (gizmo_op == ImGuizmo::TRANSLATE) {
+                                        particles.m_positions[p_idx] += d_pos;
+                                    } else if (gizmo_op == ImGuizmo::ROTATE) {
+                                        const vg::VG_Vec3 rel = particles.m_positions[p_idx] - pos;
+                                        particles.m_positions[p_idx] = pos + d_rot * rel;
+                                    } else if (gizmo_op == ImGuizmo::SCALE) {
+                                        const vg::VG_Vec3 rel = particles.m_positions[p_idx] - pos;
+                                        particles.m_positions[p_idx] = pos + rel * d_scale;
+                                    }
+                                    particles.m_prev_positions[p_idx] = particles.m_positions[p_idx];
+                                    particles.m_velocities[p_idx] = vg::VG_Vec3(0.0f);
                                 }
-                                for (vg::VG_Index i = 0; i < sel->m_vol_count; ++i) {
-                                    vg::VG_VolumeConstraint& c = solver.m_volume_constraints[sel->m_vol_begin + i];
-                                    const vg::VG_Vec3 e1 = particles.m_positions[c.m_idx_b] - particles.m_positions[c.m_idx_a];
-                                    const vg::VG_Vec3 e2 = particles.m_positions[c.m_idx_c] - particles.m_positions[c.m_idx_a];
-                                    const vg::VG_Vec3 e3 = particles.m_positions[c.m_idx_d] - particles.m_positions[c.m_idx_a];
-                                    c.m_rest_volume_m3 = glm::dot(glm::cross(e1, e2), e3) / 6.0f;
+
+                                if (gizmo_op == ImGuizmo::SCALE) {
+                                    // Recalcular rest_length y rest_volume tras escalar para no inyectar energía elástica
+                                    for (vg::VG_Index i = 0; i < sel->m_dist_count; ++i) {
+                                        vg::VG_DistanceConstraint& c = solver.m_distance_constraints[sel->m_dist_begin + i];
+                                        const vg::VG_Real new_len = glm::length(particles.m_positions[c.m_idx_a] - particles.m_positions[c.m_idx_b]);
+                                        c.m_initial_rest_length_m = new_len;
+                                        c.m_rest_length_m = new_len;
+                                        c.m_broken = 0;
+                                    }
+                                    for (vg::VG_Index i = 0; i < sel->m_vol_count; ++i) {
+                                        vg::VG_VolumeConstraint& c = solver.m_volume_constraints[sel->m_vol_begin + i];
+                                        const vg::VG_Vec3 e1 = particles.m_positions[c.m_idx_b] - particles.m_positions[c.m_idx_a];
+                                        const vg::VG_Vec3 e2 = particles.m_positions[c.m_idx_c] - particles.m_positions[c.m_idx_a];
+                                        const vg::VG_Vec3 e3 = particles.m_positions[c.m_idx_d] - particles.m_positions[c.m_idx_a];
+                                        c.m_rest_volume_m3 = glm::dot(glm::cross(e1, e2), e3) / 6.0f;
+                                    }
                                 }
                             }
                         }
@@ -1335,17 +1478,116 @@ int main(int argc, char** argv) {
                 const vg::VG_Vec3 ray_origin{ray.position.x, ray.position.y, ray.position.z};
                 const vg::VG_Vec3 ray_dir = glm::normalize(vg::VG_Vec3{ray.direction.x, ray.direction.y, ray.direction.z});
 
-                // 1. Clic izquierdo: seleccionar entidad o deseleccionar si clicas en vacío
+                // 1. Clic izquierdo: herramientas Skeleton Editor o selección normal
                 if (!gizmo_blocking && ImGui::IsWindowHovered() && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                    vg::VG_Index hit_id = vg::VG_INVALID_ENTITY_ID;
-                    if (raycastViewportEntities(scene, particles, rigid_bodies, ray, hit_id)) {
-                        scene.m_selected_id = hit_id;
+                    vg::VG_Entity* edit_ent = scene.findEntity(scene.m_selected_id);
+                    const bool handle_skel_click =
+                        skeleton_edit_mode &&
+                        !is_playing &&
+                        edit_ent != nullptr &&
+                        edit_ent->m_particle_count > 0 &&
+                        (edit_ent->m_particle_begin + edit_ent->m_particle_count) <= particles.size();
+
+                    if (handle_skel_click) {
+                        auto pickEntityNode = [&](vg::VG_Real max_dist) -> vg::VG_SignedIndex {
+                            vg::VG_Real best_d = max_dist;
+                            vg::VG_SignedIndex best_idx = -1;
+                            for (vg::VG_Index i = 0; i < edit_ent->m_particle_count; ++i) {
+                                const vg::VG_Index p_idx = edit_ent->m_particle_begin + i;
+                                const vg::VG_Vec3 to_p = particles.m_positions[p_idx] - ray_origin;
+                                const vg::VG_Real t = glm::dot(to_p, ray_dir);
+                                if (t < 0.0f) continue;
+                                const vg::VG_Real d = glm::length(particles.m_positions[p_idx] - (ray_origin + ray_dir * t));
+                                if (d < best_d) {
+                                    best_d = d;
+                                    best_idx = static_cast<vg::VG_SignedIndex>(p_idx);
+                                }
+                            }
+                            return best_idx;
+                        };
+
+                        if (skel_tool == 0) {
+                            selected_node_idx = pickEntityNode(0.24f);
+                        } else if (skel_tool == 1) {
+                            const vg::VG_Vec3 center = scene.getEntityPosition(*edit_ent, particles, rigid_bodies);
+                            const vg::VG_Vec3 cam_pos{camera.position.x, camera.position.y, camera.position.z};
+                            const vg::VG_Vec3 plane_n = glm::normalize(cam_pos - center);
+                            const vg::VG_Real denom = glm::dot(ray_dir, plane_n);
+                            if (std::abs(denom) > 1e-4f) {
+                                const vg::VG_Real t = glm::dot(center - ray_origin, plane_n) / denom;
+                                if (t > 0.1f) {
+                                    vg::VG_Vec3 new_pos = ray_origin + ray_dir * t;
+                                    new_pos.y = std::max(solver.m_ground_y_m + 0.05f, new_pos.y);
+                                    const vg::VG_SignedIndex prev_node = selected_node_idx;
+                                    const vg::VG_Index ent_id = edit_ent->m_id;
+                                    const vg::VG_SignedIndex added = scene.addNodeToEntity(ent_id, particles, solver, new_pos, 1.0f, 0.03f);
+                                    if (added >= 0) {
+                                        if (prev_node >= static_cast<vg::VG_SignedIndex>(edit_ent->m_particle_begin) &&
+                                            prev_node < added) {
+                                            scene.addBeamToEntity(ent_id, particles, solver, static_cast<vg::VG_Index>(prev_node), static_cast<vg::VG_Index>(added));
+                                        }
+                                        selected_node_idx = added;
+                                    }
+                                }
+                            }
+                        } else if (skel_tool == 2) {
+                            const vg::VG_SignedIndex hit_node = pickEntityNode(0.24f);
+                            if (hit_node >= 0) {
+                                if (connect_node_a < 0) {
+                                    connect_node_a = hit_node;
+                                } else if (connect_node_a != hit_node) {
+                                    scene.addBeamToEntity(
+                                        edit_ent->m_id, particles, solver,
+                                        static_cast<vg::VG_Index>(connect_node_a),
+                                        static_cast<vg::VG_Index>(hit_node)
+                                    );
+                                    connect_node_a = -1;
+                                }
+                            }
+                        } else if (skel_tool == 3) {
+                            vg::VG_Real best_d = 0.15f;
+                            vg::VG_SignedIndex best_beam = -1;
+                            const vg::VG_Index d_end = edit_ent->m_dist_begin + edit_ent->m_dist_count;
+                            for (vg::VG_Index i = edit_ent->m_dist_begin; i < d_end && i < solver.m_distance_constraints.size(); ++i) {
+                                const vg::VG_DistanceConstraint& dc = solver.m_distance_constraints[i];
+                                if (dc.m_broken != 0) continue;
+                                const vg::VG_Vec3 a = particles.m_positions[dc.m_idx_a];
+                                const vg::VG_Vec3 b = particles.m_positions[dc.m_idx_b];
+                                const vg::VG_Vec3 ab = b - a;
+                                const vg::VG_Vec3 ao = ray_origin - a;
+                                const vg::VG_Real u_ab = glm::dot(ab, ab);
+                                const vg::VG_Real u_rd = glm::dot(ray_dir, ab);
+                                const vg::VG_Real u_ao_ab = glm::dot(ao, ab);
+                                const vg::VG_Real u_ao_rd = glm::dot(ao, ray_dir);
+                                const vg::VG_Real denom = u_ab - u_rd * u_rd;
+                                vg::VG_Real s = 0.5f;
+                                if (std::abs(denom) > 1e-6f) {
+                                    s = std::clamp((u_ao_ab - u_rd * u_ao_rd) / denom, 0.0f, 1.0f);
+                                }
+                                const vg::VG_Vec3 pt_seg = a + ab * s;
+                                const vg::VG_Real t = std::max(0.0f, glm::dot(pt_seg - ray_origin, ray_dir));
+                                const vg::VG_Vec3 pt_ray = ray_origin + ray_dir * t;
+                                const vg::VG_Real dist = glm::length(pt_seg - pt_ray);
+                                if (dist < best_d) {
+                                    best_d = dist;
+                                    best_beam = static_cast<vg::VG_SignedIndex>(i);
+                                }
+                            }
+                            if (best_beam >= 0) {
+                                scene.removeBeamFromEntity(edit_ent->m_id, particles, solver, static_cast<vg::VG_Index>(best_beam));
+                            }
+                        }
                     } else {
-                        scene.m_selected_id = vg::VG_INVALID_ENTITY_ID;
+                        vg::VG_Index hit_id = vg::VG_INVALID_ENTITY_ID;
+                        if (raycastViewportEntities(scene, particles, rigid_bodies, ray, hit_id)) {
+                            scene.m_selected_id = hit_id;
+                        } else {
+                            scene.m_selected_id = vg::VG_INVALID_ENTITY_ID;
+                        }
                     }
 
                     // Solo agarrar/arrastrar cuerpos o vértices durante [PLAY]; en [EDIT] el clic selecciona y usa el Gizmo
-                    if (is_playing) {
+                    if (is_playing && !handle_skel_click) {
                         // Intentar agarrar caja rígida pickable
                         vg::VG_Real best_t = 1e30f;
                         vg::VG_SignedIndex best_rigid = -1;

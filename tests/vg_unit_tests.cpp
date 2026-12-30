@@ -379,6 +379,60 @@ void testFlexbodyFollowsPlasticDent() {
     check(ok, "flexbody_follows_plastic_dent", "(visual mesh did not compress with front nodes)");
 }
 
+void testWallEjectionPreventsTunneling() {
+    vg::VG_RigidBodySystem bodies;
+    bodies.addBox({2.0f, 1.0f, 0.0f}, {0.5f, 1.0f, 1.0f}, 0.0f); // Muro estático [1.5, 2.5]
+
+    vg::VG_ParticleSystem particles;
+    particles.addParticle({2.3f, 1.0f, 0.0f}, 1.0f, {15.0f, 0.0f, 0.0f});
+    // La partícula venía desde -X (1.4 m) y cruzó profundamente dentro del muro hasta 2.3 m
+    particles.m_prev_positions[0] = {1.4f, 1.0f, 0.0f};
+
+    vg::vg_solveRigidParticleCollisions(bodies, particles, 0.08f, 0.45f);
+    // Debe ser expulsada hacia -X (<= 1.45), nunca hacia la cara trasera (+X)
+    const bool ok = (particles.m_positions[0].x <= 1.45f);
+    check(ok, "wall_ejection_prevents_tunneling", "(particle ejected through back face of wall)");
+}
+
+void testSkeletonEditAddRemoveNodeBeam() {
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    vg::VG_XpbdSolver solver;
+    solver.initBroadphase(64);
+    solver.m_enable_sphere_collisions = false;
+
+    const vg::VG_Index id1 = scene.addEmptySkeleton(particles, solver, "Skel1", {0.0f, 1.0f, 0.0f});
+    const vg::VG_Index id2 = scene.addEmptySkeleton(particles, solver, "Skel2", {2.0f, 1.0f, 0.0f});
+
+    const vg::VG_SignedIndex new_node = scene.addNodeToEntity(id1, particles, solver, {0.5f, 1.8f, 0.0f}, 1.0f, 0.03f);
+    const bool added_beam = (new_node >= 0) && scene.addBeamToEntity(id1, particles, solver, 0, static_cast<vg::VG_Index>(new_node));
+    const vg::VG_Entity* e1 = scene.findEntity(id1);
+    const vg::VG_Entity* e2 = scene.findEntity(id2);
+    const vg::VG_Index beams_before_rm = e1->m_dist_count;
+    const bool removed_beam = scene.removeBeamFromEntity(id1, particles, solver, e1->m_dist_begin);
+
+    for (int i = 0; i < 15; ++i) {
+        solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS);
+    }
+
+    bool no_nan = true;
+    for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+        const vg::VG_Vec3 p = particles.m_positions[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            no_nan = false;
+        }
+    }
+
+    const bool ok =
+        added_beam &&
+        removed_beam &&
+        e1->m_particle_count == 5 &&
+        e1->m_dist_count == beams_before_rm - 1 &&
+        e2->m_particle_begin == 5 &&
+        no_nan;
+    check(ok, "skeleton_edit_add_remove_node_beam", "(SoA reindex error or NaN after editing)");
+}
+
 } // namespace
 
 int main() {
@@ -394,9 +448,11 @@ int main() {
     testSkeletonSaveLoadRoundtrip();
     testFlexbodyRigidTransformExact();
     testFlexbodyFollowsPlasticDent();
+    testWallEjectionPreventsTunneling();
+    testSkeletonEditAddRemoveNodeBeam();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (11/11)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (13/13)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
