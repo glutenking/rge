@@ -2,6 +2,7 @@
 
 #include "vg/vg_entity.hpp"
 #include "vg/vg_flexbody.hpp"
+#include "vg/vg_gltf_loader.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -422,7 +423,7 @@ public:
 
         if (!skel.m_visual_mesh_path.empty()) {
             VG_ObjMesh visual_mesh;
-            if (vg_loadObj(skel.m_visual_mesh_path, visual_mesh)) {
+            if (vg_loadMesh(skel.m_visual_mesh_path, visual_mesh)) {
                 VG_FlexbodyMesh fb;
                 fb.m_name = e.m_name;
                 fb.m_mesh_path = skel.m_visual_mesh_path;
@@ -666,7 +667,7 @@ public:
             return false;
         }
         VG_ObjMesh mesh;
-        if (!vg_loadObj(e->m_mesh_path, mesh) || mesh.m_vertices.empty()) {
+        if (!vg_loadMesh(e->m_mesh_path, mesh) || mesh.m_vertices.empty()) {
             return false;
         }
 

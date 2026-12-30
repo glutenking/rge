@@ -1,4 +1,5 @@
 #include "vg/vg_animation_clip.hpp"
+#include "vg/vg_gltf_loader.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -1215,12 +1216,12 @@ int main(int argc, char** argv) {
                     const std::string fname = entry.path().filename().string();
 
                     ImGui::PushID(rel.c_str());
-                    if (ext == ".obj") {
-                        ImGui::Text("[OBJ] %s", fname.c_str());
+                    if (ext == ".obj" || ext == ".glb") {
+                        ImGui::Text("%s %s", (ext == ".glb") ? "[GLB]" : "[OBJ]", fname.c_str());
                         ImGui::SameLine();
                         if (ImGui::SmallButton("Spawn")) {
                             vg::VG_ObjMesh mesh;
-                            if (vg::vg_loadObj(rel, mesh)) {
+                            if (vg::vg_loadMesh(rel, mesh)) {
                                 vg::VG_Entity e;
                                 e.m_id = static_cast<vg::VG_Index>(scene.m_entities.size() + 1);
                                 e.m_name = fname;
@@ -1245,7 +1246,7 @@ int main(int argc, char** argv) {
                         ImGui::SameLine();
                         if (ImGui::SmallButton("Flexbody")) {
                             vg::VG_ObjMesh mesh;
-                            if (vg::vg_loadObj(rel, mesh)) {
+                            if (vg::vg_loadMesh(rel, mesh)) {
                                 vg::VG_Skeleton skel = vg::vg_generateSkeletonFromObj(
                                     mesh, 3, 2, 2, vg::vg_materialCrashMetal(), fname, rel
                                 );
