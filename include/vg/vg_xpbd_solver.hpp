@@ -9,6 +9,8 @@
 
 namespace vg {
 
+class VG_TriangleBvh;
+
 struct VG_DistanceConstraint {
     VG_Index m_idx_a = 0;
     VG_Index m_idx_b = 0;
@@ -73,6 +75,7 @@ public:
     // Graph Coloring para resolver restricciones de distancia sin condiciones de carrera
     std::vector<VG_Index> m_distance_colored_indices;
     std::vector<VG_Index> m_distance_color_offsets;
+    const VG_TriangleBvh* m_static_level_bvh = nullptr;
 
     void initBroadphase(VG_Size max_particles, VG_Size table_size = 1024);
 

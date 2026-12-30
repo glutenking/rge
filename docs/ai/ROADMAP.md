@@ -76,9 +76,9 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/gltf-glb-loader`: importador puro C++20 de mallas `.glb` (glTF 2.0 binario) y dispatcher unificado `vg_loadMesh` en `vg_engine` + panel *Assets* en `vg_editor`.
 - [x] `feat/vehicle-drive-ramps`: tracción/ruedas conducibles (`WASD` / flechas en `[PLAY]`) y rampas/obstáculos para pruebas de choque interactivas.
 
-## Hito 15: Pipeline Blender Completo (`.glb` PBR + Armature) y Escenarios
+## Hito 15: Pipeline Blender Completo (`.glb` PBR + Armature) y Escenarios (Completado)
 - [x] `feat/blender-glb-rig-pbr`: extender el cargador `.glb` puro C++20 en `vg_engine` para leer normales (`NORMAL`), UVs (`TEXCOORD_0`), materiales/texturas PBR embebidas y esqueleto de Blender (`skins`, `nodes`/huesos, `inverseBindMatrices`, `JOINTS_0`, `WEIGHTS_0`).
-- [ ] `feat/level-bvh-backgrounds`: entidades de nivel/escenario estático con colisión acelerada por BVH de triángulos (para niveles grandes desde Blender) y fondos de entorno (*skybox* / HDRI).
+- [x] `feat/level-bvh-backgrounds`: entidades de nivel/escenario estático con colisión acelerada por BVH de triángulos (para niveles grandes desde Blender) y fondos de entorno (*skybox* / HDRI).
 
 ## Hito 16: Iluminación Profunda en Tiempo Real (PBR + Sombras + Cámaras)
 - [ ] `feat/pbr-lighting-shadows`: módulo de render PBR desacoplado (`src/renderer/`) con shaders GLSL (albedo, normal map, metallic/roughness), iluminación direccional/puntual con *Shadow Mapping*, luz ambiental IBL/HDRI y post-procesado (tone mapping ACES, SSAO/bloom).

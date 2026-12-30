@@ -1,4 +1,5 @@
 #include "vg/vg_xpbd_solver.hpp"
+#include "vg/vg_triangle_bvh.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -179,6 +180,9 @@ void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index 
             m_spatial_grid.build(particles.m_positions);
         }
         solveVertexTriangleCollisions(particles);
+        if (m_static_level_bvh != nullptr && !m_static_level_bvh->empty()) {
+            vg_solveParticlesVsStaticBvh(particles, *m_static_level_bvh, m_particle_radius_m, 0.04f);
+        }
         solveGroundCollisions(particles);
 
         // 3. Actualización de velocidades + amortiguamiento opcional
