@@ -385,11 +385,16 @@ int main(int argc, char** argv) {
 
     bool verify_flexbody = false;
     bool verify_car_vs_car = false;
+    bool visual_audit = false;
+    std::string visual_audit_dir;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--verify-flexbody") == 0) {
             verify_flexbody = true;
         } else if (std::strcmp(argv[i], "--verify-car-vs-car") == 0) {
             verify_car_vs_car = true;
+        } else if (std::strcmp(argv[i], "--visual-audit") == 0 && i + 1 < argc) {
+            visual_audit = true;
+            visual_audit_dir = argv[++i];
         }
     }
 
@@ -635,8 +640,67 @@ int main(int argc, char** argv) {
         solver.m_static_level_bvh = nullptr;
     };
 
+    auto syncOrbitFromCamera = [&]() {
+        const vg::VG_Vec3 offset{
+            camera.position.x - camera.target.x,
+            camera.position.y - camera.target.y,
+            camera.position.z - camera.target.z
+        };
+        const vg::VG_Real dist = glm::length(offset);
+        if (dist > 1e-4f) {
+            cam_distance_m = std::clamp(dist, 0.5f, 35.0f);
+            cam_pitch_rad = std::clamp(std::asin(std::clamp(offset.y / dist, -1.0f, 1.0f)), -1.2f, 1.45f);
+            cam_yaw_rad = std::atan2(offset.x, offset.z);
+        }
+    };
+
+    auto removeGroupedBoneRigids = [&](vg::VG_SignedIndex group_id) {
+        if (group_id < 0) return;
+        vg::VG_RigidBodySystem kept;
+        kept.reserve(rigid_bodies.size());
+        for (vg::VG_Size i = 0; i < rigid_bodies.size(); ++i) {
+            if (i < rigid_bodies.m_no_collide_group.size() && rigid_bodies.m_no_collide_group[i] == group_id) {
+                continue;
+            }
+            const vg::VG_Index ni = kept.addBox(
+                rigid_bodies.m_positions[i],
+                rigid_bodies.m_half_extents[i],
+                (rigid_bodies.m_inv_masses[i] > 0.0f) ? (1.0f / rigid_bodies.m_inv_masses[i]) : 0.0f,
+                rigid_bodies.m_orientations[i],
+                rigid_bodies.m_angular_velocities[i]
+            );
+            kept.m_prev_positions[ni] = rigid_bodies.m_prev_positions[i];
+            kept.m_prev_orientations[ni] = rigid_bodies.m_prev_orientations[i];
+            kept.m_linear_velocities[ni] = rigid_bodies.m_linear_velocities[i];
+            kept.m_sleep_timers[ni] = rigid_bodies.m_sleep_timers[i];
+            kept.m_is_sleeping[ni] = rigid_bodies.m_is_sleeping[i];
+            kept.m_no_collide_group[ni] = rigid_bodies.m_no_collide_group[i];
+            for (vg::VG_Entity& e : scene.m_entities) {
+                if (e.m_rigid_index == static_cast<vg::VG_SignedIndex>(i)) {
+                    e.m_rigid_index = static_cast<vg::VG_SignedIndex>(ni);
+                }
+            }
+        }
+        rigid_bodies = std::move(kept);
+    };
+
+    auto clearBiomechAndRigState = [&]() {
+        biomech_system.clear();
+        biomech_binding.clear();
+        biomech_flesh.clear();
+        active_ragdoll.clear();
+        rig_preview.m_active = false;
+        rig_preview_gpu.unload();
+        timeline_events.clear();
+        timeline_sim_sec = 0.0f;
+        demo_muscle_wave = false;
+        demo_muscle_phase_sec = 0.0f;
+        vehicle_drive = vg::VG_VehicleDriveState{};
+        solver.m_gravity = vg::VG_Vec3(0.0f, -9.81f, 0.0f);
+    };
+
     // Carga la escena de demostración "Humano Anatómico Completo" (17 huesos, 16 articulaciones,
-    // 32 ligamentos, 11 tendones dedicados, 32 músculos activos y piel X-Ray / PBR)
+    // 32 ligamentos, 13 tendones dedicados, 32 músculos activos y piel X-Ray / PBR)
     auto loadAnatomicalHumanShowcase = [&]() {
         grabbed_part_idx = -1;
         grabbed_rigid_idx = -1;
@@ -649,10 +713,8 @@ int main(int argc, char** argv) {
         is_playing = false;
         has_play_snapshot = false;
 
+        clearBiomechAndRigState();
         scene.clear(particles, solver, rigid_bodies);
-        biomech_system.clear();
-        biomech_binding.clear();
-        biomech_flesh.clear();
 
         rig_preview.m_offset = vg::VG_Vec3(0.0f, 0.0f, 0.0f);
         rig_preview.m_show_bones = false;
@@ -666,7 +728,6 @@ int main(int argc, char** argv) {
                 vg::VG_Vec3(0.0f, 0.02f, 0.0f),
                 1
             );
-            // Activar tono muscular base postural para que se vea firme y vivo
             biomech_system.setMuscleActivationByKeyword("abdominals", 0.55f);
             biomech_system.setMuscleActivationByKeyword("erector", 0.55f);
             biomech_system.setMuscleActivationByKeyword("biceps_l", 0.65f);
@@ -696,20 +757,23 @@ int main(int argc, char** argv) {
 
         pbr_cfg.m_enabled = true;
         pbr_cfg.m_shadows_enabled = true;
+        pbr_cfg.m_shadow_extent_m = 8.0f;
+        pbr_cfg.m_shadow_bias = 0.0008f;
         pbr_cfg.m_normal_strength = 1.0f;
         pbr_cfg.m_sss_strength = 1.0f;
-        pbr_cfg.m_rim_strength = 0.36f;
+        pbr_cfg.m_rim_strength = 0.34f;
+        pbr_cfg.m_ambient_strength = 0.42f;
         pbr_cfg.m_point_light_enabled = true;
         pbr_cfg.m_point_light_pos = {1.8f, 2.2f, 2.4f};
-        pbr_cfg.m_point_light_intensity = 15.0f;
-        pbr_cfg.m_exposure = 1.15f;
+        pbr_cfg.m_point_light_intensity = 3.2f;
+        pbr_cfg.m_exposure = 1.04f;
 
-        camera.position = {1.45f, 1.32f, 2.45f};
+        camera.position = {1.65f, 1.38f, 2.55f};
         camera.target = {0.0f, 0.92f, 0.0f};
         camera.up = {0.0f, 1.0f, 0.0f};
         camera.fovy = 42.0f;
+        syncOrbitFromCamera();
 
-        capturePlaySnapshot();
         physics_steps = 0;
     };
 
@@ -795,6 +859,7 @@ int main(int argc, char** argv) {
                 if (IsKeyPressed(KEY_R)) {
                     if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) {
                         resetGrab();
+                        clearBiomechAndRigState();
                         buildInitialEditorScene(scene, particles, solver, rigid_bodies);
                         physics_steps = 0;
                     } else {
@@ -839,12 +904,13 @@ int main(int argc, char** argv) {
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
                     if (drive_mode && vehicle_drive.m_entity_id == scene.m_selected_id) {
-                        vg::vg_stepVehicleDrive(vehicle_drive, particles, v_input, solver.m_ground_y_m, sub_dt);
+                        vg::vg_stepVehicleDrive(vehicle_drive, particles, v_input, solver.m_ground_y_m, sub_dt,
+                            static_level_active ? &static_level_bvh : nullptr);
                     }
                     if (active_ragdoll.m_active && biomech_binding.m_active) {
                         active_ragdoll.step(
                             rigid_bodies, biomech_system, biomech_binding, solver.m_ground_y_m,
-                            static_level_active ? &static_level_bvh : nullptr, sub_dt
+                            static_level_active ? &static_level_bvh : nullptr, sub_dt, solver.m_gravity
                         );
                     }
                     solver.step(particles, sub_dt, 1);
@@ -862,7 +928,7 @@ int main(int argc, char** argv) {
                     if (static_level_active) {
                         vg::vg_solveRigidBodiesVsStaticBvh(rigid_bodies, static_level_bvh);
                     }
-                    vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
+                    vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f, sub_dt);
                 }
                 accumulator_sec -= fixed_dt_sec;
                 timeline_sim_sec += fixed_dt_sec;
@@ -963,7 +1029,14 @@ int main(int argc, char** argv) {
 
         const bool use_pbr = pbr_cfg.m_enabled && pbr_renderer.isInitialized();
         if (use_pbr && pbr_cfg.m_shadows_enabled) {
-            const vg::VG_Vec3 shadow_focus{camera.target.x, 0.0f, camera.target.z};
+            vg::VG_Vec3 shadow_focus{camera.target.x, 0.0f, camera.target.z};
+            if (biomech_binding.m_active && active_ragdoll.m_pelvis_bone >= 0 &&
+                static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone) < biomech_binding.m_bone_to_rigid.size()) {
+                const vg::VG_Index prb = biomech_binding.m_bone_to_rigid[static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone)];
+                if (prb < rigid_bodies.size()) {
+                    shadow_focus = {rigid_bodies.m_positions[prb].x, 0.0f, rigid_bodies.m_positions[prb].z};
+                }
+            }
             pbr_renderer.beginShadowPass(env_settings, pbr_cfg, shadow_focus);
             if (static_level_active) {
                 pbr_renderer.drawAssetGpu(static_level_gpu, static_level_asset, vg::VG_Vec3(0.0f), true);
@@ -1009,13 +1082,28 @@ int main(int argc, char** argv) {
                     pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, false, filter, mus_heat);
                 }
                 if (biomech_binding.m_active && anatomy_layers.m_skin_mode == 1) {
-                    // Silueta translúcida X-Ray solo de la sub-malla de piel (submesh 0) sobre el écorché esculpido
+                    // Silueta translúcida X-Ray de la sub-malla cuyo material sea "skin"
                     const auto& m_idx = rig_preview.m_asset.m_mesh.m_indices;
                     const auto& m_pos = rig_preview.m_skinned_pos;
-                    const vg::VG_Size skin_start = !rig_preview.m_asset.m_mesh.m_submeshes.empty()
-                        ? rig_preview.m_asset.m_mesh.m_submeshes[0].m_index_offset : 0;
-                    const vg::VG_Size skin_end = !rig_preview.m_asset.m_mesh.m_submeshes.empty()
-                        ? (skin_start + rig_preview.m_asset.m_mesh.m_submeshes[0].m_index_count) : m_idx.size();
+                    vg::VG_Size skin_start = 0;
+                    vg::VG_Size skin_end = m_idx.size();
+                    for (const vg::VG_SubMesh& sub : rig_preview.m_asset.m_mesh.m_submeshes) {
+                        if (sub.m_material_index >= 0 &&
+                            static_cast<vg::VG_Size>(sub.m_material_index) < rig_preview.m_asset.m_materials.size()) {
+                            const std::string mn = vg::detail::toLowerCopy(
+                                rig_preview.m_asset.m_materials[static_cast<vg::VG_Size>(sub.m_material_index)].m_name
+                            );
+                            if (mn.find("skin") != std::string::npos) {
+                                skin_start = sub.m_index_offset;
+                                skin_end = sub.m_index_offset + sub.m_index_count;
+                                break;
+                            }
+                        }
+                    }
+                    if (skin_start == 0 && skin_end == m_idx.size() && !rig_preview.m_asset.m_mesh.m_submeshes.empty()) {
+                        skin_start = rig_preview.m_asset.m_mesh.m_submeshes[0].m_index_offset;
+                        skin_end = skin_start + rig_preview.m_asset.m_mesh.m_submeshes[0].m_index_count;
+                    }
                     const Color xray_col{165, 220, 250, 52};
                     for (vg::VG_Size ti = skin_start; ti + 2 < skin_end && ti + 2 < m_idx.size(); ti += 3) {
                         const vg::VG_Index i0 = m_idx[ti];
@@ -1207,12 +1295,14 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::MenuItem("Load Scene (assets/scene.json)")) {
                     resetGrab();
+                    clearBiomechAndRigState();
                     vg::vg_loadSceneJson("assets/scene.json", scene, particles, solver, rigid_bodies);
                     physics_steps = 0;
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Load Crash Test (BeamNG)")) {
                     resetGrab();
+                    clearBiomechAndRigState();
                     is_playing = false;
                     has_play_snapshot = false;
                     buildCrashTestScene(scene, particles, solver, rigid_bodies);
@@ -1220,6 +1310,7 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::MenuItem("Load Flexbody Crash Test (Car)")) {
                     resetGrab();
+                    clearBiomechAndRigState();
                     pinned_nodes.clear();
                     is_playing = false;
                     has_play_snapshot = false;
@@ -1229,6 +1320,7 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::MenuItem("Load Car vs Car Crash (BeamNG)")) {
                     resetGrab();
+                    clearBiomechAndRigState();
                     pinned_nodes.clear();
                     is_playing = false;
                     has_play_snapshot = false;
@@ -1239,6 +1331,7 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::MenuItem("Load BeamNG Arena (Drivable)")) {
                     resetGrab();
+                    clearBiomechAndRigState();
                     pinned_nodes.clear();
                     skeleton_edit_mode = false;
                     connect_node_a = -1;
@@ -1258,6 +1351,7 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::MenuItem("Reset Scene")) {
                     resetGrab();
+                    clearBiomechAndRigState();
                     buildInitialEditorScene(scene, particles, solver, rigid_bodies);
                     physics_steps = 0;
                 }
@@ -1292,8 +1386,19 @@ int main(int argc, char** argv) {
                 }
             }
             if (ImGui::Button("Step")) {
+                timeline_events.evaluate(timeline_sim_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
+                    if (drive_mode && vehicle_drive.m_entity_id == scene.m_selected_id) {
+                        vg::vg_stepVehicleDrive(vehicle_drive, particles, vg::VG_VehicleInput{}, solver.m_ground_y_m, sub_dt,
+                            static_level_active ? &static_level_bvh : nullptr);
+                    }
+                    if (active_ragdoll.m_active && biomech_binding.m_active) {
+                        active_ragdoll.step(
+                            rigid_bodies, biomech_system, biomech_binding, solver.m_ground_y_m,
+                            static_level_active ? &static_level_bvh : nullptr, sub_dt, solver.m_gravity
+                        );
+                    }
                     solver.step(particles, sub_dt, 1);
                     vg::vg_stepRigidBodiesWithConstraints(
                         rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1,
@@ -1309,12 +1414,14 @@ int main(int argc, char** argv) {
                     if (static_level_active) {
                         vg::vg_solveRigidBodiesVsStaticBvh(rigid_bodies, static_level_bvh);
                     }
-                    vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
+                    vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f, sub_dt);
                 }
+                timeline_sim_sec += fixed_dt_sec;
                 ++physics_steps;
             }
             if (ImGui::Button("Reset")) {
                 resetGrab();
+                clearBiomechAndRigState();
                 is_playing = false;
                 has_play_snapshot = false;
                 buildInitialEditorScene(scene, particles, solver, rigid_bodies);
@@ -1472,6 +1579,19 @@ int main(int argc, char** argv) {
                     drawHierarchyNode(scene, e.m_id);
                 }
             }
+            if (rig_preview.m_active) {
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "[Rig] %s",
+                    rig_preview.m_asset.m_armature.m_name.empty() ? "Blender Character" : rig_preview.m_asset.m_armature.m_name.c_str());
+                if (biomech_binding.m_active) {
+                    ImGui::TextDisabled("  %zu bones | %zu muscles",
+                        biomech_binding.m_bone_to_rigid.size(), biomech_system.m_muscles.size());
+                }
+            }
+            if (static_level_active) {
+                ImGui::TextColored(ImVec4(0.55f, 0.95f, 0.65f, 1.0f), "[BVH] Static Level (%zu tris)",
+                    static_level_bvh.triangleCount());
+            }
         }
         ImGui::End();
 
@@ -1517,8 +1637,10 @@ int main(int argc, char** argv) {
                         vg::VG_Vec3 he = rigid_bodies.m_half_extents[r_idx];
                         ImGui::TextDisabled("Half Extents (X / Y / Z)");
                         if (ImGui::DragFloat3("##HalfExtents", &he.x, 0.02f, 0.1f, 5.0f)) {
-                            rigid_bodies.m_half_extents[r_idx] = he;
-                            sel->m_initial_half_extents = he;
+                            rigid_bodies.m_half_extents[r_idx] = glm::max(he, vg::VG_Vec3(0.05f));
+                            sel->m_initial_half_extents = rigid_bodies.m_half_extents[r_idx];
+                            const vg::VG_Real mass = (rigid_bodies.m_inv_masses[r_idx] > 0.0f) ? (1.0f / rigid_bodies.m_inv_masses[r_idx]) : 0.0f;
+                            rigid_bodies.m_inv_inertias[r_idx] = vg::VG_RigidBodySystem::computeBoxInvInertia(mass, rigid_bodies.m_half_extents[r_idx]);
                             rigid_bodies.wakeBody(static_cast<vg::VG_Index>(r_idx));
                         }
                     }
@@ -1856,11 +1978,11 @@ int main(int argc, char** argv) {
             }
             if (rig_preview.m_active && ImGui::CollapsingHeader("Blender GLB Rig & PBR", ImGuiTreeNodeFlags_DefaultOpen)) {
                 ImGui::TextWrapped("Asset: %s", rig_preview.m_asset.m_source_path.c_str());
-                ImGui::Text("Verts: %zu | Tris: %zu | Submeshes: %zu",
+                ImGui::TextWrapped("Verts: %zu | Tris: %zu | Submeshes: %zu",
                     rig_preview.m_asset.m_mesh.m_positions.size(),
                     rig_preview.m_asset.m_mesh.m_indices.size() / 3,
                     rig_preview.m_asset.m_mesh.m_submeshes.size());
-                ImGui::Text("Bones: %zu | Materials: %zu | Embedded Imgs: %zu",
+                ImGui::TextWrapped("Bones: %zu | Mats: %zu | Imgs: %zu",
                     rig_preview.m_asset.m_armature.boneCount(),
                     rig_preview.m_asset.m_materials.size(),
                     rig_preview.m_asset.m_images.size());
@@ -1902,17 +2024,25 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                 }
                 if (ImGui::Button("Close Rig Preview")) {
+                    if (biomech_binding.m_active) {
+                        removeGroupedBoneRigids(biomech_binding.m_no_collide_group);
+                    }
                     rig_preview.m_active = false;
+                    rig_preview_gpu.unload();
+                    biomech_system.clear();
                     biomech_binding.clear();
+                    biomech_flesh.clear();
+                    active_ragdoll.clear();
+                    demo_muscle_wave = false;
                 }
                 if (rig_preview.m_asset.hasArmature()) {
                     ImGui::Separator();
-                    ImGui::TextDisabled("XPBD Biomechanics (Bones, Muscles, Tendons & Ligaments)");
-                    ImGui::Text("Bones: %zu | Joints: %zu | Ligaments: %zu",
+                    ImGui::TextWrapped("XPBD Biomechanics (Bones, Muscles, Tendons & Ligaments)");
+                    ImGui::TextWrapped("Bones: %zu | Joints: %zu | Ligaments: %zu",
                         biomech_binding.m_bone_to_rigid.size(),
                         biomech_system.m_joints.size(),
                         biomech_system.m_ligaments.size());
-                    ImGui::Text("Muscles: %zu | Dedicated Tendons: %zu",
+                    ImGui::TextWrapped("Muscles: %zu | Dedicated Tendons: %zu",
                         biomech_system.m_muscles.size(),
                         biomech_system.m_tendons.size());
                     ImGui::TextDisabled("Skin Layer");
@@ -1933,9 +2063,12 @@ int main(int argc, char** argv) {
                         ImGui::SliderFloat("##MuscleBulge", &biomech_flesh.m_bulge_amplitude_m, 0.0f, 0.03f, "%.3f");
                     }
                     if (ImGui::Button("Spawn Biomech Ragdoll")) {
+                        if (biomech_binding.m_active) {
+                            removeGroupedBoneRigids(biomech_binding.m_no_collide_group);
+                        }
                         biomech_system.clear();
                         biomech_binding.clear();
-                        const vg::VG_Vec3 spawn_pos = rig_preview.m_offset + vg::VG_Vec3(0.0f, 0.35f, 0.0f);
+                        const vg::VG_Vec3 spawn_pos = rig_preview.m_offset + vg::VG_Vec3(0.0f, 0.05f, 0.0f);
                         vg::vg_buildBiomechRigFromArmature(
                             rig_preview.m_asset.m_armature,
                             rigid_bodies,
@@ -1970,7 +2103,7 @@ int main(int argc, char** argv) {
                                         rigid_bodies.m_linear_velocities[prb] += imp * 0.45f;
                                     }
                                 }
-                                active_ragdoll.m_balance_health = std::max(0.10f, active_ragdoll.m_balance_health - 0.55f);
+                                active_ragdoll.m_balance_health = std::max(0.0f, active_ragdoll.m_balance_health - 0.55f);
                             }
                         }
 
@@ -2027,7 +2160,7 @@ int main(int argc, char** argv) {
                                 ImGui::PushItemWidth(-FLT_MIN);
                                 for (vg::VG_Size mi = 0; mi < biomech_system.m_muscles.size(); ++mi) {
                                     ImGui::PushID(static_cast<int>(mi) + 9100);
-                                    ImGui::TextUnformatted(biomech_system.m_muscles[mi].m_name.c_str());
+                                    ImGui::TextWrapped("%s", biomech_system.m_muscles[mi].m_name.c_str());
                                     ImGui::SliderFloat("##MusAct",
                                         &biomech_system.m_muscles[mi].m_activation, 0.0f, 1.0f, "%.2f");
                                     ImGui::PopID();
@@ -2065,6 +2198,7 @@ int main(int argc, char** argv) {
             ImGui::SameLine();
             if (ImGui::Button("Load assets/scene.json")) {
                 resetGrab();
+                clearBiomechAndRigState();
                 vg::vg_loadSceneJson("assets/scene.json", scene, particles, solver, rigid_bodies);
                 physics_steps = 0;
             }
@@ -2084,25 +2218,14 @@ int main(int argc, char** argv) {
                         if (ImGui::SmallButton("Spawn")) {
                             vg::VG_ObjMesh mesh;
                             if (vg::vg_loadMesh(rel, mesh)) {
-                                vg::VG_Entity e;
-                                e.m_id = static_cast<vg::VG_Index>(scene.m_entities.size() + 1);
-                                e.m_name = fname;
-                                e.m_mesh_path = rel;
-                                e.m_descriptor.m_type = vg::VG_BodyType::SoftBody;
-                                e.m_descriptor.m_material = vg::vg_materialRubber();
-                                e.m_initial_position = {0.0f, 3.0f, 0.0f};
-                                e.m_initial_half_extents = {0.5f, 0.5f, 0.5f};
-                                e.m_body_id = e.m_id + 100;
-                                e.m_particle_begin = static_cast<vg::VG_Index>(particles.size());
-                                e.m_dist_begin = static_cast<vg::VG_Index>(solver.m_distance_constraints.size());
-                                e.m_vol_begin = static_cast<vg::VG_Index>(solver.m_volume_constraints.size());
-                                vg::vg_addObjToSolver(mesh, particles, solver, e.m_initial_position, 1.0f, 0.0006f, e.m_body_id);
-                                e.m_particle_count = static_cast<vg::VG_Index>(particles.size()) - e.m_particle_begin;
-                                e.m_dist_count = static_cast<vg::VG_Index>(solver.m_distance_constraints.size()) - e.m_dist_begin;
-                                e.m_vol_count = static_cast<vg::VG_Index>(solver.m_volume_constraints.size()) - e.m_vol_begin;
-                                solver.buildDistanceColorGroups(particles.size());
-                                scene.m_entities.push_back(e);
-                                scene.m_selected_id = e.m_id;
+                                if (mesh.m_vertices.size() > 2000) {
+                                    export_status_msg = "Malla muy densa para SoftBody (" + std::to_string(mesh.m_vertices.size()) + " verts); usa Flexbody/Rig/Level.";
+                                } else {
+                                    const vg::VG_Index new_id = scene.addSoftMesh(
+                                        particles, solver, fname, mesh, rel, {0.0f, 3.0f, 0.0f}, 1.0f, vg::vg_materialRubber()
+                                    );
+                                    scene.m_selected_id = new_id;
+                                }
                             }
                         }
                         ImGui::SameLine();
@@ -2301,7 +2424,8 @@ int main(int argc, char** argv) {
                     const char* ename = (ev.m_type == vg::VG_TimelineEventType::RagdollChestImpulse) ? "Shove"
                                       : (ev.m_type == vg::VG_TimelineEventType::GravityChange) ? "Gravity"
                                       : (ev.m_target_behavior == vg::VG_RagdollBehavior::WalkCycle ? "Walk"
-                                        : (ev.m_target_behavior == vg::VG_RagdollBehavior::Passive ? "Limp" : "Stand"));
+                                        : (ev.m_target_behavior == vg::VG_RagdollBehavior::ImpactBrace ? "Brace"
+                                          : (ev.m_target_behavior == vg::VG_RagdollBehavior::Passive ? "Limp" : "Stand")));
                     ImGui::PushID(static_cast<int>(ei) + 8400);
                     ImGui::Text("%s@%.1fs%s", ename, ev.m_time_sec, ev.m_fired ? "*" : "");
                     ImGui::SameLine();
@@ -2369,6 +2493,7 @@ int main(int argc, char** argv) {
                         vg::VG_CameraSample s{};
                         if (cam_track.evaluate(cam_track_time_sec, s)) {
                             applyCameraSample(s);
+                            syncOrbitFromCamera();
                         }
                     }
                 }
@@ -2382,6 +2507,7 @@ int main(int argc, char** argv) {
                         vg::VG_CameraSample s{};
                         if (cam_track.evaluate(cam_track_time_sec, s)) {
                             applyCameraSample(s);
+                            syncOrbitFromCamera();
                         }
                     }
                     ImGui::SameLine();
@@ -2547,20 +2673,24 @@ int main(int argc, char** argv) {
                                 rigid_bodies.m_linear_velocities[r_idx] = vg::VG_Vec3(0.0f);
                                 rigid_bodies.m_angular_velocities[r_idx] = vg::VG_Vec3(0.0f);
                                 if (gizmo_op == ImGuizmo::SCALE) {
-                                    rigid_bodies.m_half_extents[r_idx] = new_scale * 0.5f;
-                                    sel->m_initial_half_extents = new_scale * 0.5f;
+                                    rigid_bodies.m_half_extents[r_idx] = glm::max(new_scale * 0.5f, vg::VG_Vec3(0.05f));
+                                    sel->m_initial_half_extents = rigid_bodies.m_half_extents[r_idx];
+                                    const vg::VG_Real mass = (rigid_bodies.m_inv_masses[r_idx] > 0.0f) ? (1.0f / rigid_bodies.m_inv_masses[r_idx]) : 0.0f;
+                                    rigid_bodies.m_inv_inertias[r_idx] = vg::VG_RigidBodySystem::computeBoxInvInertia(mass, rigid_bodies.m_half_extents[r_idx]);
                                 }
                             } else if (is_soft) {
                                 // Usar delta_mat evita la explosión exponencial al rotar/escalar soft-bodies frame a frame
                                 const vg::VG_Vec3 d_pos = new_pos - pos;
                                 const vg::VG_Vec3 dc0(delta_mat[0]), dc1(delta_mat[1]), dc2(delta_mat[2]);
+                                const vg::VG_Real l0 = glm::length(dc0), l1 = glm::length(dc1), l2 = glm::length(dc2);
                                 const vg::VG_Vec3 d_scale(
-                                    std::clamp(glm::length(dc0), 0.90f, 1.10f),
-                                    std::clamp(glm::length(dc1), 0.90f, 1.10f),
-                                    std::clamp(glm::length(dc2), 0.90f, 1.10f)
+                                    std::clamp(l0, 0.90f, 1.10f),
+                                    std::clamp(l1, 0.90f, 1.10f),
+                                    std::clamp(l2, 0.90f, 1.10f)
                                 );
-                                const glm::mat3 d_rot_m(dc0 / glm::length(dc0), dc1 / glm::length(dc1), dc2 / glm::length(dc2));
-                                const vg::VG_Quat d_rot = glm::normalize(glm::quat_cast(d_rot_m));
+                                const vg::VG_Quat d_rot = (l0 > 1e-5f && l1 > 1e-5f && l2 > 1e-5f)
+                                    ? glm::normalize(glm::quat_cast(glm::mat3(dc0 / l0, dc1 / l1, dc2 / l2)))
+                                    : vg::VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
 
                                 for (vg::VG_Index i = 0; i < sel->m_particle_count; ++i) {
                                     const vg::VG_Size p_idx = sel->m_particle_begin + i;
@@ -2899,7 +3029,218 @@ int main(int argc, char** argv) {
         capture_recorder.updateAndCaptureFrame(frame_dt_sec);
         EndDrawing();
 
-        if (verify_flexbody) {
+        if (visual_audit) {
+            namespace fs = std::filesystem;
+            fs::create_directories(visual_audit_dir);
+
+            auto saveViewportPng = [&](const char* fname) {
+                rlDrawRenderBatchActive();
+                Image shot = LoadImageFromTexture(viewport_rt.texture);
+                ImageFlipVertical(&shot);
+                const std::string out_p = visual_audit_dir + "/" + fname;
+                ExportImage(shot, out_p.c_str());
+                UnloadImage(shot);
+            };
+            auto saveScreenPng = [&](const char* fname) {
+                rlDrawRenderBatchActive();
+                Image shot = LoadImageFromScreen();
+                const std::string out_p = visual_audit_dir + "/" + fname;
+                ExportImage(shot, out_p.c_str());
+                UnloadImage(shot);
+            };
+            auto stepSimFrames = [&](int n_frames) {
+                const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
+                for (int fi = 0; fi < n_frames; ++fi) {
+                    timeline_events.evaluate(timeline_sim_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
+                    for (vg::VG_Index s = 0; s < substeps; ++s) {
+                        if (drive_mode && vehicle_drive.m_entity_id == scene.m_selected_id) {
+                            vg::VG_VehicleInput vi{};
+                            vi.m_throttle = 1.0f;
+                            vg::vg_stepVehicleDrive(vehicle_drive, particles, vi, solver.m_ground_y_m, sub_dt,
+                                static_level_active ? &static_level_bvh : nullptr);
+                        }
+                        if (active_ragdoll.m_active && biomech_binding.m_active) {
+                            active_ragdoll.step(
+                                rigid_bodies, biomech_system, biomech_binding, solver.m_ground_y_m,
+                                static_level_active ? &static_level_bvh : nullptr, sub_dt, solver.m_gravity
+                            );
+                        }
+                        solver.step(particles, sub_dt, 1);
+                        vg::vg_stepRigidBodiesWithConstraints(
+                            rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1,
+                            [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                                if (active_ragdoll.m_active && biomech_binding.m_active) {
+                                    active_ragdoll.solvePoseMotorsXPBD(rb, biomech_binding, h);
+                                }
+                                if (!biomech_system.empty()) {
+                                    biomech_system.solve(rb, h);
+                                }
+                            }
+                        );
+                        if (static_level_active) {
+                            vg::vg_solveRigidBodiesVsStaticBvh(rigid_bodies, static_level_bvh);
+                        }
+                        vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f, sub_dt);
+                    }
+                    timeline_sim_sec += fixed_dt_sec;
+                    ++physics_steps;
+                }
+            };
+            auto aimCamOnPelvis = [&](const vg::VG_Vec3& rel_offset) {
+                if (active_ragdoll.m_pelvis_bone >= 0 &&
+                    static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone) < biomech_binding.m_bone_to_rigid.size()) {
+                    const vg::VG_Index prb = biomech_binding.m_bone_to_rigid[static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone)];
+                    if (prb < rigid_bodies.size()) {
+                        const vg::VG_Vec3 pp = rigid_bodies.m_positions[prb];
+                        camera.target = {pp.x, std::max(0.5f, pp.y - 0.05f), pp.z};
+                        camera.position = {pp.x + rel_offset.x, pp.y + rel_offset.y, pp.z + rel_offset.z};
+                        syncOrbitFromCamera();
+                    }
+                }
+            };
+
+            ++verify_frame;
+            switch (verify_frame) {
+                case 3:
+                    stepSimFrames(45);
+                    break;
+                case 5:
+                    saveScreenPng("01_initial_editor_scene.png");
+                    loadAnatomicalHumanShowcase();
+                    stepSimFrames(30);
+                    break;
+                case 7:
+                    saveScreenPng("02_human_ecorche_stand.png");
+                    anatomy_layers.m_skin_mode = 2;
+                    break;
+                case 9:
+                    saveViewportPng("03_human_solid_skin.png");
+                    anatomy_layers.m_skin_mode = 1;
+                    break;
+                case 11:
+                    saveViewportPng("04_human_xray_skin.png");
+                    anatomy_layers.m_skin_mode = 0;
+                    active_ragdoll.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+                    active_ragdoll.m_walk_speed_mps = 1.25f;
+                    stepSimFrames(35);
+                    aimCamOnPelvis({2.1f, 0.35f, 1.3f});
+                    break;
+                case 13:
+                    saveViewportPng("05_human_walk_stride_a.png");
+                    stepSimFrames(25);
+                    aimCamOnPelvis({2.1f, 0.35f, 1.3f});
+                    break;
+                case 15:
+                    saveViewportPng("06_human_walk_stride_b.png");
+                    loadAnatomicalHumanShowcase();
+                    active_ragdoll.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+                    active_ragdoll.m_facing_yaw_rad = glm::radians(90.0f);
+                    active_ragdoll.m_current_yaw_rad = glm::radians(90.0f);
+                    active_ragdoll.m_walk_speed_mps = 1.5f;
+                    stepSimFrames(60);
+                    aimCamOnPelvis({1.2f, 0.40f, 2.2f});
+                    break;
+                case 17:
+                    saveViewportPng("07_human_walk_yaw90.png");
+                    loadAnatomicalHumanShowcase();
+                    active_ragdoll.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+                    stepSimFrames(25);
+                    timeline_events.addEvent({timeline_sim_sec, vg::VG_TimelineEventType::RagdollChestImpulse, {5.5f, 0.4f, 1.5f}, vg::VG_RagdollBehavior::ImpactBrace, 0});
+                    stepSimFrames(35);
+                    aimCamOnPelvis({2.4f, 0.8f, 2.6f});
+                    break;
+                case 19:
+                    saveViewportPng("08_human_shove_collapse.png");
+                    loadAnatomicalHumanShowcase();
+                    timeline_events.addEvent({0.0f, vg::VG_TimelineEventType::GravityChange, {0.0f, -2.5f, 0.0f}, vg::VG_RagdollBehavior::StandBalance, 0});
+                    active_ragdoll.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+                    stepSimFrames(60);
+                    aimCamOnPelvis({2.0f, 0.45f, 2.4f});
+                    break;
+                case 21:
+                    saveViewportPng("09_human_low_gravity.png");
+                    loadAnatomicalHumanShowcase();
+                    loadStaticLevel("assets/demo_arena_level.glb");
+                    active_ragdoll.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+                    stepSimFrames(55);
+                    aimCamOnPelvis({3.0f, 1.1f, 3.2f});
+                    break;
+                case 23:
+                    saveViewportPng("10_human_arena_bvh.png");
+                    unloadStaticLevel();
+                    clearBiomechAndRigState();
+                    scene.clear(particles, solver, rigid_bodies);
+                    rig_preview.m_offset = vg::VG_Vec3(0.0f);
+                    rig_preview.m_show_bones = false;
+                    anatomy_layers.m_skin_mode = 2;
+                    rig_preview.load("assets/humanoid_rig.glb", rig_preview_gpu);
+                    if (rig_preview.m_active && rig_preview.m_asset.hasArmature()) {
+                        vg::vg_buildBiomechRigFromArmature(rig_preview.m_asset.m_armature, rigid_bodies, biomech_system, biomech_binding, {0.0f, 0.02f, 0.0f}, 1);
+                        active_ragdoll.init(rigid_bodies, biomech_binding);
+                        active_ragdoll.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+                    }
+                    stepSimFrames(45);
+                    aimCamOnPelvis({2.2f, 0.45f, 2.2f});
+                    break;
+                case 25:
+                    saveViewportPng("11_tpose_humanoid_walk.png");
+                    clearBiomechAndRigState();
+                    drive_mode = false;
+                    show_beams_nodes = false;
+                    buildFlexbodyCrashScene(scene, particles, solver, rigid_bodies);
+                    camera.target = {0.4f, 0.7f, 0.0f};
+                    camera.position = {1.5f, 2.4f, 6.8f};
+                    syncOrbitFromCamera();
+                    stepSimFrames(35);
+                    break;
+                case 27:
+                    saveViewportPng("12_flexbody_car_crash.png");
+                    clearBiomechAndRigState();
+                    show_beams_nodes = false;
+                    buildCarVsCarCrashScene(scene, particles, solver, rigid_bodies);
+                    camera.target = {0.0f, 0.7f, 0.0f};
+                    camera.position = {1.8f, 2.6f, 7.6f};
+                    syncOrbitFromCamera();
+                    stepSimFrames(35);
+                    break;
+                case 29:
+                    saveViewportPng("13_car_vs_car_crash.png");
+                    clearBiomechAndRigState();
+                    show_beams_nodes = false;
+                    buildBeamNGArenaScene(scene, particles, solver, rigid_bodies);
+                    if (const vg::VG_Entity* car = scene.findEntity(scene.m_selected_id)) {
+                        vg::vg_initVehicleDrive(vehicle_drive, car->m_id, car->m_particle_begin, car->m_particle_count, particles);
+                    }
+                    drive_mode = true;
+                    camera.target = {0.5f, 0.7f, 0.0f};
+                    camera.position = {-3.5f, 3.2f, 8.5f};
+                    syncOrbitFromCamera();
+                    stepSimFrames(45);
+                    break;
+                case 31:
+                    saveViewportPng("14_beamng_arena_drive.png");
+                    loadAnatomicalHumanShowcase();
+                    clearBiomechAndRigState();
+                    drive_mode = false;
+                    show_beams_nodes = true;
+                    buildInitialEditorScene(scene, particles, solver, rigid_bodies);
+                    camera.target = {0.2f, 1.0f, 0.0f};
+                    camera.position = {4.2f, 2.8f, 5.8f};
+                    syncOrbitFromCamera();
+                    stepSimFrames(20);
+                    break;
+                case 33:
+                    saveScreenPng("15_scene_switch_clean.png");
+                    std::printf("[visual-audit] 15/15 PNGs saved to %s\n", visual_audit_dir.c_str());
+                    std::fflush(stdout);
+                    break;
+                default:
+                    break;
+            }
+            if (verify_frame >= 33) {
+                break;
+            }
+        } else if (verify_flexbody) {
             ++verify_frame;
             if (verify_frame == 3) {
                 std::filesystem::create_directories("captures");

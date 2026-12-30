@@ -44,19 +44,25 @@ enum class VG_BoneRole : uint8_t {
 };
 
 // Controlador biomecánico Active Ragdoll estilo Euphoria / RAGE (puro C++20 + GLM).
-// Cero asignaciones dinámicas dentro de step().
+// Cero asignaciones dinámicas dentro de step() y solvePoseMotorsXPBD().
 class VG_ActiveRagdollController {
 public:
     bool m_active = false;
     VG_RagdollBehavior m_behavior = VG_RagdollBehavior::StandBalance;
     VG_Real m_motor_strength = 1.0f;       // Escala global de fuerza muscular/PD [0..2]
     VG_Real m_walk_speed_mps = 1.25f;      // Velocidad objetivo de marcha (m/s)
-    VG_Real m_facing_yaw_rad = 0.0f;       // Dirección de orientación en el plano XZ (+Z = 0 rad)
+    VG_Real m_facing_yaw_rad = 0.0f;       // Dirección deseada de orientación en el plano XZ (+Z = 0 rad)
+    VG_Real m_current_yaw_rad = 0.0f;      // Orientación suavizada actual para evitar torsión violenta al girar
     VG_Real m_gait_phase_rad = 0.0f;       // Fase actual del ciclo de marcha / respiración
     VG_Real m_balance_health = 1.0f;       // [0..1] integridad del equilibrio (cae ante impactos fuertes)
-    bool m_auto_recover = true;            // Recuperación gradual del equilibrio si vuelve a estar erguido
+    bool m_auto_recover = true;            // Recuperación gradual del equilibrio
+    bool m_was_motor_active = false;       // Detecta transición a Passive / fuerza 0 para relajar músculos
+    bool m_arms_are_tpose = false;         // Detectado en init() para rigs T-pose (ej. humanoid_rig.glb)
+    VG_Real m_tpose_drop_sign_l = 1.0f;    // Signo de rotación Z para bajar el brazo izquierdo desde T-pose
+    VG_Real m_tpose_drop_sign_r = -1.0f;   // Signo de rotación Z para bajar el brazo derecho desde T-pose
+    VG_Real m_downed_timer_sec = 0.0f;     // Tiempo quieto en el suelo para iniciar recuperación
 
-    VG_Real m_target_pelvis_y_m = 0.96f;
+    VG_Real m_target_pelvis_y_m = 0.96f;   // Altura RELATIVA de la pelvis sobre la planta de los pies
     VG_SignedIndex m_pelvis_bone = -1;
     VG_SignedIndex m_chest_bone = -1;
     VG_SignedIndex m_head_bone = -1;
@@ -65,8 +71,8 @@ public:
 
     std::vector<VG_BoneRole> m_roles;
     std::vector<VG_Quat> m_rest_orientations;
-    std::vector<VG_Quat> m_target_orientations; // Pre-alocado: objetivos XPBD por hueso sin asignaciones en step()
-    std::vector<VG_Real> m_target_compliances;  // Compliance XPBD del motor angular por hueso
+    std::vector<VG_Quat> m_target_orientations; // Pre-alocado: objetivos XPBD por hueso
+    std::vector<VG_Real> m_target_compliances;  // < 0 indica saltar motor (ej. huesos Other o caído)
 
     void clear() {
         m_active = false;
@@ -77,6 +83,34 @@ public:
         m_pelvis_bone = m_chest_bone = m_head_bone = m_foot_l_bone = m_foot_r_bone = -1;
         m_balance_health = 1.0f;
         m_gait_phase_rad = 0.0f;
+        m_current_yaw_rad = m_facing_yaw_rad;
+        m_was_motor_active = false;
+        m_arms_are_tpose = false;
+        m_tpose_drop_sign_l = 1.0f;
+        m_tpose_drop_sign_r = -1.0f;
+        m_downed_timer_sec = 0.0f;
+    }
+
+    static bool isLeftBoneName(const std::string& lname) {
+        const auto endsWith = [&](const char* sfx) {
+            const std::size_t sl = std::char_traits<char>::length(sfx);
+            return lname.size() >= sl && lname.compare(lname.size() - sl, sl, sfx) == 0;
+        };
+        if (endsWith("_l") || endsWith(".l") || endsWith("-l")) return true;
+        if (lname.find("left") != std::string::npos) return true;
+        if (lname.find("_l_") != std::string::npos || lname.find(".l.") != std::string::npos) return true;
+        return false;
+    }
+
+    static bool isRightBoneName(const std::string& lname) {
+        const auto endsWith = [&](const char* sfx) {
+            const std::size_t sl = std::char_traits<char>::length(sfx);
+            return lname.size() >= sl && lname.compare(lname.size() - sl, sl, sfx) == 0;
+        };
+        if (endsWith("_r") || endsWith(".r") || endsWith("-r")) return true;
+        if (lname.find("right") != std::string::npos) return true;
+        if (lname.find("_r_") != std::string::npos || lname.find(".r.") != std::string::npos) return true;
+        return false;
     }
 
     bool init(const VG_RigidBodySystem& bodies, const VG_BiomechRigBinding& binding) {
@@ -87,25 +121,37 @@ public:
         m_roles.assign(n, VG_BoneRole::Other);
         m_rest_orientations.assign(n, VG_Quat(1.0f, 0.0f, 0.0f, 0.0f));
         m_target_orientations.assign(n, VG_Quat(1.0f, 0.0f, 0.0f, 0.0f));
-        m_target_compliances.assign(n, 0.004f);
+        m_target_compliances.assign(n, -1.0f);
+
+        VG_Real min_bottom_y = 1e30f;
+        VG_Real pelvis_world_y = 0.0f;
+        VG_Size tpose_arm_votes = 0;
 
         for (VG_Size i = 0; i < n; ++i) {
             const VG_Index rb = binding.m_bone_to_rigid[i];
             if (rb < bodies.size()) {
                 m_rest_orientations[i] = bodies.m_orientations[rb];
+                const glm::mat3 rot = glm::mat3_cast(bodies.m_orientations[rb]);
+                const VG_Vec3 he = bodies.m_half_extents[rb];
+                const VG_Real whe_y =
+                    std::abs(rot[0].y) * he.x +
+                    std::abs(rot[1].y) * he.y +
+                    std::abs(rot[2].y) * he.z;
+                min_bottom_y = std::min(min_bottom_y, bodies.m_positions[rb].y - whe_y);
             }
             const std::string lname = (i < binding.m_bone_names.size())
                 ? detail::toLowerCopy(binding.m_bone_names[i]) : "";
-            const bool is_l = (lname.find("_l") != std::string::npos);
-            const bool is_r = (lname.find("_r") != std::string::npos);
+            const bool is_l = isLeftBoneName(lname);
+            const bool is_r = isRightBoneName(lname);
 
-            if (lname.find("pelvis") != std::string::npos) {
+            if (lname.find("pelvis") != std::string::npos || lname.find("hips") != std::string::npos ||
+                (m_pelvis_bone < 0 && lname == "root")) {
                 m_roles[i] = VG_BoneRole::Pelvis;
                 m_pelvis_bone = static_cast<VG_SignedIndex>(i);
-                if (rb < bodies.size()) m_target_pelvis_y_m = bodies.m_positions[rb].y;
+                if (rb < bodies.size()) pelvis_world_y = bodies.m_positions[rb].y;
             } else if (lname.find("spine") != std::string::npos) {
                 m_roles[i] = VG_BoneRole::Spine;
-            } else if (lname.find("chest") != std::string::npos) {
+            } else if (lname.find("chest") != std::string::npos || lname.find("torso") != std::string::npos) {
                 m_roles[i] = VG_BoneRole::Chest;
                 m_chest_bone = static_cast<VG_SignedIndex>(i);
             } else if (lname.find("neck") != std::string::npos) {
@@ -113,20 +159,43 @@ public:
             } else if (lname.find("head") != std::string::npos) {
                 m_roles[i] = VG_BoneRole::Head;
                 m_head_bone = static_cast<VG_SignedIndex>(i);
-            } else if (lname.find("upperarm") != std::string::npos) {
+            } else if (lname.find("upperarm") != std::string::npos || lname.find("upper_arm") != std::string::npos) {
                 m_roles[i] = is_l ? VG_BoneRole::UpperArmL : (is_r ? VG_BoneRole::UpperArmR : VG_BoneRole::Other);
-            } else if (lname.find("forearm") != std::string::npos) {
+                if (rb < bodies.size()) {
+                    const VG_Vec3 arm_dir = bodies.m_orientations[rb] * VG_Vec3(0.0f, 1.0f, 0.0f);
+                    if (std::abs(arm_dir.y) < 0.5f) {
+                        ++tpose_arm_votes;
+                        if (std::abs(arm_dir.x) > 0.3f) {
+                            if (m_roles[i] == VG_BoneRole::UpperArmL) {
+                                m_tpose_drop_sign_l = (arm_dir.x < 0.0f) ? 1.0f : -1.0f;
+                            } else if (m_roles[i] == VG_BoneRole::UpperArmR) {
+                                m_tpose_drop_sign_r = (arm_dir.x < 0.0f) ? 1.0f : -1.0f;
+                            }
+                        }
+                    }
+                }
+            } else if (lname.find("forearm") != std::string::npos || lname.find("lowerarm") != std::string::npos || lname.find("lower_arm") != std::string::npos) {
                 m_roles[i] = is_l ? VG_BoneRole::ForearmL : (is_r ? VG_BoneRole::ForearmR : VG_BoneRole::Other);
             } else if (lname.find("hand") != std::string::npos) {
                 m_roles[i] = is_l ? VG_BoneRole::HandL : (is_r ? VG_BoneRole::HandR : VG_BoneRole::Other);
-            } else if (lname.find("thigh") != std::string::npos) {
+            } else if (lname.find("thigh") != std::string::npos || lname.find("upperleg") != std::string::npos || lname.find("upper_leg") != std::string::npos) {
                 m_roles[i] = is_l ? VG_BoneRole::ThighL : (is_r ? VG_BoneRole::ThighR : VG_BoneRole::Other);
-            } else if (lname.find("shin") != std::string::npos) {
+            } else if (lname.find("shin") != std::string::npos || lname.find("lowerleg") != std::string::npos || lname.find("lower_leg") != std::string::npos || lname.find("calf") != std::string::npos) {
                 m_roles[i] = is_l ? VG_BoneRole::ShinL : (is_r ? VG_BoneRole::ShinR : VG_BoneRole::Other);
             } else if (lname.find("foot") != std::string::npos) {
                 if (is_l) { m_roles[i] = VG_BoneRole::FootL; m_foot_l_bone = static_cast<VG_SignedIndex>(i); }
                 else if (is_r) { m_roles[i] = VG_BoneRole::FootR; m_foot_r_bone = static_cast<VG_SignedIndex>(i); }
             }
+        }
+
+        // Inicializar objetivos en la pose de reposo real (no en identidad)
+        m_target_orientations = m_rest_orientations;
+        m_arms_are_tpose = (tpose_arm_votes > 0);
+        m_current_yaw_rad = m_facing_yaw_rad;
+
+        // Altura de la pelvis RELATIVA a la parte inferior más baja del cuerpo (evita levitación con spawn offset o plataformas BVH)
+        if (m_pelvis_bone >= 0 && min_bottom_y < 1e20f) {
+            m_target_pelvis_y_m = std::clamp(pelvis_world_y - min_bottom_y, 0.35f, 2.2f);
         }
 
         m_balance_health = 1.0f;
@@ -143,6 +212,10 @@ public:
         VG_Real& out_knee_bend,
         VG_Real& out_ankle_pitch
     ) {
+        if (!std::isfinite(u_in)) {
+            out_hip_flex = out_knee_bend = out_ankle_pitch = 0.0f;
+            return;
+        }
         VG_Real u = std::fmod(u_in, 1.0f);
         if (u < 0.0f) u += 1.0f;
 
@@ -153,7 +226,7 @@ public:
             {0.30f,  0.00f, 0.08f, -0.04f}, // Mid-stance (vertical bajo la pelvis)
             {0.50f, -0.32f, 0.16f,  0.16f}, // Terminal stance (extensión atrás)
             {0.62f, -0.22f, 0.65f,  0.30f}, // Toe-off (impulso plantar del gemelo)
-            {0.78f,  0.28f, 1.15f, -0.24f}, // Mid-swing (66 deg flexión de rodilla -> pie 14 cm sobre el suelo!)
+            {0.78f,  0.28f, 1.15f, -0.24f}, // Mid-swing (66 deg flexión de rodilla -> pie 14+ cm sobre el suelo)
             {0.92f,  0.46f, 0.22f, -0.16f}, // Terminal swing (extensión preparando apoyo de talón)
             {1.00f,  0.42f, 0.08f, -0.14f}  // Cierre cíclico
         };
@@ -181,16 +254,36 @@ public:
         const VG_BiomechRigBinding& binding,
         VG_Real ground_y_m,
         const VG_TriangleBvh* static_bvh,
-        VG_Real h_sec
+        VG_Real h_sec,
+        const VG_Vec3& gravity = VG_Vec3(0.0f, -9.81f, 0.0f)
     ) {
-        if (!m_active || !binding.m_active || m_behavior == VG_RagdollBehavior::Passive || m_motor_strength <= 0.001f) {
+        if (!m_active || !binding.m_active) {
             return;
         }
-        const VG_Size n = std::min(binding.m_bone_to_rigid.size(), m_roles.size());
-        if (n == 0 || m_pelvis_bone < 0) return;
+        const bool motor_on = (m_behavior != VG_RagdollBehavior::Passive) && (m_motor_strength > 0.001f);
+        if (!motor_on) {
+            if (m_was_motor_active) {
+                biomech.relaxAllMuscles();
+                m_was_motor_active = false;
+            }
+            return;
+        }
+        m_was_motor_active = true;
+
+        const VG_Size n = std::min({
+            binding.m_bone_to_rigid.size(),
+            m_roles.size(),
+            m_rest_orientations.size(),
+            m_target_orientations.size(),
+            m_target_compliances.size()
+        });
+        if (n == 0 || m_pelvis_bone < 0 || static_cast<VG_Size>(m_pelvis_bone) >= n) return;
 
         const VG_Index pelvis_rb = binding.m_bone_to_rigid[static_cast<VG_Size>(m_pelvis_bone)];
         if (pelvis_rb >= bodies.size()) return;
+
+        const VG_Real safe_h = std::max(h_sec, 1e-5f);
+        const VG_Real g_mag = std::isfinite(gravity.y) ? std::max(0.0f, -gravity.y) : 9.81f;
 
         // Despertar los huesos del personaje cuando el controlador activo está en marcha
         for (VG_Size i = 0; i < n; ++i) {
@@ -200,49 +293,85 @@ public:
             }
         }
 
-        // 1. Medir altura real del suelo bajo la pelvis (suelo plano o nivel BVH)
+        // 1. Medir altura y normal real del suelo bajo la pelvis (suelo plano o nivel BVH con pendientes)
         VG_Real floor_y = ground_y_m;
+        VG_Vec3 floor_normal(0.0f, 1.0f, 0.0f);
         const VG_Vec3 pelvis_pos = bodies.m_positions[pelvis_rb];
         if (static_bvh != nullptr && !static_bvh->empty()) {
             VG_RaycastHit hit{};
             if (static_bvh->raycast(pelvis_pos + VG_Vec3(0.0f, 0.25f, 0.0f), VG_Vec3(0.0f, -1.0f, 0.0f), 3.0f, hit)) {
-                floor_y = std::max(floor_y, hit.m_point.y);
+                if (hit.m_point.y >= floor_y) {
+                    floor_y = hit.m_point.y;
+                    if (hit.m_normal.y > 0.35f) {
+                        floor_normal = hit.m_normal;
+                    }
+                }
             }
         }
+
+        // Suavizar giro yaw hacia m_facing_yaw_rad (evita retorcer rodillas en giros bruscos 0 -> 180 deg)
+        const VG_Real yaw_err = std::remainder(m_facing_yaw_rad - m_current_yaw_rad, 6.28318530718f);
+        const VG_Real max_yaw_step = 3.2f * safe_h;
+        m_current_yaw_rad += std::clamp(yaw_err, -max_yaw_step, max_yaw_step);
+
+        const VG_Vec3 fwd_dir(std::sin(m_current_yaw_rad), 0.0f, std::cos(m_current_yaw_rad));
+        const VG_Vec3 right_dir(std::cos(m_current_yaw_rad), 0.0f, -std::sin(m_current_yaw_rad));
+        VG_Vec3 fwd_slope = fwd_dir - glm::dot(fwd_dir, floor_normal) * floor_normal;
+        fwd_slope = detail::safeNormalizeVec(fwd_slope, fwd_dir);
+        const VG_Real uphill_grade = std::max(0.0f, fwd_slope.y);
 
         // 2. Evaluar verticalidad del tronco y salud del equilibrio (estilo Euphoria)
         const VG_Vec3 pelvis_up = bodies.m_orientations[pelvis_rb] * VG_Vec3(0.0f, 1.0f, 0.0f);
         VG_Real chest_up_y = pelvis_up.y;
-        VG_Real chest_speed_xz = 0.0f;
+        VG_Vec3 chest_vel_xz(0.0f);
         if (m_chest_bone >= 0 && static_cast<VG_Size>(m_chest_bone) < n) {
             const VG_Index chest_rb = binding.m_bone_to_rigid[static_cast<VG_Size>(m_chest_bone)];
             if (chest_rb < bodies.size()) {
                 chest_up_y = (bodies.m_orientations[chest_rb] * VG_Vec3(0.0f, 1.0f, 0.0f)).y;
                 const VG_Vec3 cv = bodies.m_linear_velocities[chest_rb];
-                chest_speed_xz = std::hypot(cv.x, cv.z);
+                chest_vel_xz = VG_Vec3(cv.x, 0.0f, cv.z);
             }
         }
         const VG_Real upright = std::clamp(0.5f * (pelvis_up.y + chest_up_y), -1.0f, 1.0f);
         const VG_Real rel_pelvis_y = pelvis_pos.y - floor_y;
+        const VG_Real pelvis_spd = glm::length(bodies.m_linear_velocities[pelvis_rb]);
+
+        const bool want_walk = (m_behavior == VG_RagdollBehavior::WalkCycle) && (std::abs(m_walk_speed_mps) >= 0.05f);
+        const VG_Real intended_speed = want_walk ? std::clamp(m_walk_speed_mps, -2.4f, 2.4f) : 0.0f;
+        const VG_Vec3 excess_vel_xz = chest_vel_xz - fwd_dir * (intended_speed * m_balance_health);
+        const VG_Real shock_speed = glm::length(excess_vel_xz);
 
         if (m_behavior == VG_RagdollBehavior::ImpactBrace) {
-            m_balance_health = std::max(0.0f, m_balance_health - 2.5f * h_sec);
+            m_balance_health = std::max(0.0f, m_balance_health - 2.5f * safe_h);
+            m_downed_timer_sec = 0.0f;
         } else {
-            // Un golpe fuerte (> 3.2 m/s) o inclinación excesiva (> 50 deg) degrada el equilibrio a reflejo de caída
-            if (upright < 0.58f || rel_pelvis_y < m_target_pelvis_y_m * 0.52f) {
-                m_balance_health = std::max(0.0f, m_balance_health - 2.2f * h_sec);
-            } else if (chest_speed_xz > 3.2f) {
-                m_balance_health = std::max(0.15f, m_balance_health - 1.6f * h_sec);
-            } else if (m_auto_recover && upright > 0.72f) {
-                m_balance_health = std::min(1.0f, m_balance_health + 0.65f * h_sec);
+            if (shock_speed > 3.2f) {
+                m_balance_health = std::max(0.10f, m_balance_health - 1.8f * safe_h);
+                m_downed_timer_sec = 0.0f;
+            } else if (upright < 0.58f || rel_pelvis_y < m_target_pelvis_y_m * 0.52f) {
+                if (m_auto_recover && m_balance_health < 0.42f && pelvis_spd < 0.35f) {
+                    m_downed_timer_sec += safe_h;
+                    if (m_downed_timer_sec > 1.0f) {
+                        m_balance_health = std::min(1.0f, m_balance_health + 0.80f * safe_h);
+                    }
+                } else {
+                    m_balance_health = std::max(0.0f, m_balance_health - 2.2f * safe_h);
+                    m_downed_timer_sec = 0.0f;
+                }
+            } else if (m_auto_recover && upright > 0.70f) {
+                m_balance_health = std::min(1.0f, m_balance_health + 0.65f * safe_h);
+                m_downed_timer_sec = 0.0f;
             }
         }
 
-        // 3. Avanzar fase de marcha o respiración (cadencia humana realista ~0.95 ciclos/s a 1.25 m/s)
-        const bool walking = (m_behavior == VG_RagdollBehavior::WalkCycle) && (m_balance_health > 0.35f);
-        const VG_Real phase_rate = walking ? (4.8f * std::clamp(m_walk_speed_mps, 0.35f, 2.4f)) : 1.75f;
-        m_gait_phase_rad += phase_rate * h_sec;
+        // 3. Avanzar fase de marcha o respiración (soporta velocidad negativa y 0)
+        const bool walking = want_walk && (m_balance_health > 0.35f);
+        const VG_Real walk_sign = (intended_speed < 0.0f) ? -1.0f : 1.0f;
+        const VG_Real walk_mag = std::abs(intended_speed);
+        const VG_Real phase_rate = walking ? (4.8f * std::max(0.35f, walk_mag) * walk_sign) : 1.75f;
+        m_gait_phase_rad += phase_rate * safe_h;
         if (m_gait_phase_rad > 62.831853f) m_gait_phase_rad -= 62.831853f;
+        if (m_gait_phase_rad < -62.831853f) m_gait_phase_rad += 62.831853f;
 
         const VG_Real u_left = std::fmod(m_gait_phase_rad / 6.2831853f, 1.0f);
         const VG_Real u_right = std::fmod(u_left + 0.5f, 1.0f);
@@ -251,6 +380,13 @@ public:
         if (walking) {
             evalHumanLegGait(u_left, hip_l, knee_l, ankle_l);
             evalHumanLegGait(u_right, hip_r, knee_r, ankle_r);
+            const VG_Real stride_scale = std::clamp(walk_mag / 1.25f, 0.35f, 1.25f);
+            hip_l *= stride_scale;
+            hip_r *= stride_scale;
+            // Elevación extra de rodilla en pendientes ascendentes
+            const VG_Real slope_lift = uphill_grade * 0.65f;
+            knee_l = std::min(1.65f, knee_l + slope_lift);
+            knee_r = std::min(1.65f, knee_r + slope_lift);
         }
 
         const VG_Real s_gait = std::sin(m_gait_phase_rad);
@@ -258,57 +394,73 @@ public:
         const VG_Real breath = std::sin(m_gait_phase_rad) * 0.030f;
         const bool bracing = (m_behavior == VG_RagdollBehavior::ImpactBrace) || (m_balance_health < 0.42f);
 
-        // 4. Soporte vertical/horizontal realista transmitido por las piernas cuando hay apoyo en suelo
+        // 4. Comprobar apoyo real de los pies (1 pie, 2 pies o fallback altura pelvis)
         VG_Vec3 support_xz(pelvis_pos.x, 0.0f, pelvis_pos.z);
         bool feet_near_ground = (rel_pelvis_y < m_target_pelvis_y_m + 0.35f);
-        if (m_foot_l_bone >= 0 && m_foot_r_bone >= 0) {
+        const bool has_fl = (m_foot_l_bone >= 0 && static_cast<VG_Size>(m_foot_l_bone) < n && binding.m_bone_to_rigid[static_cast<VG_Size>(m_foot_l_bone)] < bodies.size());
+        const bool has_fr = (m_foot_r_bone >= 0 && static_cast<VG_Size>(m_foot_r_bone) < n && binding.m_bone_to_rigid[static_cast<VG_Size>(m_foot_r_bone)] < bodies.size());
+        auto footGroundClearance = [&](VG_Index frb) -> VG_Real {
+            const VG_Vec3 fp = bodies.m_positions[frb];
+            VG_Real fy = ground_y_m;
+            if (static_bvh != nullptr && !static_bvh->empty()) {
+                VG_RaycastHit hit{};
+                if (static_bvh->raycast(fp + VG_Vec3(0.0f, 0.35f, 0.0f), VG_Vec3(0.0f, -1.0f, 0.0f), 1.5f, hit)) {
+                    fy = std::max(fy, hit.m_point.y);
+                }
+            }
+            return fp.y - fy;
+        };
+        if (has_fl && has_fr) {
             const VG_Index fl = binding.m_bone_to_rigid[static_cast<VG_Size>(m_foot_l_bone)];
             const VG_Index fr = binding.m_bone_to_rigid[static_cast<VG_Size>(m_foot_r_bone)];
-            if (fl < bodies.size() && fr < bodies.size()) {
-                const VG_Real min_foot_y = std::min(bodies.m_positions[fl].y, bodies.m_positions[fr].y);
-                feet_near_ground = (min_foot_y <= floor_y + 0.30f);
-                support_xz = 0.5f * (bodies.m_positions[fl] + bodies.m_positions[fr]);
-            }
+            feet_near_ground = (std::min(footGroundClearance(fl), footGroundClearance(fr)) <= 0.30f);
+            support_xz = 0.5f * (bodies.m_positions[fl] + bodies.m_positions[fr]);
+        } else if (has_fl || has_fr) {
+            const VG_Index fb = binding.m_bone_to_rigid[static_cast<VG_Size>(has_fl ? m_foot_l_bone : m_foot_r_bone)];
+            feet_near_ground = (footGroundClearance(fb) <= 0.30f);
+            support_xz = bodies.m_positions[fb];
         }
-
-        const VG_Vec3 fwd_dir(std::sin(m_facing_yaw_rad), 0.0f, std::cos(m_facing_yaw_rad));
-        const VG_Vec3 right_dir(std::cos(m_facing_yaw_rad), 0.0f, -std::sin(m_facing_yaw_rad));
 
         if (!bracing && feet_near_ground && m_balance_health > 0.20f) {
             const VG_Real eff_str = m_motor_strength * m_balance_health;
-            // Péndulo invertido real: más alto en mid-stance (u=0.25, 0.75) y más bajo en doble apoyo (u=0, 0.5)
+            const VG_Real anti_g_scale = std::clamp(eff_str, 0.0f, 1.0f);
+            // Péndulo invertido real: más alto en mid-stance y más bajo en doble apoyo
             const VG_Real walk_bob = 0.015f - 0.024f * std::cos(2.0f * m_gait_phase_rad);
-            const VG_Real bob = walking ? walk_bob : (0.006f * std::sin(m_gait_phase_rad));
+            const VG_Real bob = walking ? walk_bob : (0.006f * s_gait);
             const VG_Real desired_y = floor_y + m_target_pelvis_y_m + bob;
             const VG_Real err_y = desired_y - pelvis_pos.y;
             const VG_Real vy = bodies.m_linear_velocities[pelvis_rb].y;
 
-            const VG_Real ay_pelvis = std::clamp(9.81f * 2.2f + (195.0f * err_y - 25.0f * vy) * eff_str, -25.0f, 55.0f);
-            bodies.m_linear_velocities[pelvis_rb].y += ay_pelvis * h_sec;
+            const VG_Real ay_pelvis = std::clamp(
+                g_mag * 2.2f * anti_g_scale + (195.0f * err_y - 25.0f * vy) * eff_str,
+                -25.0f, 55.0f
+            );
+            bodies.m_linear_velocities[pelvis_rb].y += ay_pelvis * safe_h;
 
             if (walking) {
                 const VG_Vec3 cur_v = bodies.m_linear_velocities[pelvis_rb];
-                const VG_Real cur_fwd = glm::dot(cur_v, fwd_dir);
+                const VG_Real cur_fwd = glm::dot(cur_v, fwd_slope);
                 const VG_Real cur_lat = glm::dot(cur_v, right_dir);
-                const VG_Real target_fwd = m_walk_speed_mps * eff_str;
-                // Suave transferencia lateral de peso hacia la pierna de apoyo
-                const VG_Real target_lat = -0.07f * s_gait * eff_str;
-                const VG_Vec3 acc_xz =
-                    fwd_dir * std::clamp((target_fwd - cur_fwd) * 26.0f, -28.0f, 28.0f) +
+                // Velocidad objetivo independiente de motor_strength (no se duplica a strength=2.0)
+                const VG_Real target_fwd = intended_speed * std::clamp(m_balance_health, 0.0f, 1.0f);
+                // Transferencia lateral de peso en fase exacta (-cos alcanza máximo sobre el pie de apoyo en mid-stance)
+                const VG_Real target_lat = -0.06f * c_gait * std::clamp(m_balance_health, 0.0f, 1.0f);
+                const VG_Real gain_fwd = 26.0f * std::clamp(m_motor_strength, 0.1f, 2.0f);
+                const VG_Vec3 acc =
+                    fwd_slope * std::clamp((target_fwd - cur_fwd) * gain_fwd, -28.0f, 28.0f) +
                     right_dir * std::clamp((target_lat - cur_lat) * 14.0f, -16.0f, 16.0f);
-                bodies.m_linear_velocities[pelvis_rb].x += acc_xz.x * h_sec;
-                bodies.m_linear_velocities[pelvis_rb].z += acc_xz.z * h_sec;
+                bodies.m_linear_velocities[pelvis_rb] += acc * safe_h;
             } else {
                 const VG_Vec3 err_xz(support_xz.x - pelvis_pos.x, 0.0f, support_xz.z - pelvis_pos.z);
                 const VG_Vec3 vel_xz(bodies.m_linear_velocities[pelvis_rb].x, 0.0f, bodies.m_linear_velocities[pelvis_rb].z);
                 VG_Vec3 acc_xz = (err_xz * 26.0f - vel_xz * 9.0f) * eff_str;
                 const VG_Real alen = glm::length(acc_xz);
                 if (alen > 16.0f) acc_xz *= (16.0f / alen);
-                bodies.m_linear_velocities[pelvis_rb].x += acc_xz.x * h_sec;
-                bodies.m_linear_velocities[pelvis_rb].z += acc_xz.z * h_sec;
+                bodies.m_linear_velocities[pelvis_rb].x += acc_xz.x * safe_h;
+                bodies.m_linear_velocities[pelvis_rb].z += acc_xz.z * safe_h;
             }
 
-            // Soporte postural en columna, pecho y cabeza alineados sobre la pelvis
+            // Soporte postural en columna, pecho y cabeza (capado a <= 1.15G real)
             for (VG_Size i = 0; i < n; ++i) {
                 const VG_BoneRole role = m_roles[i];
                 if (role != VG_BoneRole::Spine && role != VG_BoneRole::Chest &&
@@ -319,7 +471,7 @@ public:
                 if (rb >= bodies.size() || bodies.m_inv_masses[rb] <= 0.0f) continue;
 
                 const VG_Real anti_g = (role == VG_BoneRole::Chest) ? 1.15f : 0.95f;
-                bodies.m_linear_velocities[rb].y += (9.81f * anti_g * eff_str) * h_sec;
+                bodies.m_linear_velocities[rb].y += (g_mag * anti_g * anti_g_scale) * safe_h;
 
                 const VG_Vec3 c_err(pelvis_pos.x - bodies.m_positions[rb].x, 0.0f, pelvis_pos.z - bodies.m_positions[rb].z);
                 const VG_Vec3 rel_v(
@@ -330,132 +482,164 @@ public:
                 VG_Vec3 c_acc = (c_err * 38.0f - rel_v * 8.5f) * eff_str;
                 const VG_Real clen = glm::length(c_acc);
                 if (clen > 22.0f) c_acc *= (22.0f / clen);
-                bodies.m_linear_velocities[rb].x += c_acc.x * h_sec;
-                bodies.m_linear_velocities[rb].z += c_acc.z * h_sec;
+                bodies.m_linear_velocities[rb].x += c_acc.x * safe_h;
+                bodies.m_linear_velocities[rb].z += c_acc.z * safe_h;
             }
         }
 
-        // 5. Calcular objetivos angulares por hueso y aplicar motores XPBD (sin retraso por arrastre de cadera!)
-        const VG_Quat q_yaw = glm::angleAxis(m_facing_yaw_rad, VG_Vec3(0.0f, 1.0f, 0.0f));
+        // 5. Calcular objetivos angulares por hueso y compliances XPBD
+        const VG_Quat q_yaw = glm::angleAxis(m_current_yaw_rad, VG_Vec3(0.0f, 1.0f, 0.0f));
+        const VG_Quat q_pelvis_rel = bodies.m_orientations[pelvis_rb] * glm::conjugate(m_rest_orientations[static_cast<VG_Size>(m_pelvis_bone)]);
         const VG_Vec3 ax_x(1.0f, 0.0f, 0.0f);
         const VG_Vec3 ax_y(0.0f, 1.0f, 0.0f);
         const VG_Vec3 ax_z(0.0f, 0.0f, 1.0f);
 
-        // Oscilación natural de brazos (en contrafase exacta con las piernas!)
         const VG_Real arm_l_fwd = 0.04f - 0.36f * c_gait;
         const VG_Real arm_r_fwd = 0.04f + 0.36f * c_gait;
 
-        const VG_Real strength_scale = std::max(0.05f, m_motor_strength * (bracing ? 0.75f : (0.25f + 0.75f * m_balance_health)));
+        // Cuando se desploma (bracing con balance bajo), relajar fuerza mundial para no girar como giroscopio en el suelo
+        const VG_Real fall_fade = std::clamp(m_balance_health / 0.45f, 0.0f, 1.0f);
+        const VG_Real airborne_fade = feet_near_ground ? 1.0f : 0.25f;
+        const VG_Real strength_scale = std::max(0.05f, m_motor_strength * (bracing ? (0.15f + 0.50f * fall_fade) : (0.25f + 0.75f * m_balance_health)) * airborne_fade);
+
+        const VG_Real shin_l_pitch = walking ? (-hip_l + knee_l) : (bracing ? 0.85f : 0.0f);
+        const VG_Real shin_r_pitch = walking ? (-hip_r + knee_r) : (bracing ? 0.85f : 0.0f);
+        const VG_Real forearm_l_pitch = bracing ? -1.65f : (walking ? -(arm_l_fwd + 0.24f + 0.36f * std::max(0.0f, arm_l_fwd / 0.40f)) : -0.16f);
+        const VG_Real forearm_r_pitch = bracing ? -1.65f : (walking ? -(arm_r_fwd + 0.24f + 0.36f * std::max(0.0f, arm_r_fwd / 0.40f)) : -0.16f);
+
+        // Para rigs T-pose (humanoid_rig.glb), bajar los brazos hacia una A-pose natural (~70 deg) antes de oscilar
+        const VG_Quat q_tpose_drop_l = m_arms_are_tpose ? glm::angleAxis(m_tpose_drop_sign_l * 1.22f, ax_z) : VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
+        const VG_Quat q_tpose_drop_r = m_arms_are_tpose ? glm::angleAxis(m_tpose_drop_sign_r * 1.22f, ax_z) : VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
 
         for (VG_Size i = 0; i < n; ++i) {
             const VG_Index rb = binding.m_bone_to_rigid[i];
-            if (rb >= bodies.size() || bodies.m_inv_masses[rb] <= 0.0f) continue;
+            if (rb >= bodies.size() || bodies.m_inv_masses[rb] <= 0.0f) {
+                m_target_compliances[i] = -1.0f;
+                continue;
+            }
 
             VG_Quat q_anim(1.0f, 0.0f, 0.0f, 0.0f);
-            VG_Real base_comp = 0.00045f; // Compliance XPBD del motor (menor = más firme y fiel a la marcha)
+            VG_Real base_comp = -1.0f; // -1 = sin motor (ej. VG_BoneRole::Other)
+            bool use_pelvis_frame = bracing;
 
             switch (m_roles[i]) {
                 case VG_BoneRole::Pelvis:
-                    base_comp = bracing ? 0.0040f : 0.00018f;
+                    base_comp = bracing ? -1.0f : 0.00018f;
+                    use_pelvis_frame = false;
                     if (walking) q_anim = glm::angleAxis(0.09f * c_gait, ax_y) * glm::angleAxis(0.03f * s_gait, ax_z);
                     break;
                 case VG_BoneRole::Spine:
-                    base_comp = bracing ? 0.0018f : 0.00022f;
+                    base_comp = bracing ? 0.0032f : 0.00022f;
                     if (bracing) q_anim = glm::angleAxis(0.32f, ax_x);
                     else if (walking) q_anim = glm::angleAxis(-0.06f * c_gait, ax_y) * glm::angleAxis(0.05f, ax_x);
                     break;
                 case VG_BoneRole::Chest:
-                    base_comp = bracing ? 0.0016f : 0.00020f;
+                    base_comp = bracing ? 0.0028f : 0.00020f;
                     if (bracing) q_anim = glm::angleAxis(0.36f, ax_x);
                     else if (walking) q_anim = glm::angleAxis(-0.11f * c_gait, ax_y) * glm::angleAxis(0.04f, ax_x);
                     else q_anim = glm::angleAxis(breath, ax_x);
                     break;
                 case VG_BoneRole::Neck:
                 case VG_BoneRole::Head:
-                    base_comp = 0.00035f;
-                    if (bracing) q_anim = glm::angleAxis(0.45f, ax_x);
+                    base_comp = (bracing && m_balance_health < 0.20f) ? -1.0f : (bracing ? 0.0024f : 0.00035f);
+                    if (bracing) q_anim = glm::angleAxis(0.42f, ax_x);
                     else if (walking) q_anim = glm::angleAxis(0.03f * c_gait, ax_y);
                     else q_anim = glm::angleAxis(-breath * 0.5f, ax_x);
                     break;
                 case VG_BoneRole::UpperArmL:
-                    base_comp = 0.00055f;
-                    if (bracing) q_anim = glm::angleAxis(-1.05f, ax_x) * glm::angleAxis(0.35f, ax_z);
-                    else if (walking) q_anim = glm::angleAxis(-arm_l_fwd, ax_x) * glm::angleAxis(0.06f, ax_z);
-                    else q_anim = glm::angleAxis(0.04f, ax_z);
+                    base_comp = bracing ? 0.0022f : 0.00055f;
+                    if (bracing) q_anim = glm::angleAxis(-1.05f, ax_x) * glm::angleAxis(0.35f, ax_z) * q_tpose_drop_l;
+                    else if (walking) q_anim = glm::angleAxis(-arm_l_fwd, ax_x) * glm::angleAxis(0.06f, ax_z) * q_tpose_drop_l;
+                    else q_anim = glm::angleAxis(0.04f, ax_z) * q_tpose_drop_l;
                     break;
                 case VG_BoneRole::UpperArmR:
-                    base_comp = 0.00055f;
-                    if (bracing) q_anim = glm::angleAxis(-1.05f, ax_x) * glm::angleAxis(-0.35f, ax_z);
-                    else if (walking) q_anim = glm::angleAxis(-arm_r_fwd, ax_x) * glm::angleAxis(-0.06f, ax_z);
-                    else q_anim = glm::angleAxis(-0.04f, ax_z);
+                    base_comp = bracing ? 0.0022f : 0.00055f;
+                    if (bracing) q_anim = glm::angleAxis(-1.05f, ax_x) * glm::angleAxis(-0.35f, ax_z) * q_tpose_drop_r;
+                    else if (walking) q_anim = glm::angleAxis(-arm_r_fwd, ax_x) * glm::angleAxis(-0.06f, ax_z) * q_tpose_drop_r;
+                    else q_anim = glm::angleAxis(-0.04f, ax_z) * q_tpose_drop_r;
                     break;
                 case VG_BoneRole::ForearmL:
-                    base_comp = 0.00060f;
-                    if (bracing) q_anim = glm::angleAxis(-1.65f, ax_x) * glm::angleAxis(0.35f, ax_z);
-                    else if (walking) {
-                        const VG_Real elbow_flex = 0.24f + 0.36f * std::max(0.0f, arm_l_fwd / 0.40f);
-                        q_anim = glm::angleAxis(-(arm_l_fwd + elbow_flex), ax_x) * glm::angleAxis(0.06f, ax_z);
-                    } else q_anim = glm::angleAxis(-0.16f, ax_x);
+                    base_comp = bracing ? 0.0024f : 0.00060f;
+                    if (bracing) q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * glm::angleAxis(0.35f, ax_z) * q_tpose_drop_l;
+                    else if (walking) q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * glm::angleAxis(0.06f, ax_z) * q_tpose_drop_l;
+                    else q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * q_tpose_drop_l;
                     break;
                 case VG_BoneRole::ForearmR:
-                    base_comp = 0.00060f;
-                    if (bracing) q_anim = glm::angleAxis(-1.65f, ax_x) * glm::angleAxis(-0.35f, ax_z);
-                    else if (walking) {
-                        const VG_Real elbow_flex = 0.24f + 0.36f * std::max(0.0f, arm_r_fwd / 0.40f);
-                        q_anim = glm::angleAxis(-(arm_r_fwd + elbow_flex), ax_x) * glm::angleAxis(-0.06f, ax_z);
-                    } else q_anim = glm::angleAxis(-0.16f, ax_x);
+                    base_comp = bracing ? 0.0024f : 0.00060f;
+                    if (bracing) q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * glm::angleAxis(-0.35f, ax_z) * q_tpose_drop_r;
+                    else if (walking) q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * glm::angleAxis(-0.06f, ax_z) * q_tpose_drop_r;
+                    else q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * q_tpose_drop_r;
+                    break;
+                case VG_BoneRole::HandL:
+                    base_comp = 0.0020f;
+                    q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * glm::angleAxis(bracing ? 0.35f : 0.06f, ax_z) * q_tpose_drop_l;
+                    break;
+                case VG_BoneRole::HandR:
+                    base_comp = 0.0020f;
+                    q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * glm::angleAxis(bracing ? -0.35f : -0.06f, ax_z) * q_tpose_drop_r;
                     break;
                 case VG_BoneRole::ThighL:
-                    base_comp = bracing ? 0.0025f : 0.00018f;
+                    base_comp = bracing ? 0.0030f : 0.00018f;
                     if (bracing) q_anim = glm::angleAxis(-0.55f, ax_x);
                     else if (walking) q_anim = glm::angleAxis(-hip_l, ax_x);
                     break;
                 case VG_BoneRole::ThighR:
-                    base_comp = bracing ? 0.0025f : 0.00018f;
+                    base_comp = bracing ? 0.0030f : 0.00018f;
                     if (bracing) q_anim = glm::angleAxis(-0.55f, ax_x);
                     else if (walking) q_anim = glm::angleAxis(-hip_r, ax_x);
                     break;
                 case VG_BoneRole::ShinL:
-                    base_comp = bracing ? 0.0025f : 0.00022f;
-                    if (bracing) q_anim = glm::angleAxis(0.85f, ax_x);
-                    else if (walking) q_anim = glm::angleAxis(-hip_l + knee_l, ax_x);
+                    base_comp = bracing ? 0.0030f : 0.00022f;
+                    if (bracing || walking) q_anim = glm::angleAxis(shin_l_pitch, ax_x);
                     break;
                 case VG_BoneRole::ShinR:
-                    base_comp = bracing ? 0.0025f : 0.00022f;
-                    if (bracing) q_anim = glm::angleAxis(0.85f, ax_x);
-                    else if (walking) q_anim = glm::angleAxis(-hip_r + knee_r, ax_x);
+                    base_comp = bracing ? 0.0030f : 0.00022f;
+                    if (bracing || walking) q_anim = glm::angleAxis(shin_r_pitch, ax_x);
                     break;
-                case VG_BoneRole::FootL:
-                    base_comp = bracing ? 0.0035f : 0.00050f;
-                    if (walking) q_anim = glm::angleAxis(ankle_l, ax_x);
+                case VG_BoneRole::FootL: {
+                    base_comp = bracing ? 0.0040f : 0.00050f;
+                    // Acotar ángulo relativo respecto a la tibia dentro del rango anatómico del tobillo [-0.50, +0.70]
+                    const VG_Real rel_ankle = std::clamp(ankle_l - shin_l_pitch, -0.50f, 0.70f);
+                    if (walking) q_anim = glm::angleAxis(shin_l_pitch + rel_ankle, ax_x);
+                    else if (bracing) q_anim = glm::angleAxis(shin_l_pitch - 0.35f, ax_x);
                     break;
-                case VG_BoneRole::FootR:
-                    base_comp = bracing ? 0.0035f : 0.00050f;
-                    if (walking) q_anim = glm::angleAxis(ankle_r, ax_x);
+                }
+                case VG_BoneRole::FootR: {
+                    base_comp = bracing ? 0.0040f : 0.00050f;
+                    const VG_Real rel_ankle = std::clamp(ankle_r - shin_r_pitch, -0.50f, 0.70f);
+                    if (walking) q_anim = glm::angleAxis(shin_r_pitch + rel_ankle, ax_x);
+                    else if (bracing) q_anim = glm::angleAxis(shin_r_pitch - 0.35f, ax_x);
                     break;
+                }
                 default:
-                    base_comp = 0.0012f;
+                    base_comp = -1.0f;
                     break;
             }
 
-            m_target_orientations[i] = glm::normalize(q_yaw * q_anim * m_rest_orientations[i]);
+            if (base_comp < 0.0f) {
+                m_target_compliances[i] = -1.0f;
+                continue;
+            }
+
+            const VG_Quat q_frame = use_pelvis_frame ? q_pelvis_rel : q_yaw;
+            m_target_orientations[i] = detail::vg_safeNormalizeQuat(q_frame * q_anim * m_rest_orientations[i]);
             m_target_compliances[i] = base_comp / strength_scale;
 
-            // Acompañar la velocidad lineal de las extremidades oscilantes con la velocidad base de la pelvis
-            // para que la cadera no las arrastre hacia atrás durante el avance.
-            if (walking && !bracing && (m_roles[i] == VG_BoneRole::ThighL || m_roles[i] == VG_BoneRole::ThighR ||
-                                        m_roles[i] == VG_BoneRole::UpperArmL || m_roles[i] == VG_BoneRole::UpperArmR)) {
-                const VG_Real v_pelvis_fwd = glm::dot(bodies.m_linear_velocities[pelvis_rb], fwd_dir);
-                const VG_Real v_bone_fwd = glm::dot(bodies.m_linear_velocities[rb], fwd_dir);
+            // Acompañar la velocidad lineal de las extremidades oscilantes solo con apoyo en suelo
+            if (walking && !bracing && feet_near_ground &&
+                (m_roles[i] == VG_BoneRole::ThighL || m_roles[i] == VG_BoneRole::ThighR ||
+                 m_roles[i] == VG_BoneRole::UpperArmL || m_roles[i] == VG_BoneRole::UpperArmR)) {
+                const VG_Real v_pelvis_fwd = glm::dot(bodies.m_linear_velocities[pelvis_rb], fwd_slope);
+                const VG_Real v_bone_fwd = glm::dot(bodies.m_linear_velocities[rb], fwd_slope);
                 const VG_Real dv = std::clamp((v_pelvis_fwd - v_bone_fwd) * 8.0f, -12.0f, 12.0f);
-                bodies.m_linear_velocities[rb].x += fwd_dir.x * dv * h_sec;
-                bodies.m_linear_velocities[rb].z += fwd_dir.z * dv * h_sec;
+                bodies.m_linear_velocities[rb] += fwd_slope * (dv * safe_h);
             }
         }
 
-        // 6. Sincronizar tono muscular suave (asistivo y visual, sin bloquear los motores XPBD de la marcha)
+        // 6. Sincronizar tono muscular (sin bloquear los motores XPBD durante la marcha)
         if (!biomech.m_muscles.empty()) {
             if (bracing) {
+                biomech.relaxAllMuscles();
                 biomech.setMuscleActivationByKeyword("abdominals", 0.65f);
                 biomech.setMuscleActivationByKeyword("erector", 0.65f);
                 biomech.setMuscleActivationByKeyword("biceps", 0.75f);
@@ -493,10 +677,17 @@ public:
         if (!m_active || !binding.m_active || m_behavior == VG_RagdollBehavior::Passive || m_motor_strength <= 0.001f) {
             return;
         }
-        const VG_Size n = std::min(binding.m_bone_to_rigid.size(), m_target_orientations.size());
+        const VG_Size n = std::min({
+            binding.m_bone_to_rigid.size(),
+            m_target_orientations.size(),
+            m_target_compliances.size()
+        });
         const VG_Real inv_h2 = 1.0f / std::max(h_sec * h_sec, 1e-10f);
 
         for (VG_Size i = 0; i < n; ++i) {
+            const VG_Real comp = m_target_compliances[i];
+            if (comp < 0.0f) continue; // Saltar huesos Other o desactivados en caída
+
             const VG_Index rb = binding.m_bone_to_rigid[i];
             if (rb >= bodies.size() || bodies.m_inv_masses[rb] <= 0.0f || bodies.m_is_sleeping[rb] != 0) {
                 continue;
@@ -506,32 +697,31 @@ public:
             if (q_err.w < 0.0f) q_err = -q_err;
             const VG_Vec3 err_vec = 2.0f * VG_Vec3(q_err.x, q_err.y, q_err.z);
             const VG_Real theta = glm::length(err_vec);
-            if (theta < 1e-5f) continue;
+            if (!std::isfinite(theta) || theta < 1e-5f) continue;
 
             const VG_Vec3 axis_w = err_vec / theta;
             const VG_Vec3 axis_loc = glm::conjugate(q) * axis_w;
             const VG_Vec3 inv_I = bodies.m_inv_inertias[rb];
             const VG_Real w_rot = glm::dot(axis_loc, inv_I * axis_loc);
-            const VG_Real alpha_tilde = m_target_compliances[i] * inv_h2;
+            const VG_Real alpha_tilde = comp * inv_h2;
             const VG_Real denom = w_rot + alpha_tilde;
-            if (denom <= 1e-9f) continue;
+            if (!std::isfinite(denom) || denom <= 1e-9f) continue;
 
             const VG_Real lambda = theta / denom;
             VG_Vec3 dtheta = q * (inv_I * (axis_loc * lambda));
             const VG_Real dt_len = glm::length(dtheta);
+            if (!std::isfinite(dt_len)) continue;
             if (dt_len > 0.16f) {
                 dtheta *= (0.16f / dt_len);
             }
             const VG_Quat dq(0.0f, dtheta.x, dtheta.y, dtheta.z);
-            bodies.m_orientations[rb] = glm::normalize(q + 0.5f * (dq * q));
+            bodies.m_orientations[rb] = detail::vg_safeNormalizeQuat(q + 0.5f * (dq * q));
         }
     }
 };
 
 // ==============================================================================
 // EVENTOS DE COREOGRAFÍA EN EL TIMELINE (Hito 10.4 + Hito 18.1)
-// Permite programar impulsos, cambios de comportamiento del Active Ragdoll o gravedad
-// en instantes exactos para animaciones reproducibles.
 // ==============================================================================
 enum class VG_TimelineEventType : uint8_t {
     RagdollChestImpulse = 0,
@@ -582,18 +772,19 @@ struct VG_TimelineEventTrack {
                         ? static_cast<VG_Size>(controller.m_chest_bone)
                         : std::min<VG_Size>(2, binding.m_bone_to_rigid.size() - 1);
                     const VG_Index rb = binding.m_bone_to_rigid[idx];
-                    if (rb < bodies.size()) {
+                    if (rb < bodies.size() && bodies.m_inv_masses[rb] > 0.0f) {
                         bodies.wakeAll();
                         bodies.m_linear_velocities[rb] += ev.m_vector;
                         if (controller.m_pelvis_bone >= 0 && static_cast<VG_Size>(controller.m_pelvis_bone) < binding.m_bone_to_rigid.size()) {
                             const VG_Index prb = binding.m_bone_to_rigid[static_cast<VG_Size>(controller.m_pelvis_bone)];
-                            if (prb < bodies.size()) {
+                            if (prb < bodies.size() && bodies.m_inv_masses[prb] > 0.0f) {
                                 bodies.m_linear_velocities[prb] += ev.m_vector * 0.45f;
                             }
                         }
                         const VG_Real imp_spd = glm::length(ev.m_vector);
                         if (imp_spd > 2.8f) {
-                            controller.m_balance_health = std::max(0.10f, controller.m_balance_health - std::clamp((imp_spd - 2.5f) * 0.35f, 0.2f, 0.85f));
+                            const VG_Real drop = std::clamp((imp_spd - 2.5f) * 0.35f, 0.2f, 0.85f);
+                            controller.m_balance_health = std::max(0.0f, controller.m_balance_health - drop);
                         }
                     }
                 }
@@ -603,8 +794,10 @@ struct VG_TimelineEventTrack {
                     bodies.wakeAll();
                 }
             } else if (ev.m_type == VG_TimelineEventType::GravityChange) {
-                gravity_inout = ev.m_vector;
-                bodies.wakeAll();
+                if (std::isfinite(ev.m_vector.x) && std::isfinite(ev.m_vector.y) && std::isfinite(ev.m_vector.z)) {
+                    gravity_inout = ev.m_vector;
+                    bodies.wakeAll();
+                }
             }
         }
     }

@@ -32,6 +32,10 @@ struct VG_Entity {
     VG_Quat m_initial_orientation{1.0f, 0.0f, 0.0f, 0.0f};
     std::string m_mesh_path;
     std::string m_skeleton_path;
+    VG_Real m_mesh_scale = 1.0f;
+    VG_Index m_beam_grid_x = 0;
+    VG_Index m_beam_grid_y = 0;
+    VG_Index m_beam_grid_z = 0;
     VG_SignedIndex m_flexbody_index = -1;
 
     // Enlaces al estado físico en ejecución (SoA)
@@ -96,11 +100,16 @@ public:
         e.m_name = name;
         e.m_descriptor.m_type = (material.m_mass_kg > 0.0f) ? VG_BodyType::RigidBody : VG_BodyType::Static;
         e.m_descriptor.m_material = material;
+        const VG_Vec3 safe_he = glm::max(glm::abs(half_extents), VG_Vec3(1e-4f));
+        const VG_Real q_len_sq = glm::dot(orientation, orientation);
+        const VG_Quat safe_q = (std::isfinite(q_len_sq) && q_len_sq > 1e-12f)
+            ? (orientation / std::sqrt(q_len_sq))
+            : VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
         e.m_initial_position = position;
-        e.m_initial_half_extents = half_extents;
-        e.m_initial_orientation = glm::normalize(orientation);
+        e.m_initial_half_extents = safe_he;
+        e.m_initial_orientation = safe_q;
         e.m_rigid_index = static_cast<VG_SignedIndex>(
-            rigid_bodies.addBox(position, half_extents, material.m_mass_kg, e.m_initial_orientation)
+            rigid_bodies.addBox(position, safe_he, material.m_mass_kg, safe_q)
         );
         e.m_body_id = m_next_body_id++;
 
@@ -131,17 +140,19 @@ public:
         e.m_dist_begin = static_cast<VG_Index>(solver.m_distance_constraints.size());
         e.m_vol_begin = static_cast<VG_Index>(solver.m_volume_constraints.size());
 
-        const VG_Vec3 origin = center - VG_Vec3(size_m * 0.5f);
+        const VG_Real safe_size = std::max(0.02f, std::abs(size_m));
+        const VG_Vec3 origin = center - VG_Vec3(safe_size * 0.5f);
         const VG_Real inv_mass = (material.m_mass_kg > 0.0f) ? (8.0f / material.m_mass_kg) : 0.0f;
+        const VG_Real part_fric = std::clamp(material.m_dynamic_friction * 0.06f, 0.0f, 1.0f);
 
         for (int z = 0; z < 2; ++z) {
             for (int y = 0; y < 2; ++y) {
                 for (int x = 0; x < 2; ++x) {
                     const VG_Index idx = particles.addParticle(
-                        origin + VG_Vec3(x * size_m, y * size_m, z * size_m),
+                        origin + VG_Vec3(x * safe_size, y * safe_size, z * safe_size),
                         inv_mass,
                         VG_Vec3(0.0f),
-                        0.03f
+                        part_fric
                     );
                     solver.setParticleBodyId(idx, e.m_body_id);
                 }
@@ -165,8 +176,9 @@ public:
         }
         e.m_dist_count = static_cast<VG_Index>(solver.m_distance_constraints.size()) - e.m_dist_begin;
 
+        // Descomposición correcta en 5 tetraedros disjuntos que cubren los 8 vértices del cubo
         const VG_Index tets[5][4] = {
-            {0, 1, 2, 4}, {3, 1, 4, 2}, {5, 1, 4, 7}, {6, 2, 4, 7}, {7, 1, 2, 4}
+            {0, 1, 2, 4}, {3, 1, 7, 2}, {5, 1, 4, 7}, {6, 2, 7, 4}, {7, 1, 4, 2}
         };
         for (const auto& t : tets) {
             solver.addVolumeConstraint(
@@ -199,6 +211,62 @@ public:
         return e.m_id;
     }
 
+    VG_Index addSoftMesh(
+        VG_ParticleSystem& particles,
+        VG_XpbdSolver& solver,
+        const std::string& name,
+        const VG_ObjMesh& mesh,
+        const std::string& mesh_path,
+        const VG_Vec3& position,
+        VG_Real scale = 1.0f,
+        const VG_BodyMaterial& material = vg_materialRubber(),
+        VG_Index parent_id = VG_INVALID_ENTITY_ID
+    ) {
+        if (mesh.m_vertices.empty()) {
+            return VG_INVALID_ENTITY_ID;
+        }
+        VG_Entity e;
+        e.m_id = m_next_entity_id++;
+        e.m_parent_id = parent_id;
+        e.m_name = name.empty() ? "Mesh" : name;
+        e.m_mesh_path = mesh_path;
+        e.m_mesh_scale = scale;
+        e.m_descriptor.m_type = VG_BodyType::SoftBody;
+        e.m_descriptor.m_material = material;
+        e.m_initial_position = position;
+        e.m_body_id = m_next_body_id++;
+
+        VG_Vec3 mn = mesh.m_vertices[0] * scale;
+        VG_Vec3 mx = mn;
+        for (const VG_Vec3& v : mesh.m_vertices) {
+            const VG_Vec3 sv = v * scale;
+            mn = glm::min(mn, sv);
+            mx = glm::max(mx, sv);
+        }
+        e.m_initial_half_extents = glm::max(0.5f * (mx - mn), VG_Vec3(0.05f));
+
+        e.m_particle_begin = static_cast<VG_Index>(particles.size());
+        e.m_dist_begin = static_cast<VG_Index>(solver.m_distance_constraints.size());
+        e.m_vol_begin = static_cast<VG_Index>(solver.m_volume_constraints.size());
+
+        const VG_Real inv_mass = (material.m_mass_kg > 0.0f)
+            ? (static_cast<VG_Real>(mesh.m_vertices.size()) / material.m_mass_kg)
+            : 0.0f;
+        const VG_Real part_fric = std::clamp(material.m_dynamic_friction * 0.06f, 0.0f, 1.0f);
+        vg_addObjToSolver(
+            mesh, particles, solver, position, scale,
+            material.m_distance_compliance, e.m_body_id,
+            inv_mass, part_fric, true, material.m_volume_compliance
+        );
+        e.m_particle_count = static_cast<VG_Index>(particles.size()) - e.m_particle_begin;
+        e.m_dist_count = static_cast<VG_Index>(solver.m_distance_constraints.size()) - e.m_dist_begin;
+        e.m_vol_count = static_cast<VG_Index>(solver.m_volume_constraints.size()) - e.m_vol_begin;
+
+        solver.buildDistanceColorGroups(particles.size());
+        m_entities.push_back(e);
+        return e.m_id;
+    }
+
     // Esqueleto Node-Beam triangulado (sin VolumeConstraint) ideal para chasis/estructuras deformables estilo BeamNG.
     VG_Index addBeamFrame(
         VG_ParticleSystem& particles,
@@ -213,9 +281,10 @@ public:
         const VG_Vec3& initial_velocity = VG_Vec3(0.0f),
         VG_Index parent_id = VG_INVALID_ENTITY_ID
     ) {
-        nx = std::max<VG_Index>(2, nx);
-        ny = std::max<VG_Index>(2, ny);
-        nz = std::max<VG_Index>(2, nz);
+        nx = std::clamp<VG_Index>(nx, 2, 16);
+        ny = std::clamp<VG_Index>(ny, 2, 16);
+        nz = std::clamp<VG_Index>(nz, 2, 16);
+        const VG_Vec3 safe_size = glm::max(glm::abs(size_m), VG_Vec3(0.05f));
 
         VG_Entity e;
         e.m_id = m_next_entity_id++;
@@ -224,7 +293,10 @@ public:
         e.m_descriptor.m_type = VG_BodyType::SoftBody;
         e.m_descriptor.m_material = material;
         e.m_initial_position = center;
-        e.m_initial_half_extents = size_m * 0.5f;
+        e.m_initial_half_extents = safe_size * 0.5f;
+        e.m_beam_grid_x = nx;
+        e.m_beam_grid_y = ny;
+        e.m_beam_grid_z = nz;
         e.m_body_id = m_next_body_id++;
 
         e.m_particle_begin = static_cast<VG_Index>(particles.size());
@@ -235,11 +307,11 @@ public:
         const VG_Real inv_mass = (material.m_mass_kg > 0.0f)
             ? (static_cast<VG_Real>(total_nodes) / material.m_mass_kg)
             : 0.0f;
-        const VG_Vec3 origin = center - size_m * 0.5f;
+        const VG_Vec3 origin = center - safe_size * 0.5f;
         const VG_Vec3 step_m{
-            size_m.x / static_cast<VG_Real>(nx - 1),
-            size_m.y / static_cast<VG_Real>(ny - 1),
-            size_m.z / static_cast<VG_Real>(nz - 1)
+            safe_size.x / static_cast<VG_Real>(nx - 1),
+            safe_size.y / static_cast<VG_Real>(ny - 1),
+            safe_size.z / static_cast<VG_Real>(nz - 1)
         };
 
         auto nodeIdx = [&](VG_Index ix, VG_Index iy, VG_Index iz) -> VG_Index {
@@ -362,6 +434,7 @@ public:
         e.m_name = skel.m_name.empty() ? "Skeleton" : skel.m_name;
         e.m_mesh_path = skel.m_visual_mesh_path;
         e.m_skeleton_path = skeleton_path;
+        e.m_mesh_scale = scale;
         e.m_descriptor.m_type = VG_BodyType::SoftBody;
         e.m_descriptor.m_material = vg_materialCrashMetal();
         e.m_body_id = m_next_body_id++;
@@ -409,6 +482,9 @@ public:
 
         for (const VG_SkeletonTriangle& t : skel.m_triangles) {
             if (t.m_a >= node_count || t.m_b >= node_count || t.m_c >= node_count) {
+                continue;
+            }
+            if (t.m_a == t.m_b || t.m_b == t.m_c || t.m_a == t.m_c) {
                 continue;
             }
             solver.addSurfaceTriangle(
@@ -531,11 +607,10 @@ public:
         particles.m_inv_masses.insert(particles.m_inv_masses.begin() + insert_idx, inv_mass);
         particles.m_frictions.insert(particles.m_frictions.begin() + insert_idx, friction);
 
-        if (insert_idx <= solver.m_particle_body_ids.size()) {
-            solver.m_particle_body_ids.insert(solver.m_particle_body_ids.begin() + insert_idx, e->m_body_id);
-        } else {
-            solver.m_particle_body_ids.resize(particles.size(), e->m_body_id);
+        if (solver.m_particle_body_ids.size() < insert_idx) {
+            solver.m_particle_body_ids.resize(insert_idx, UINT32_MAX);
         }
+        solver.m_particle_body_ids.insert(solver.m_particle_body_ids.begin() + insert_idx, e->m_body_id);
 
         for (VG_Entity& other : m_entities) {
             if (other.m_id == entity_id) {
@@ -582,9 +657,10 @@ public:
         if (e == nullptr || global_a == global_b || e->m_particle_count < 2) {
             return false;
         }
-        const VG_Index p_end = e->m_particle_begin + e->m_particle_count;
-        if (global_a < e->m_particle_begin || global_a >= p_end ||
-            global_b < e->m_particle_begin || global_b >= p_end) {
+        const VG_Size p_end_s = static_cast<VG_Size>(e->m_particle_begin) + static_cast<VG_Size>(e->m_particle_count);
+        if (p_end_s > particles.size() ||
+            global_a < e->m_particle_begin || static_cast<VG_Size>(global_a) >= p_end_s ||
+            global_b < e->m_particle_begin || static_cast<VG_Size>(global_b) >= p_end_s) {
             return false;
         }
 
@@ -599,6 +675,9 @@ public:
 
         const VG_BodyMaterial& m = e->m_descriptor.m_material;
         const VG_Real rest_len = glm::length(particles.m_positions[global_a] - particles.m_positions[global_b]);
+        if (!std::isfinite(rest_len) || rest_len <= 1e-6f) {
+            return false;
+        }
         const VG_DistanceConstraint new_dc{
             global_a,
             global_b,
@@ -663,7 +742,9 @@ public:
     bool rebindEntityFlexbody(VG_Index entity_id, const VG_ParticleSystem& particles) {
         VG_Entity* e = findEntity(entity_id);
         if (e == nullptr || e->m_flexbody_index < 0 || e->m_mesh_path.empty() ||
-            static_cast<VG_Size>(e->m_flexbody_index) >= m_flexbodies.size()) {
+            static_cast<VG_Size>(e->m_flexbody_index) >= m_flexbodies.size() ||
+            e->m_particle_count == 0 ||
+            static_cast<VG_Size>(e->m_particle_begin) + static_cast<VG_Size>(e->m_particle_count) > particles.size()) {
             return false;
         }
         VG_ObjMesh mesh;
@@ -671,10 +752,12 @@ public:
             return false;
         }
 
-        VG_Vec3 mesh_mn = mesh.m_vertices[0], mesh_mx = mesh.m_vertices[0];
+        const VG_Real scale = (std::isfinite(e->m_mesh_scale) && std::abs(e->m_mesh_scale) > 1e-4f) ? e->m_mesh_scale : 1.0f;
+        VG_Vec3 mesh_mn = mesh.m_vertices[0] * scale, mesh_mx = mesh_mn;
         for (const VG_Vec3& v : mesh.m_vertices) {
-            mesh_mn = glm::min(mesh_mn, v);
-            mesh_mx = glm::max(mesh_mx, v);
+            const VG_Vec3 sv = v * scale;
+            mesh_mn = glm::min(mesh_mn, sv);
+            mesh_mx = glm::max(mesh_mx, sv);
         }
         VG_Vec3 node_mn = particles.m_positions[e->m_particle_begin];
         VG_Vec3 node_mx = node_mn;
@@ -685,7 +768,7 @@ public:
         }
         const VG_Vec3 offset = 0.5f * (node_mn + node_mx) - 0.5f * (mesh_mn + mesh_mx);
         m_flexbodies[static_cast<VG_Size>(e->m_flexbody_index)].bindToNodes(
-            mesh, offset, 1.0f, particles, e->m_particle_begin, e->m_particle_count
+            mesh, offset, scale, particles, e->m_particle_begin, e->m_particle_count
         );
         return true;
     }

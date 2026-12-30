@@ -20,6 +20,7 @@ namespace detail {
 namespace glb_io {
 
 struct VG_GlbBufferView {
+    int32_t m_buffer = 0;
     VG_Size m_byte_offset = 0;
     VG_Size m_byte_length = 0;
     VG_Size m_byte_stride = 0;
@@ -31,7 +32,113 @@ struct VG_GlbAccessor {
     uint32_t m_component_type = 0; // 5121=UBYTE, 5123=USHORT, 5125=UINT, 5126=FLOAT
     VG_Size m_count = 0;
     std::string m_type;
+    bool m_has_sparse = false;
 };
+
+inline bool checkRange(VG_Size offset, VG_Size count, VG_Size stride, VG_Size elem_size, VG_Size limit) {
+    if (offset > limit || elem_size > limit - offset) return false;
+    if (count == 0) return true;
+    const VG_Size avail = limit - offset - elem_size;
+    if (stride > 0 && (count - 1) > avail / stride) return false;
+    return true;
+}
+
+// Avanza desde la comilla inicial '"' respetando escapes (incluyendo "\\")
+inline bool skipQuotedString(const std::string& s, size_t start, size_t& out_end) {
+    if (start >= s.size() || s[start] != '"') return false;
+    bool escaped = false;
+    for (size_t i = start + 1; i < s.size(); ++i) {
+        const char ch = s[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (ch == '"') {
+            out_end = i + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool readQuotedStringDecoded(const std::string& s, size_t start, std::string& out_str, size_t& out_end) {
+    if (start >= s.size() || s[start] != '"') return false;
+    out_str.clear();
+    for (size_t i = start + 1; i < s.size(); ++i) {
+        const char ch = s[i];
+        if (ch == '\\' && i + 1 < s.size()) {
+            const char nx = s[++i];
+            switch (nx) {
+                case '"':  out_str.push_back('"'); break;
+                case '\\': out_str.push_back('\\'); break;
+                case '/':  out_str.push_back('/'); break;
+                case 'b':  out_str.push_back('\b'); break;
+                case 'f':  out_str.push_back('\f'); break;
+                case 'n':  out_str.push_back('\n'); break;
+                case 'r':  out_str.push_back('\r'); break;
+                case 't':  out_str.push_back('\t'); break;
+                case 'u':
+                    if (i + 4 < s.size()) {
+                        char hex[5] = { s[i + 1], s[i + 2], s[i + 3], s[i + 4], '\0' };
+                        const unsigned long cp = std::strtoul(hex, nullptr, 16);
+                        out_str.push_back(cp < 128 ? static_cast<char>(cp) : '?');
+                        i += 4;
+                    }
+                    break;
+                default: out_str.push_back(nx); break;
+            }
+        } else if (ch == '"') {
+            out_end = i + 1;
+            return true;
+        } else {
+            out_str.push_back(ch);
+        }
+    }
+    return false;
+}
+
+// Busca una clave de primer nivel verificando que le siga exclusivamente ':' (nunca coincide con valores string)
+inline bool findValuePosTopLevel(const std::string& obj, const char* key, size_t& out_pos) {
+    const std::string target(key);
+    int brace_depth = 0;
+    int bracket_depth = 0;
+    size_t i = 0;
+
+    while (i < obj.size()) {
+        const char ch = obj[i];
+        if (ch == '"') {
+            std::string str;
+            size_t end_i = i + 1;
+            if (!readQuotedStringDecoded(obj, i, str, end_i)) {
+                return false;
+            }
+            if (brace_depth <= 1 && bracket_depth == 0 && str == target) {
+                size_t p = end_i;
+                while (p < obj.size() && std::isspace(static_cast<unsigned char>(obj[p]))) ++p;
+                if (p < obj.size() && obj[p] == ':') {
+                    ++p;
+                    while (p < obj.size() && std::isspace(static_cast<unsigned char>(obj[p]))) ++p;
+                    if (p < obj.size()) {
+                        out_pos = p;
+                        return true;
+                    }
+                }
+            }
+            i = end_i;
+            continue;
+        }
+        if (ch == '{') ++brace_depth;
+        else if (ch == '}') --brace_depth;
+        else if (ch == '[') ++bracket_depth;
+        else if (ch == ']') --bracket_depth;
+        ++i;
+    }
+    return false;
+}
 
 inline bool extractSectionTopLevel(
     const std::string& content,
@@ -40,52 +147,30 @@ inline bool extractSectionTopLevel(
     char close_ch,
     std::string& out_inner
 ) {
-    const std::string pattern = std::string("\"") + key + "\"";
-    int brace_depth = 0;
-    int bracket_depth = 0;
-    bool in_str = false;
+    size_t p = 0;
+    if (!findValuePosTopLevel(content, key, p)) return false;
+    if (p >= content.size() || content[p] != open_ch) return false;
 
-    for (size_t i = 0; i < content.size(); ++i) {
-        const char ch = content[i];
-        if (ch == '"' && (i == 0 || content[i - 1] != '\\')) {
-            if (!in_str && brace_depth <= 1 && bracket_depth == 0 &&
-                content.compare(i, pattern.size(), pattern) == 0) {
-                size_t p = content.find(':', i + pattern.size());
-                if (p == std::string::npos) return false;
-                ++p;
-                while (p < content.size() && std::isspace(static_cast<unsigned char>(content[p]))) ++p;
-                if (p >= content.size() || content[p] != open_ch) return false;
-
-                const size_t start = p;
-                int depth = 0;
-                bool inner_str = false;
-                for (size_t j = start; j < content.size(); ++j) {
-                    const char cj = content[j];
-                    if (cj == '"' && (j == 0 || content[j - 1] != '\\')) {
-                        inner_str = !inner_str;
-                        continue;
-                    }
-                    if (inner_str) continue;
-                    if (cj == open_ch) {
-                        ++depth;
-                    } else if (cj == close_ch) {
-                        --depth;
-                        if (depth == 0) {
-                            out_inner = content.substr(start + 1, j - start - 1);
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-            in_str = !in_str;
+    int depth = 0;
+    size_t j = p;
+    while (j < content.size()) {
+        const char cj = content[j];
+        if (cj == '"') {
+            size_t end_j = j + 1;
+            if (!skipQuotedString(content, j, end_j)) return false;
+            j = end_j;
             continue;
         }
-        if (in_str) continue;
-        if (ch == '{') ++brace_depth;
-        else if (ch == '}') --brace_depth;
-        else if (ch == '[') ++bracket_depth;
-        else if (ch == ']') --bracket_depth;
+        if (cj == open_ch) {
+            ++depth;
+        } else if (cj == close_ch) {
+            --depth;
+            if (depth == 0) {
+                out_inner = content.substr(p + 1, j - p - 1);
+                return true;
+            }
+        }
+        ++j;
     }
     return false;
 }
@@ -94,16 +179,17 @@ inline std::vector<std::string> splitTopLevelObjects(const std::string& array_in
     std::vector<std::string> items;
     int brace_depth = 0;
     int bracket_depth = 0;
-    bool in_str = false;
     size_t obj_start = std::string::npos;
 
-    for (size_t i = 0; i < array_inner.size(); ++i) {
+    size_t i = 0;
+    while (i < array_inner.size()) {
         const char ch = array_inner[i];
-        if (ch == '"' && (i == 0 || array_inner[i - 1] != '\\')) {
-            in_str = !in_str;
+        if (ch == '"') {
+            size_t end_i = i + 1;
+            if (!skipQuotedString(array_inner, i, end_i)) break;
+            i = end_i;
             continue;
         }
-        if (in_str) continue;
         if (ch == '[') {
             ++bracket_depth;
         } else if (ch == ']') {
@@ -120,39 +206,9 @@ inline std::vector<std::string> splitTopLevelObjects(const std::string& array_in
                 obj_start = std::string::npos;
             }
         }
+        ++i;
     }
     return items;
-}
-
-inline bool findValuePosTopLevel(const std::string& obj, const char* key, size_t& out_pos) {
-    const std::string pattern = std::string("\"") + key + "\"";
-    int brace_depth = 0;
-    int bracket_depth = 0;
-    bool in_str = false;
-
-    for (size_t i = 0; i < obj.size(); ++i) {
-        const char ch = obj[i];
-        if (ch == '"' && (i == 0 || obj[i - 1] != '\\')) {
-            if (!in_str && brace_depth <= 1 && bracket_depth == 0 &&
-                obj.compare(i, pattern.size(), pattern) == 0) {
-                size_t p = obj.find(':', i + pattern.size());
-                if (p == std::string::npos) return false;
-                ++p;
-                while (p < obj.size() && std::isspace(static_cast<unsigned char>(obj[p]))) ++p;
-                if (p >= obj.size()) return false;
-                out_pos = p;
-                return true;
-            }
-            in_str = !in_str;
-            continue;
-        }
-        if (in_str) continue;
-        if (ch == '{') ++brace_depth;
-        else if (ch == '}') --brace_depth;
-        else if (ch == '[') ++bracket_depth;
-        else if (ch == ']') --bracket_depth;
-    }
-    return false;
 }
 
 inline int64_t extractIntTopLevel(const std::string& obj, const char* key, int64_t fallback) {
@@ -169,7 +225,7 @@ inline float extractFloatTopLevel(const std::string& obj, const char* key, float
     if (!findValuePosTopLevel(obj, key, p)) return fallback;
     char* end_ptr = nullptr;
     const float val = std::strtof(obj.c_str() + p, &end_ptr);
-    if (end_ptr == obj.c_str() + p) return fallback;
+    if (end_ptr == obj.c_str() + p || !std::isfinite(val)) return fallback;
     return val;
 }
 
@@ -184,17 +240,9 @@ inline bool extractBoolTopLevel(const std::string& obj, const char* key, bool fa
 inline std::string extractStringTopLevel(const std::string& obj, const char* key, const std::string& fallback = "") {
     size_t p = 0;
     if (!findValuePosTopLevel(obj, key, p) || obj[p] != '"') return fallback;
-    ++p;
     std::string out;
-    while (p < obj.size()) {
-        const char c = obj[p++];
-        if (c == '\\' && p < obj.size()) {
-            out.push_back(obj[p++]);
-            continue;
-        }
-        if (c == '"') break;
-        out.push_back(c);
-    }
+    size_t end_p = p;
+    if (!readQuotedStringDecoded(obj, p, out, end_p)) return fallback;
     return out;
 }
 
@@ -229,7 +277,7 @@ inline std::vector<float> extractFloatArrayTopLevel(const std::string& obj, cons
         if (*cur == '\0') break;
         char* end_ptr = nullptr;
         const float v = std::strtof(cur, &end_ptr);
-        if (end_ptr == cur) break;
+        if (end_ptr == cur || !std::isfinite(v)) break;
         out.push_back(v);
         cur = end_ptr;
     }
@@ -274,7 +322,7 @@ inline bool readGlbChunks(
     const uint32_t magic = readU32LE(out_file_data.data() + 0);
     const uint32_t version = readU32LE(out_file_data.data() + 4);
     const uint32_t total_len = readU32LE(out_file_data.data() + 8);
-    if (magic != 0x46546C67u || version != 2u || total_len > out_file_data.size()) {
+    if (magic != 0x46546C67u || version != 2u || total_len < 20u || total_len > out_file_data.size()) {
         return false;
     }
 
@@ -283,14 +331,20 @@ inline bool readGlbChunks(
     out_bin_len = 0;
 
     VG_Size offset = 12;
-    while (offset + 8 <= total_len) {
+    bool first_chunk = true;
+    while (offset < total_len) {
+        if (total_len - offset < 8u) return false; // Cabecera truncada
         const uint32_t chunk_len = readU32LE(out_file_data.data() + offset);
         const uint32_t chunk_type = readU32LE(out_file_data.data() + offset + 4);
         offset += 8;
-        if (offset + chunk_len > total_len) return false;
-        if (chunk_type == 0x4E4F534Au) { // "JSON"
+        if (chunk_len > total_len - offset) return false;
+        if (first_chunk) {
+            if (chunk_type != 0x4E4F534Au) return false; // Primer chunk glTF 2.0 debe ser JSON
+            first_chunk = false;
+        }
+        if (chunk_type == 0x4E4F534Au && out_json.empty()) {
             out_json.assign(reinterpret_cast<const char*>(out_file_data.data() + offset), chunk_len);
-        } else if (chunk_type == 0x004E4942u) { // "BIN\0"
+        } else if (chunk_type == 0x004E4942u && out_bin_ptr == nullptr) {
             out_bin_ptr = out_file_data.data() + offset;
             out_bin_len = chunk_len;
         }
@@ -322,6 +376,7 @@ inline int32_t resolveTextureImage(
 // Lee posiciones, normales, UVs, tangentes, JOINTS_0, WEIGHTS_0, materiales PBR,
 // imágenes embebidas, jerarquía de nodos y esqueleto (skins / inverseBindMatrices).
 inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
+    out_asset.clear();
     std::vector<uint8_t> data;
     std::string json_text;
     const uint8_t* bin_ptr = nullptr;
@@ -330,7 +385,6 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
         return false;
     }
 
-    out_asset.clear();
     out_asset.m_source_path = path;
 
     // 1. BufferViews
@@ -339,12 +393,26 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
     if (detail::glb_io::extractSectionTopLevel(json_text, "bufferViews", '[', ']', bv_sec)) {
         for (const std::string& obj : detail::glb_io::splitTopLevelObjects(bv_sec)) {
             detail::glb_io::VG_GlbBufferView bv{};
+            bv.m_buffer = static_cast<int32_t>(detail::glb_io::extractIntTopLevel(obj, "buffer", 0));
             bv.m_byte_offset = static_cast<VG_Size>(std::max<int64_t>(0, detail::glb_io::extractIntTopLevel(obj, "byteOffset", 0)));
             bv.m_byte_length = static_cast<VG_Size>(std::max<int64_t>(0, detail::glb_io::extractIntTopLevel(obj, "byteLength", 0)));
             bv.m_byte_stride = static_cast<VG_Size>(std::max<int64_t>(0, detail::glb_io::extractIntTopLevel(obj, "byteStride", 0)));
             buffer_views.push_back(bv);
         }
     }
+
+    auto validBv = [&](int32_t bv_idx, VG_Size acc_offset, VG_Size count, VG_Size elem_size, VG_Size& out_base, VG_Size& out_stride) -> bool {
+        if (bv_idx < 0 || static_cast<VG_Size>(bv_idx) >= buffer_views.size()) return false;
+        const auto& bv = buffer_views[static_cast<VG_Size>(bv_idx)];
+        if (bv.m_buffer != 0) return false;
+        if (bv.m_byte_offset > bin_len || bv.m_byte_length > bin_len - bv.m_byte_offset) return false;
+        if (bv.m_byte_stride != 0 && bv.m_byte_stride < elem_size) return false;
+        const VG_Size stride = (bv.m_byte_stride != 0) ? bv.m_byte_stride : elem_size;
+        if (!detail::glb_io::checkRange(acc_offset, count, stride, elem_size, bv.m_byte_length)) return false;
+        out_base = bv.m_byte_offset + acc_offset;
+        out_stride = stride;
+        return true;
+    };
 
     // 2. Accessors
     std::vector<detail::glb_io::VG_GlbAccessor> accessors;
@@ -357,6 +425,8 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
             acc.m_component_type = static_cast<uint32_t>(std::max<int64_t>(0, detail::glb_io::extractIntTopLevel(obj, "componentType", 0)));
             acc.m_count = static_cast<VG_Size>(std::max<int64_t>(0, detail::glb_io::extractIntTopLevel(obj, "count", 0)));
             acc.m_type = detail::glb_io::extractStringTopLevel(obj, "type", "");
+            size_t sp_pos = 0;
+            acc.m_has_sparse = detail::glb_io::findValuePosTopLevel(obj, "sparse", sp_pos);
             accessors.push_back(acc);
         }
     }
@@ -371,7 +441,7 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
             const int64_t bv_idx = detail::glb_io::extractIntTopLevel(obj, "bufferView", -1);
             if (bv_idx >= 0 && static_cast<VG_Size>(bv_idx) < buffer_views.size()) {
                 const auto& bv = buffer_views[static_cast<VG_Size>(bv_idx)];
-                if (bv.m_byte_offset + bv.m_byte_length <= bin_len) {
+                if (bv.m_buffer == 0 && bv.m_byte_offset <= bin_len && bv.m_byte_length <= bin_len - bv.m_byte_offset) {
                     img.m_bytes.assign(
                         bin_ptr + bv.m_byte_offset,
                         bin_ptr + bv.m_byte_offset + bv.m_byte_length
@@ -391,13 +461,15 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
         }
     }
 
-    // 5. Materiales PBR
+    // 5. Materiales PBR (defaults glTF 2.0: metallic=1, roughness=1 cuando se omite)
     std::string mat_sec;
     if (detail::glb_io::extractSectionTopLevel(json_text, "materials", '[', ']', mat_sec)) {
         for (const std::string& obj : detail::glb_io::splitTopLevelObjects(mat_sec)) {
             VG_PbrMaterial mat{};
             mat.m_name = detail::glb_io::extractStringTopLevel(obj, "name", "Material");
             mat.m_double_sided = detail::glb_io::extractBoolTopLevel(obj, "doubleSided", false);
+            mat.m_metallic_factor = 1.0f;
+            mat.m_roughness_factor = 1.0f;
 
             const std::vector<float> em = detail::glb_io::extractFloatArrayTopLevel(obj, "emissiveFactor");
             if (em.size() >= 3) {
@@ -434,7 +506,7 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
         }
     }
 
-    // 6. Nodos de escena y jerarquía
+    // 6. Nodos de escena y jerarquía (con protección contra auto-padres y ciclos)
     std::string nodes_sec;
     if (detail::glb_io::extractSectionTopLevel(json_text, "nodes", '[', ']', nodes_sec)) {
         for (const std::string& obj : detail::glb_io::splitTopLevelObjects(nodes_sec)) {
@@ -452,8 +524,11 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
             }
             const std::vector<float> rot = detail::glb_io::extractFloatArrayTopLevel(obj, "rotation");
             if (rot.size() >= 4) {
-                // glTF almacena cuaternión como [x, y, z, w]; GLM espera (w, x, y, z)
-                node.m_rotation = glm::normalize(VG_Quat(rot[3], rot[0], rot[1], rot[2]));
+                const VG_Quat raw_q(rot[3], rot[0], rot[1], rot[2]);
+                const VG_Real ql2 = glm::dot(raw_q, raw_q);
+                node.m_rotation = (std::isfinite(ql2) && ql2 > 1e-8f)
+                    ? (raw_q / std::sqrt(ql2))
+                    : VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
             }
             const std::vector<float> sc = detail::glb_io::extractFloatArrayTopLevel(obj, "scale");
             if (sc.size() >= 3) {
@@ -466,17 +541,28 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
             }
             out_asset.m_nodes.push_back(std::move(node));
         }
-        // Enlazar padres
-        for (VG_Size i = 0; i < out_asset.m_nodes.size(); ++i) {
+        const VG_Size n_nodes = out_asset.m_nodes.size();
+        for (VG_Size i = 0; i < n_nodes; ++i) {
             for (VG_Index child : out_asset.m_nodes[i].m_children) {
-                if (child < out_asset.m_nodes.size()) {
+                if (child < n_nodes && child != static_cast<VG_Index>(i)) {
                     out_asset.m_nodes[child].m_parent = static_cast<VG_SignedIndex>(i);
                 }
             }
         }
     }
 
-    // 7. Esqueleto (Armature) desde skins[0]
+    auto computeNodeWorldMatrix = [&](VG_Index node_idx) -> VG_Mat4 {
+        VG_Mat4 world(1.0f);
+        VG_SignedIndex cur = static_cast<VG_SignedIndex>(node_idx);
+        const VG_Size limit = out_asset.m_nodes.size();
+        for (VG_Size step = 0; step < limit && cur >= 0 && static_cast<VG_Size>(cur) < limit; ++step) {
+            world = out_asset.m_nodes[static_cast<VG_Size>(cur)].localTransform() * world;
+            cur = out_asset.m_nodes[static_cast<VG_Size>(cur)].m_parent;
+        }
+        return world;
+    };
+
+    // 7. Esqueleto (Armature) desde skins[0] (incluyendo transforms de ancestros no-joint de Blender)
     std::string skins_sec;
     if (detail::glb_io::extractSectionTopLevel(json_text, "skins", '[', ']', skins_sec)) {
         const auto skin_objs = detail::glb_io::splitTopLevelObjects(skins_sec);
@@ -489,16 +575,13 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
             const int64_t ibm_acc_idx = detail::glb_io::extractIntTopLevel(skin_obj, "inverseBindMatrices", -1);
             if (ibm_acc_idx >= 0 && static_cast<VG_Size>(ibm_acc_idx) < accessors.size()) {
                 const auto& ibm_acc = accessors[static_cast<VG_Size>(ibm_acc_idx)];
-                if (ibm_acc.m_component_type == 5126u && ibm_acc.m_buffer_view >= 0 &&
-                    static_cast<VG_Size>(ibm_acc.m_buffer_view) < buffer_views.size()) {
-                    const auto& bv = buffer_views[static_cast<VG_Size>(ibm_acc.m_buffer_view)];
-                    const VG_Size stride = (bv.m_byte_stride >= 64) ? bv.m_byte_stride : 64;
-                    const VG_Size base = bv.m_byte_offset + ibm_acc.m_byte_offset;
-                    const VG_Size n = std::min(joint_nodes.size(), ibm_acc.m_count);
+                const VG_Size n = std::min(joint_nodes.size(), ibm_acc.m_count);
+                VG_Size base = 0, stride = 0;
+                if (ibm_acc.m_component_type == 5126u && !ibm_acc.m_has_sparse &&
+                    (ibm_acc.m_type.empty() || ibm_acc.m_type == "MAT4") &&
+                    validBv(ibm_acc.m_buffer_view, ibm_acc.m_byte_offset, n, 64, base, stride)) {
                     for (VG_Size i = 0; i < n; ++i) {
-                        if (base + i * stride + 64 <= bin_len) {
-                            std::memcpy(&inv_binds[i][0][0], bin_ptr + base + i * stride, 64);
-                        }
+                        std::memcpy(&inv_binds[i][0][0], bin_ptr + base + i * stride, 64);
                     }
                 }
             }
@@ -528,6 +611,10 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
                         const auto it = node_to_bone.find(static_cast<VG_Index>(node.m_parent));
                         if (it != node_to_bone.end()) {
                             bone.m_parent_bone = static_cast<VG_SignedIndex>(it->second);
+                        } else {
+                            // Ancestro no-joint (ej. nodo Armature en Blender con escala 0.01 o rotación 90° X)
+                            const VG_Mat4 anc = computeNodeWorldMatrix(static_cast<VG_Index>(node.m_parent));
+                            bone.m_rest_local_matrix = anc * bone.m_rest_local_matrix;
                         }
                     }
                 } else {
@@ -574,24 +661,38 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
         }
     }
 
-    // 8. Mallas y primitivas (POSITION, NORMAL, TEXCOORD_0, TANGENT, JOINTS_0, WEIGHTS_0, indices)
+    // 8. Mallas y primitivas (respetando transform de nodos para mallas no-skinned y modos TRIANGLES/STRIP/FAN)
     std::string meshes_sec;
     if (!detail::glb_io::extractSectionTopLevel(json_text, "meshes", '[', ']', meshes_sec)) {
+        out_asset.clear();
         return false;
     }
+    const auto mesh_objs = detail::glb_io::splitTopLevelObjects(meshes_sec);
 
     VG_SkinnedMesh& out_mesh = out_asset.m_mesh;
     bool any_normals = false;
     bool any_uvs = false;
+    bool all_have_tangents = true;
     bool any_tangents = false;
     bool any_skinning = false;
+    bool any_prim_appended = false;
 
-    for (const std::string& mesh_obj : detail::glb_io::splitTopLevelObjects(meshes_sec)) {
+    auto appendMeshWithTransform = [&](const std::string& mesh_obj, const VG_Mat4& xform, bool apply_xform) {
         std::string prims_sec;
         if (!detail::glb_io::extractSectionTopLevel(mesh_obj, "primitives", '[', ']', prims_sec)) {
-            continue;
+            return;
         }
+        const glm::mat3 m3(xform);
+        const VG_Real det = apply_xform ? glm::determinant(m3) : 1.0f;
+        const bool flip_wind = (det < 0.0f);
+        const glm::mat3 nrm_mat = (apply_xform && std::abs(det) > 1e-8f) ? glm::transpose(glm::inverse(m3)) : glm::mat3(1.0f);
+
         for (const std::string& prim_obj : detail::glb_io::splitTopLevelObjects(prims_sec)) {
+            const int64_t mode = detail::glb_io::extractIntTopLevel(prim_obj, "mode", 4);
+            if (mode < 4 || mode > 6) {
+                continue; // Ignorar POINTS/LINES/LINE_LOOP/LINE_STRIP
+            }
+
             std::string attr_inner;
             if (!detail::glb_io::extractSectionTopLevel(prim_obj, "attributes", '{', '}', attr_inner)) {
                 continue;
@@ -599,108 +700,195 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
             const std::string attr_obj = std::string("{") + attr_inner + "}";
 
             const int64_t pos_acc_idx = detail::glb_io::extractIntTopLevel(attr_obj, "POSITION", -1);
-            if (pos_acc_idx < 0 || static_cast<VG_Size>(pos_acc_idx) >= accessors.size()) {
-                continue;
-            }
+            if (pos_acc_idx < 0 || static_cast<VG_Size>(pos_acc_idx) >= accessors.size()) continue;
             const auto& pos_acc = accessors[static_cast<VG_Size>(pos_acc_idx)];
-            if (pos_acc.m_component_type != 5126u || pos_acc.m_buffer_view < 0 ||
-                static_cast<VG_Size>(pos_acc.m_buffer_view) >= buffer_views.size()) {
+            if (pos_acc.m_component_type != 5126u || pos_acc.m_has_sparse || pos_acc.m_count == 0 ||
+                (!pos_acc.m_type.empty() && pos_acc.m_type != "VEC3")) {
                 continue;
             }
-            const auto& pos_bv = buffer_views[static_cast<VG_Size>(pos_acc.m_buffer_view)];
-            const VG_Size pos_stride = (pos_bv.m_byte_stride >= 12) ? pos_bv.m_byte_stride : 12;
-            const VG_Size pos_base = pos_bv.m_byte_offset + pos_acc.m_byte_offset;
-            if (pos_acc.m_count == 0 || pos_base + (pos_acc.m_count - 1) * pos_stride + 12 > bin_len) {
+            VG_Size pos_base = 0, pos_stride = 0;
+            if (!validBv(pos_acc.m_buffer_view, pos_acc.m_byte_offset, pos_acc.m_count, 12, pos_base, pos_stride)) {
                 continue;
+            }
+            const VG_Size vcount = pos_acc.m_count;
+
+            // Validar y construir índices ANTES de añadir vértices (evita vértices huérfanos)
+            std::vector<VG_Index> raw_indices;
+            const int64_t idx_acc_idx = detail::glb_io::extractIntTopLevel(prim_obj, "indices", -1);
+            if (idx_acc_idx >= 0) {
+                if (static_cast<VG_Size>(idx_acc_idx) >= accessors.size()) continue;
+                const auto& idx_acc = accessors[static_cast<VG_Size>(idx_acc_idx)];
+                if (idx_acc.m_has_sparse || (!idx_acc.m_type.empty() && idx_acc.m_type != "SCALAR")) continue;
+                const VG_Size elem_sz = (idx_acc.m_component_type == 5121u) ? 1
+                                      : (idx_acc.m_component_type == 5123u) ? 2
+                                      : (idx_acc.m_component_type == 5125u) ? 4 : 0;
+                if (elem_sz == 0) continue;
+                VG_Size ibase = 0, istride = 0;
+                if (!validBv(idx_acc.m_buffer_view, idx_acc.m_byte_offset, idx_acc.m_count, elem_sz, ibase, istride)) continue;
+                raw_indices.reserve(idx_acc.m_count);
+                bool idx_ok = true;
+                for (VG_Size i = 0; i < idx_acc.m_count; ++i) {
+                    const uint8_t* ptr = bin_ptr + ibase + i * istride;
+                    const uint32_t v = (elem_sz == 1) ? ptr[0]
+                                     : (elem_sz == 2) ? detail::glb_io::readU16LE(ptr)
+                                     : detail::glb_io::readU32LE(ptr);
+                    if (v >= vcount) { idx_ok = false; break; }
+                    raw_indices.push_back(static_cast<VG_Index>(v));
+                }
+                if (!idx_ok) continue;
+            } else {
+                raw_indices.resize(vcount);
+                for (VG_Size i = 0; i < vcount; ++i) raw_indices[i] = static_cast<VG_Index>(i);
             }
 
+            // Convertir TRIANGLE_STRIP / TRIANGLE_FAN a lista de triángulos
+            std::vector<VG_Index> tri_indices;
+            if (mode == 4) {
+                const VG_Size usable = (raw_indices.size() / 3) * 3;
+                tri_indices.assign(raw_indices.begin(), raw_indices.begin() + static_cast<std::ptrdiff_t>(usable));
+            } else if (mode == 5 && raw_indices.size() >= 3) {
+                for (VG_Size i = 0; i + 2 < raw_indices.size(); ++i) {
+                    const VG_Index a = raw_indices[i];
+                    const VG_Index b = (i & 1) ? raw_indices[i + 2] : raw_indices[i + 1];
+                    const VG_Index c = (i & 1) ? raw_indices[i + 1] : raw_indices[i + 2];
+                    if (a != b && b != c && a != c) {
+                        tri_indices.push_back(a);
+                        tri_indices.push_back(b);
+                        tri_indices.push_back(c);
+                    }
+                }
+            } else if (mode == 6 && raw_indices.size() >= 3) {
+                for (VG_Size i = 1; i + 1 < raw_indices.size(); ++i) {
+                    const VG_Index a = raw_indices[0];
+                    const VG_Index b = raw_indices[i];
+                    const VG_Index c = raw_indices[i + 1];
+                    if (a != b && b != c && a != c) {
+                        tri_indices.push_back(a);
+                        tri_indices.push_back(b);
+                        tri_indices.push_back(c);
+                    }
+                }
+            }
+            if (tri_indices.size() < 3) continue;
+
             const VG_Index base_vertex = static_cast<VG_Index>(out_mesh.m_positions.size());
-            const VG_Size vcount = pos_acc.m_count;
             out_mesh.m_positions.reserve(base_vertex + vcount);
             for (VG_Size i = 0; i < vcount; ++i) {
                 const uint8_t* p = bin_ptr + pos_base + i * pos_stride;
-                out_mesh.m_positions.emplace_back(
+                VG_Vec3 vp(
                     detail::glb_io::readF32LE(p + 0),
                     detail::glb_io::readF32LE(p + 4),
                     detail::glb_io::readF32LE(p + 8)
                 );
+                if (apply_xform) vp = VG_Vec3(xform * VG_Vec4(vp, 1.0f));
+                out_mesh.m_positions.push_back(vp);
             }
 
-            // NORMAL
-            out_mesh.m_normals.resize(base_vertex + vcount, VG_Vec3(0.0f, 1.0f, 0.0f));
+            // NORMAL (calcular suave por primitiva si falta)
+            out_mesh.m_normals.resize(base_vertex + vcount, VG_Vec3(0.0f));
+            bool prim_has_normals = false;
             const int64_t nrm_acc_idx = detail::glb_io::extractIntTopLevel(attr_obj, "NORMAL", -1);
             if (nrm_acc_idx >= 0 && static_cast<VG_Size>(nrm_acc_idx) < accessors.size()) {
                 const auto& acc = accessors[static_cast<VG_Size>(nrm_acc_idx)];
-                if (acc.m_component_type == 5126u && acc.m_count >= vcount &&
-                    acc.m_buffer_view >= 0 && static_cast<VG_Size>(acc.m_buffer_view) < buffer_views.size()) {
-                    const auto& bv = buffer_views[static_cast<VG_Size>(acc.m_buffer_view)];
-                    const VG_Size stride = (bv.m_byte_stride >= 12) ? bv.m_byte_stride : 12;
-                    const VG_Size base = bv.m_byte_offset + acc.m_byte_offset;
-                    if (base + (vcount - 1) * stride + 12 <= bin_len) {
-                        any_normals = true;
-                        for (VG_Size i = 0; i < vcount; ++i) {
-                            const uint8_t* p = bin_ptr + base + i * stride;
-                            out_mesh.m_normals[base_vertex + i] = VG_Vec3(
-                                detail::glb_io::readF32LE(p + 0),
-                                detail::glb_io::readF32LE(p + 4),
-                                detail::glb_io::readF32LE(p + 8)
-                            );
+                VG_Size base = 0, stride = 0;
+                if (acc.m_component_type == 5126u && !acc.m_has_sparse && acc.m_count >= vcount &&
+                    (acc.m_type.empty() || acc.m_type == "VEC3") &&
+                    validBv(acc.m_buffer_view, acc.m_byte_offset, vcount, 12, base, stride)) {
+                    prim_has_normals = true;
+                    any_normals = true;
+                    for (VG_Size i = 0; i < vcount; ++i) {
+                        const uint8_t* p = bin_ptr + base + i * stride;
+                        VG_Vec3 vn(
+                            detail::glb_io::readF32LE(p + 0),
+                            detail::glb_io::readF32LE(p + 4),
+                            detail::glb_io::readF32LE(p + 8)
+                        );
+                        if (apply_xform) {
+                            vn = nrm_mat * vn;
+                            const VG_Real nl = glm::length(vn);
+                            vn = (nl > 1e-6f) ? (vn / nl) : VG_Vec3(0.0f, 1.0f, 0.0f);
                         }
+                        out_mesh.m_normals[base_vertex + i] = vn;
                     }
                 }
             }
+            if (!prim_has_normals) {
+                for (VG_Size t = 0; t + 2 < tri_indices.size(); t += 3) {
+                    const VG_Index i0 = base_vertex + tri_indices[t];
+                    const VG_Index i1 = base_vertex + (flip_wind ? tri_indices[t + 2] : tri_indices[t + 1]);
+                    const VG_Index i2 = base_vertex + (flip_wind ? tri_indices[t + 1] : tri_indices[t + 2]);
+                    const VG_Vec3 fn = glm::cross(out_mesh.m_positions[i1] - out_mesh.m_positions[i0], out_mesh.m_positions[i2] - out_mesh.m_positions[i0]);
+                    out_mesh.m_normals[i0] += fn;
+                    out_mesh.m_normals[i1] += fn;
+                    out_mesh.m_normals[i2] += fn;
+                }
+                for (VG_Size i = 0; i < vcount; ++i) {
+                    VG_Vec3& n = out_mesh.m_normals[base_vertex + i];
+                    const VG_Real l2 = glm::dot(n, n);
+                    n = (l2 > 1e-24f) ? (n / std::sqrt(l2)) : VG_Vec3(0.0f, 1.0f, 0.0f);
+                }
+                any_normals = true;
+            }
 
-            // TEXCOORD_0
+            // TEXCOORD_0 (soporta FLOAT, normalized UBYTE 5121 y USHORT 5123)
             out_mesh.m_uvs.resize(base_vertex + vcount, VG_Vec2(0.0f));
             const int64_t uv_acc_idx = detail::glb_io::extractIntTopLevel(attr_obj, "TEXCOORD_0", -1);
             if (uv_acc_idx >= 0 && static_cast<VG_Size>(uv_acc_idx) < accessors.size()) {
                 const auto& acc = accessors[static_cast<VG_Size>(uv_acc_idx)];
-                if (acc.m_component_type == 5126u && acc.m_count >= vcount &&
-                    acc.m_buffer_view >= 0 && static_cast<VG_Size>(acc.m_buffer_view) < buffer_views.size()) {
-                    const auto& bv = buffer_views[static_cast<VG_Size>(acc.m_buffer_view)];
-                    const VG_Size stride = (bv.m_byte_stride >= 8) ? bv.m_byte_stride : 8;
-                    const VG_Size base = bv.m_byte_offset + acc.m_byte_offset;
-                    if (base + (vcount - 1) * stride + 8 <= bin_len) {
-                        any_uvs = true;
-                        for (VG_Size i = 0; i < vcount; ++i) {
-                            const uint8_t* p = bin_ptr + base + i * stride;
-                            out_mesh.m_uvs[base_vertex + i] = VG_Vec2(
-                                detail::glb_io::readF32LE(p + 0),
-                                detail::glb_io::readF32LE(p + 4)
-                            );
+                const VG_Size uv_elem = (acc.m_component_type == 5126u) ? 8
+                                      : (acc.m_component_type == 5123u) ? 4
+                                      : (acc.m_component_type == 5121u) ? 2 : 0;
+                VG_Size base = 0, stride = 0;
+                if (uv_elem > 0 && !acc.m_has_sparse && acc.m_count >= vcount &&
+                    (acc.m_type.empty() || acc.m_type == "VEC2") &&
+                    validBv(acc.m_buffer_view, acc.m_byte_offset, vcount, uv_elem, base, stride)) {
+                    any_uvs = true;
+                    for (VG_Size i = 0; i < vcount; ++i) {
+                        const uint8_t* p = bin_ptr + base + i * stride;
+                        if (acc.m_component_type == 5126u) {
+                            out_mesh.m_uvs[base_vertex + i] = VG_Vec2(detail::glb_io::readF32LE(p), detail::glb_io::readF32LE(p + 4));
+                        } else if (acc.m_component_type == 5123u) {
+                            out_mesh.m_uvs[base_vertex + i] = VG_Vec2(detail::glb_io::readU16LE(p), detail::glb_io::readU16LE(p + 2)) / 65535.0f;
+                        } else {
+                            out_mesh.m_uvs[base_vertex + i] = VG_Vec2(p[0], p[1]) / 255.0f;
                         }
                     }
                 }
             }
 
-            // TANGENT (opcional)
+            // TANGENT (solo conservar si todas las primitivas proveen tangentes válidas)
+            bool prim_has_tangents = false;
             const int64_t tan_acc_idx = detail::glb_io::extractIntTopLevel(attr_obj, "TANGENT", -1);
             if (tan_acc_idx >= 0 && static_cast<VG_Size>(tan_acc_idx) < accessors.size()) {
                 const auto& acc = accessors[static_cast<VG_Size>(tan_acc_idx)];
-                if (acc.m_component_type == 5126u && acc.m_count >= vcount &&
-                    acc.m_buffer_view >= 0 && static_cast<VG_Size>(acc.m_buffer_view) < buffer_views.size()) {
-                    const auto& bv = buffer_views[static_cast<VG_Size>(acc.m_buffer_view)];
-                    const VG_Size stride = (bv.m_byte_stride >= 16) ? bv.m_byte_stride : 16;
-                    const VG_Size base = bv.m_byte_offset + acc.m_byte_offset;
-                    if (base + (vcount - 1) * stride + 16 <= bin_len) {
-                        any_tangents = true;
-                        out_mesh.m_tangents.resize(base_vertex + vcount, VG_Vec4(1.0f, 0.0f, 0.0f, 1.0f));
-                        for (VG_Size i = 0; i < vcount; ++i) {
-                            const uint8_t* p = bin_ptr + base + i * stride;
-                            out_mesh.m_tangents[base_vertex + i] = VG_Vec4(
-                                detail::glb_io::readF32LE(p + 0),
-                                detail::glb_io::readF32LE(p + 4),
-                                detail::glb_io::readF32LE(p + 8),
-                                detail::glb_io::readF32LE(p + 12)
-                            );
+                VG_Size base = 0, stride = 0;
+                if (acc.m_component_type == 5126u && !acc.m_has_sparse && acc.m_count >= vcount &&
+                    (acc.m_type.empty() || acc.m_type == "VEC4") &&
+                    validBv(acc.m_buffer_view, acc.m_byte_offset, vcount, 16, base, stride)) {
+                    prim_has_tangents = true;
+                    any_tangents = true;
+                    out_mesh.m_tangents.resize(base_vertex + vcount, VG_Vec4(1.0f, 0.0f, 0.0f, 1.0f));
+                    for (VG_Size i = 0; i < vcount; ++i) {
+                        const uint8_t* p = bin_ptr + base + i * stride;
+                        VG_Vec3 tv(detail::glb_io::readF32LE(p), detail::glb_io::readF32LE(p + 4), detail::glb_io::readF32LE(p + 8));
+                        VG_Real tw = detail::glb_io::readF32LE(p + 12);
+                        if (apply_xform) {
+                            tv = m3 * tv;
+                            const VG_Real tl = glm::length(tv);
+                            tv = (tl > 1e-6f) ? (tv / tl) : VG_Vec3(1.0f, 0.0f, 0.0f);
+                            if (flip_wind) tw = -tw;
                         }
+                        out_mesh.m_tangents[base_vertex + i] = VG_Vec4(tv, tw);
                     }
                 }
             }
+            if (!prim_has_tangents) {
+                all_have_tangents = false;
+            }
 
-            // JOINTS_0 y WEIGHTS_0
+            // JOINTS_0 y WEIGHTS_0 (primitivas sin skinning quedan con peso 0 para mantenerse en bind pose)
             out_mesh.m_joint_indices.resize(base_vertex + vcount, VG_UVec4(0u));
-            out_mesh.m_joint_weights.resize(base_vertex + vcount, VG_Vec4(1.0f, 0.0f, 0.0f, 0.0f));
+            out_mesh.m_joint_weights.resize(base_vertex + vcount, VG_Vec4(0.0f));
             const int64_t j_acc_idx = detail::glb_io::extractIntTopLevel(attr_obj, "JOINTS_0", -1);
             const int64_t w_acc_idx = detail::glb_io::extractIntTopLevel(attr_obj, "WEIGHTS_0", -1);
             if (j_acc_idx >= 0 && w_acc_idx >= 0 &&
@@ -708,109 +896,126 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
                 static_cast<VG_Size>(w_acc_idx) < accessors.size()) {
                 const auto& j_acc = accessors[static_cast<VG_Size>(j_acc_idx)];
                 const auto& w_acc = accessors[static_cast<VG_Size>(w_acc_idx)];
-                if (j_acc.m_count >= vcount && w_acc.m_count >= vcount &&
-                    j_acc.m_buffer_view >= 0 && w_acc.m_buffer_view >= 0 &&
-                    static_cast<VG_Size>(j_acc.m_buffer_view) < buffer_views.size() &&
-                    static_cast<VG_Size>(w_acc.m_buffer_view) < buffer_views.size()) {
-                    const auto& j_bv = buffer_views[static_cast<VG_Size>(j_acc.m_buffer_view)];
-                    const auto& w_bv = buffer_views[static_cast<VG_Size>(w_acc.m_buffer_view)];
-                    const VG_Size j_elem = (j_acc.m_component_type == 5121u) ? 4 : 8;
-                    const VG_Size j_stride = (j_bv.m_byte_stride >= j_elem) ? j_bv.m_byte_stride : j_elem;
-                    const VG_Size j_base = j_bv.m_byte_offset + j_acc.m_byte_offset;
-
-                    const VG_Size w_elem = (w_acc.m_component_type == 5121u) ? 4
-                                         : (w_acc.m_component_type == 5123u) ? 8 : 16;
-                    const VG_Size w_stride = (w_bv.m_byte_stride >= w_elem) ? w_bv.m_byte_stride : w_elem;
-                    const VG_Size w_base = w_bv.m_byte_offset + w_acc.m_byte_offset;
-
-                    if (j_base + (vcount - 1) * j_stride + j_elem <= bin_len &&
-                        w_base + (vcount - 1) * w_stride + w_elem <= bin_len) {
-                        any_skinning = true;
-                        for (VG_Size i = 0; i < vcount; ++i) {
-                            const uint8_t* jp = bin_ptr + j_base + i * j_stride;
-                            if (j_acc.m_component_type == 5121u) {
-                                out_mesh.m_joint_indices[base_vertex + i] = VG_UVec4(jp[0], jp[1], jp[2], jp[3]);
-                            } else if (j_acc.m_component_type == 5123u) {
-                                out_mesh.m_joint_indices[base_vertex + i] = VG_UVec4(
-                                    detail::glb_io::readU16LE(jp + 0),
-                                    detail::glb_io::readU16LE(jp + 2),
-                                    detail::glb_io::readU16LE(jp + 4),
-                                    detail::glb_io::readU16LE(jp + 6)
-                                );
-                            }
-
-                            const uint8_t* wp = bin_ptr + w_base + i * w_stride;
-                            VG_Vec4 w(0.0f);
-                            if (w_acc.m_component_type == 5126u) {
-                                w = VG_Vec4(
-                                    detail::glb_io::readF32LE(wp + 0),
-                                    detail::glb_io::readF32LE(wp + 4),
-                                    detail::glb_io::readF32LE(wp + 8),
-                                    detail::glb_io::readF32LE(wp + 12)
-                                );
-                            } else if (w_acc.m_component_type == 5121u) {
-                                w = VG_Vec4(wp[0], wp[1], wp[2], wp[3]) / 255.0f;
-                            } else if (w_acc.m_component_type == 5123u) {
-                                w = VG_Vec4(
-                                    detail::glb_io::readU16LE(wp + 0),
-                                    detail::glb_io::readU16LE(wp + 2),
-                                    detail::glb_io::readU16LE(wp + 4),
-                                    detail::glb_io::readU16LE(wp + 6)
-                                ) / 65535.0f;
-                            }
-                            const VG_Real sum = w.x + w.y + w.z + w.w;
-                            if (sum > 1e-6f) {
-                                w /= sum;
-                            }
-                            out_mesh.m_joint_weights[base_vertex + i] = w;
+                const VG_Size j_elem = (j_acc.m_component_type == 5121u) ? 4
+                                     : (j_acc.m_component_type == 5123u) ? 8 : 0;
+                const VG_Size w_elem = (w_acc.m_component_type == 5121u) ? 4
+                                     : (w_acc.m_component_type == 5123u) ? 8
+                                     : (w_acc.m_component_type == 5126u) ? 16 : 0;
+                VG_Size j_base = 0, j_stride = 0, w_base = 0, w_stride = 0;
+                if (j_elem > 0 && w_elem > 0 && !j_acc.m_has_sparse && !w_acc.m_has_sparse &&
+                    j_acc.m_count >= vcount && w_acc.m_count >= vcount &&
+                    validBv(j_acc.m_buffer_view, j_acc.m_byte_offset, vcount, j_elem, j_base, j_stride) &&
+                    validBv(w_acc.m_buffer_view, w_acc.m_byte_offset, vcount, w_elem, w_base, w_stride)) {
+                    any_skinning = true;
+                    for (VG_Size i = 0; i < vcount; ++i) {
+                        const uint8_t* jp = bin_ptr + j_base + i * j_stride;
+                        if (j_acc.m_component_type == 5121u) {
+                            out_mesh.m_joint_indices[base_vertex + i] = VG_UVec4(jp[0], jp[1], jp[2], jp[3]);
+                        } else {
+                            out_mesh.m_joint_indices[base_vertex + i] = VG_UVec4(
+                                detail::glb_io::readU16LE(jp + 0),
+                                detail::glb_io::readU16LE(jp + 2),
+                                detail::glb_io::readU16LE(jp + 4),
+                                detail::glb_io::readU16LE(jp + 6)
+                            );
                         }
+
+                        const uint8_t* wp = bin_ptr + w_base + i * w_stride;
+                        VG_Vec4 w(0.0f);
+                        if (w_acc.m_component_type == 5126u) {
+                            w = VG_Vec4(
+                                detail::glb_io::readF32LE(wp + 0),
+                                detail::glb_io::readF32LE(wp + 4),
+                                detail::glb_io::readF32LE(wp + 8),
+                                detail::glb_io::readF32LE(wp + 12)
+                            );
+                        } else if (w_acc.m_component_type == 5121u) {
+                            w = VG_Vec4(wp[0], wp[1], wp[2], wp[3]) / 255.0f;
+                        } else {
+                            w = VG_Vec4(
+                                detail::glb_io::readU16LE(wp + 0),
+                                detail::glb_io::readU16LE(wp + 2),
+                                detail::glb_io::readU16LE(wp + 4),
+                                detail::glb_io::readU16LE(wp + 6)
+                            ) / 65535.0f;
+                        }
+                        w = glm::max(w, VG_Vec4(0.0f));
+                        const VG_Real sum = w.x + w.y + w.z + w.w;
+                        if (sum > 1e-6f) {
+                            w /= sum;
+                        }
+                        out_mesh.m_joint_weights[base_vertex + i] = w;
                     }
                 }
             }
 
-            // Índices y SubMesh
+            // Append índices validados y submesh
             const VG_Index idx_offset = static_cast<VG_Index>(out_mesh.m_indices.size());
-            const int64_t idx_acc_idx = detail::glb_io::extractIntTopLevel(prim_obj, "indices", -1);
-            if (idx_acc_idx >= 0 && static_cast<VG_Size>(idx_acc_idx) < accessors.size()) {
-                const auto& idx_acc = accessors[static_cast<VG_Size>(idx_acc_idx)];
-                if (idx_acc.m_buffer_view >= 0 &&
-                    static_cast<VG_Size>(idx_acc.m_buffer_view) < buffer_views.size()) {
-                    const auto& idx_bv = buffer_views[static_cast<VG_Size>(idx_acc.m_buffer_view)];
-                    const VG_Size idx_base = idx_bv.m_byte_offset + idx_acc.m_byte_offset;
-                    out_mesh.m_indices.reserve(out_mesh.m_indices.size() + idx_acc.m_count);
-                    if (idx_acc.m_component_type == 5121u && idx_base + idx_acc.m_count <= bin_len) {
-                        for (VG_Size i = 0; i < idx_acc.m_count; ++i) {
-                            out_mesh.m_indices.push_back(base_vertex + static_cast<VG_Index>(bin_ptr[idx_base + i]));
-                        }
-                    } else if (idx_acc.m_component_type == 5123u && idx_base + idx_acc.m_count * 2 <= bin_len) {
-                        for (VG_Size i = 0; i < idx_acc.m_count; ++i) {
-                            out_mesh.m_indices.push_back(base_vertex + static_cast<VG_Index>(detail::glb_io::readU16LE(bin_ptr + idx_base + i * 2)));
-                        }
-                    } else if (idx_acc.m_component_type == 5125u && idx_base + idx_acc.m_count * 4 <= bin_len) {
-                        for (VG_Size i = 0; i < idx_acc.m_count; ++i) {
-                            out_mesh.m_indices.push_back(base_vertex + detail::glb_io::readU32LE(bin_ptr + idx_base + i * 4));
+            out_mesh.m_indices.reserve(out_mesh.m_indices.size() + tri_indices.size());
+            for (VG_Size t = 0; t + 2 < tri_indices.size(); t += 3) {
+                out_mesh.m_indices.push_back(base_vertex + tri_indices[t]);
+                out_mesh.m_indices.push_back(base_vertex + (flip_wind ? tri_indices[t + 2] : tri_indices[t + 1]));
+                out_mesh.m_indices.push_back(base_vertex + (flip_wind ? tri_indices[t + 1] : tri_indices[t + 2]));
+            }
+
+            VG_SubMesh sub{};
+            sub.m_index_offset = idx_offset;
+            sub.m_index_count = static_cast<VG_Index>(tri_indices.size());
+            const int64_t mat_i = detail::glb_io::extractIntTopLevel(prim_obj, "material", -1);
+            sub.m_material_index = (mat_i >= 0 && static_cast<VG_Size>(mat_i) < out_asset.m_materials.size())
+                ? static_cast<VG_SignedIndex>(mat_i)
+                : -1;
+            out_mesh.m_submeshes.push_back(sub);
+            any_prim_appended = true;
+        }
+    };
+
+    // Recorrer escena activa si existe (aplica transforms de nodo a mallas no-skinned e instancias)
+    bool emitted_via_scene = false;
+    std::string scenes_sec;
+    if (!out_asset.m_nodes.empty() && detail::glb_io::extractSectionTopLevel(json_text, "scenes", '[', ']', scenes_sec)) {
+        const auto scene_objs = detail::glb_io::splitTopLevelObjects(scenes_sec);
+        const int64_t active_scene_idx = detail::glb_io::extractIntTopLevel(json_text, "scene", 0);
+        if (active_scene_idx >= 0 && static_cast<VG_Size>(active_scene_idx) < scene_objs.size()) {
+            const auto root_nodes = detail::glb_io::extractIntArrayTopLevel(scene_objs[static_cast<VG_Size>(active_scene_idx)], "nodes");
+            if (!root_nodes.empty()) {
+                emitted_via_scene = true;
+                std::vector<uint8_t> visited(out_asset.m_nodes.size(), 0);
+                std::vector<std::pair<VG_Index, VG_Mat4>> stack;
+                for (int64_t r : root_nodes) {
+                    if (r >= 0 && static_cast<VG_Size>(r) < out_asset.m_nodes.size()) {
+                        stack.emplace_back(static_cast<VG_Index>(r), VG_Mat4(1.0f));
+                    }
+                }
+                while (!stack.empty()) {
+                    const auto [nidx, parent_m] = stack.back();
+                    stack.pop_back();
+                    if (visited[nidx]) continue;
+                    visited[nidx] = 1;
+                    const VG_GlbNode& node = out_asset.m_nodes[nidx];
+                    const VG_Mat4 world_m = parent_m * node.localTransform();
+                    if (node.m_mesh_index >= 0 && static_cast<VG_Size>(node.m_mesh_index) < mesh_objs.size()) {
+                        const bool is_skinned = (node.m_skin_index >= 0);
+                        appendMeshWithTransform(mesh_objs[static_cast<VG_Size>(node.m_mesh_index)], world_m, !is_skinned);
+                    }
+                    for (VG_Index ch : node.m_children) {
+                        if (ch < out_asset.m_nodes.size() && !visited[ch]) {
+                            stack.emplace_back(ch, world_m);
                         }
                     }
                 }
-            } else {
-                out_mesh.m_indices.reserve(out_mesh.m_indices.size() + vcount);
-                for (VG_Size i = 0; i < vcount; ++i) {
-                    out_mesh.m_indices.push_back(base_vertex + static_cast<VG_Index>(i));
-                }
-            }
-
-            const VG_Index idx_count = static_cast<VG_Index>(out_mesh.m_indices.size()) - idx_offset;
-            if (idx_count >= 3) {
-                VG_SubMesh sub{};
-                sub.m_index_offset = idx_offset;
-                sub.m_index_count = idx_count;
-                sub.m_material_index = static_cast<VG_SignedIndex>(detail::glb_io::extractIntTopLevel(prim_obj, "material", -1));
-                out_mesh.m_submeshes.push_back(sub);
             }
         }
     }
 
+    if (!emitted_via_scene || !any_prim_appended) {
+        for (const std::string& mesh_obj : mesh_objs) {
+            appendMeshWithTransform(mesh_obj, VG_Mat4(1.0f), false);
+        }
+    }
+
     if (out_mesh.m_positions.empty() || out_mesh.m_indices.size() < 3) {
+        out_asset.clear();
         return false;
     }
 
@@ -820,10 +1025,8 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
     if (!any_uvs) {
         out_mesh.m_uvs.clear();
     }
-    if (!any_tangents) {
+    if (!any_tangents || !all_have_tangents) {
         out_mesh.m_tangents.clear();
-    } else if (out_mesh.m_tangents.size() < out_mesh.m_positions.size()) {
-        out_mesh.m_tangents.resize(out_mesh.m_positions.size(), VG_Vec4(1.0f, 0.0f, 0.0f, 1.0f));
     }
     if (!any_skinning) {
         out_mesh.m_joint_indices.clear();

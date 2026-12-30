@@ -6,10 +6,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Opciones de compilación y optimización SIMD (solo para targets propios del motor)
+option(VG_ENABLE_AVX2 "Enable AVX2/FMA SIMD flags on x86/x64" ON)
+set(VG_IS_X86 FALSE)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86|i[3-6]86")
+    set(VG_IS_X86 TRUE)
+endif()
 if(MSVC)
-    set(VG_COMPILE_OPTIONS /W4 /arch:AVX2 /fp:fast)
+    set(VG_COMPILE_OPTIONS /W4 /fp:precise)
+    if(VG_ENABLE_AVX2 AND VG_IS_X86)
+        list(APPEND VG_COMPILE_OPTIONS /arch:AVX2)
+    endif()
 else()
-    set(VG_COMPILE_OPTIONS -Wall -Wextra -Wpedantic -mavx2 -mfma -ffast-math)
+    set(VG_COMPILE_OPTIONS -Wall -Wextra -Wpedantic -fno-math-errno -fno-trapping-math)
+    if(VG_ENABLE_AVX2 AND VG_IS_X86)
+        list(APPEND VG_COMPILE_OPTIONS -mavx2 -mfma)
+    endif()
 endif()
 
 # Dependencias externas (FetchContent)
@@ -55,6 +66,9 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(imguizmo)
+if(TARGET imguizmo)
+    set_target_properties(imguizmo PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
 
 add_library(vg_imgui_rl STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -110,4 +124,4 @@ add_executable(vg_unit_tests
 )
 target_compile_options(vg_unit_tests PRIVATE ${VG_COMPILE_OPTIONS})
 target_link_libraries(vg_unit_tests PRIVATE vg_engine)
-add_test(NAME vg_unit_tests COMMAND vg_unit_tests)
+add_test(NAME vg_unit_tests COMMAND vg_unit_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

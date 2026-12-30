@@ -32,17 +32,17 @@ inline Matrix vg_glmToRaylibMatrix(const VG_Mat4& g) {
 struct VG_PbrRenderSettings {
     bool m_enabled = true;
     bool m_shadows_enabled = true;
-    float m_exposure = 1.14f;
-    float m_shadow_bias = 0.0014f;
-    float m_shadow_extent_m = 20.0f;
-    float m_ambient_strength = 0.58f;
+    float m_exposure = 1.04f;
+    float m_shadow_bias = 0.0008f;
+    float m_shadow_extent_m = 14.0f;
+    float m_ambient_strength = 0.42f;
     float m_normal_strength = 1.0f;
     float m_sss_strength = 1.0f;       // Multiplicador global de Subsurface Scattering (piel/músculo)
-    float m_rim_strength = 0.32f;      // Luz de contorno de estudio para profundidad escultórica
+    float m_rim_strength = 0.30f;      // Luz de contorno de estudio para profundidad escultórica
     bool m_point_light_enabled = true;
     VG_Vec3 m_point_light_pos{1.9f, 2.3f, 2.5f};
-    VG_Vec3 m_point_light_rgb{1.0f, 0.86f, 0.70f};
-    float m_point_light_intensity = 14.0f;
+    VG_Vec3 m_point_light_rgb{1.0f, 0.88f, 0.74f};
+    float m_point_light_intensity = 3.0f;
 };
 
 // Capas anatómicas visibles del humano biomecánico en el renderizador PBR
@@ -301,7 +301,7 @@ struct VG_PbrAssetGpu {
         }
     }
 
-    // Actualiza en vivo los buffers VBO de posición y normal tras el skinning en CPU
+    // Actualiza en vivo los buffers VBO de posición, normal y tangentes TBN tras el skinning en CPU
     void updateDynamicVertices(
         const std::vector<VG_Vec3>& positions,
         const std::vector<VG_Vec3>& normals
@@ -325,9 +325,34 @@ struct VG_PbrAssetGpu {
                     sm.m_mesh.normals[k * 3 + 2] = n.z;
                 }
             }
+            if (sm.m_mesh.tangents != nullptr && sm.m_mesh.texcoords != nullptr) {
+                for (VG_Size k = 0; k + 2 < vcount; k += 3) {
+                    const VG_Vec3 p0(sm.m_mesh.vertices[(k + 0) * 3 + 0], sm.m_mesh.vertices[(k + 0) * 3 + 1], sm.m_mesh.vertices[(k + 0) * 3 + 2]);
+                    const VG_Vec3 p1(sm.m_mesh.vertices[(k + 1) * 3 + 0], sm.m_mesh.vertices[(k + 1) * 3 + 1], sm.m_mesh.vertices[(k + 1) * 3 + 2]);
+                    const VG_Vec3 p2(sm.m_mesh.vertices[(k + 2) * 3 + 0], sm.m_mesh.vertices[(k + 2) * 3 + 1], sm.m_mesh.vertices[(k + 2) * 3 + 2]);
+                    const VG_Vec2 uv0(sm.m_mesh.texcoords[(k + 0) * 2 + 0], sm.m_mesh.texcoords[(k + 0) * 2 + 1]);
+                    const VG_Vec2 uv1(sm.m_mesh.texcoords[(k + 1) * 2 + 0], sm.m_mesh.texcoords[(k + 1) * 2 + 1]);
+                    const VG_Vec2 uv2(sm.m_mesh.texcoords[(k + 2) * 2 + 0], sm.m_mesh.texcoords[(k + 2) * 2 + 1]);
+                    for (VG_Size c = 0; c < 3; ++c) {
+                        const VG_Size idx = k + c;
+                        const VG_Vec3 nrm = has_nrm
+                            ? VG_Vec3(sm.m_mesh.normals[idx * 3 + 0], sm.m_mesh.normals[idx * 3 + 1], sm.m_mesh.normals[idx * 3 + 2])
+                            : VG_Vec3(0.0f, 1.0f, 0.0f);
+                        VG_Vec4 tv;
+                        detail::computeTriangleTangent(p0, p1, p2, uv0, uv1, uv2, nrm, tv);
+                        sm.m_mesh.tangents[idx * 4 + 0] = tv.x;
+                        sm.m_mesh.tangents[idx * 4 + 1] = tv.y;
+                        sm.m_mesh.tangents[idx * 4 + 2] = tv.z;
+                        sm.m_mesh.tangents[idx * 4 + 3] = tv.w;
+                    }
+                }
+            }
             UpdateMeshBuffer(sm.m_mesh, 0, sm.m_mesh.vertices, static_cast<int>(vcount * 3 * sizeof(float)), 0);
             if (has_nrm) {
                 UpdateMeshBuffer(sm.m_mesh, 2, sm.m_mesh.normals, static_cast<int>(vcount * 3 * sizeof(float)), 0);
+            }
+            if (sm.m_mesh.tangents != nullptr && sm.m_mesh.vboId[4] != 0) {
+                UpdateMeshBuffer(sm.m_mesh, 4, sm.m_mesh.tangents, static_cast<int>(vcount * 4 * sizeof(float)), 0);
             }
         }
     }
@@ -379,8 +404,10 @@ void main() {
     vec4 wp = matModel * vec4(vertexPosition, 1.0);
     vWorldPos = wp.xyz;
     mat3 nmat = mat3(matNormal);
-    vNormal = normalize(nmat * vertexNormal);
-    vTangent = normalize(mat3(matModel) * vertexTangent.xyz);
+    vec3 wn = nmat * vertexNormal;
+    vNormal = (length(wn) > 1e-5) ? normalize(wn) : vec3(0.0, 1.0, 0.0);
+    vec3 wt = mat3(matModel) * vertexTangent.xyz;
+    vTangent = (length(wt) > 1e-5) ? normalize(wt) : vec3(1.0, 0.0, 0.0);
     vTangentSign = (abs(vertexTangent.w) > 0.1) ? vertexTangent.w : 1.0;
     vTexCoord = vertexTexCoord;
     vLightSpacePos = uLightVP * wp;
@@ -534,7 +561,7 @@ vec3 acesToneMap(vec3 x) {
 
 void main() {
     vec2 uv = vTexCoord * uUvScale;
-    vec3 Ng = normalize(vNormal);
+    vec3 Ng = (length(vNormal) > 1e-5) ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
     vec3 N = Ng;
 
     if (uUseNormalMap != 0 && uNormalScale > 0.001) {
@@ -546,11 +573,13 @@ void main() {
             mat3 TBN = mat3(T, B, Ng);
             vec3 mapN = texture(uNormalMap, uv).xyz * 2.0 - 1.0;
             mapN.xy *= uNormalScale;
-            N = normalize(TBN * mapN);
+            vec3 tn = TBN * mapN;
+            N = (length(tn) > 1e-5) ? normalize(tn) : Ng;
         }
     }
 
-    vec3 V = normalize(uViewPos - vWorldPos);
+    vec3 viewVec = uViewPos - vWorldPos;
+    vec3 V = (length(viewVec) > 1e-5) ? normalize(viewVec) : vec3(0.0, 0.0, 1.0);
 
     vec3 albedo = uBaseColor.rgb;
     if (uUseAlbedoMap != 0) {
@@ -628,13 +657,19 @@ void main() {
             return false;
         }
 
-        // FBO de profundidad 2048x2048 para Shadow Mapping
+        // FBO 2048x2048 para Shadow Mapping (con attachment de color mínimo para máxima completitud OpenGL 3.3)
         m_shadow_fbo = rlLoadFramebuffer();
         if (m_shadow_fbo == 0) return false;
         rlEnableFramebuffer(m_shadow_fbo);
+        m_shadow_color_tex = rlLoadTexture(nullptr, m_shadow_size, m_shadow_size, RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE, 1);
+        rlFramebufferAttach(m_shadow_fbo, m_shadow_color_tex, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
         m_shadow_depth_tex = rlLoadTextureDepth(m_shadow_size, m_shadow_size, false);
         rlFramebufferAttach(m_shadow_fbo, m_shadow_depth_tex, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+        const bool fbo_ok = rlFramebufferComplete(m_shadow_fbo);
         rlDisableFramebuffer();
+        if (!fbo_ok) {
+            TraceLog(LOG_WARNING, "VG_PbrRenderer: Shadow FBO incompleto; sombras desactivadas.");
+        }
 
         // Cachear uniform locations
         m_loc_shadow_light_vp = GetShaderLocation(m_shadow_shader, "uLightVP");
@@ -716,6 +751,10 @@ void main() {
         m_pbr_mat.shader = Shader{};
         UnloadShader(m_shadow_shader);
         UnloadShader(m_pbr_shader);
+        if (m_shadow_color_tex != 0) {
+            rlUnloadTexture(m_shadow_color_tex);
+            m_shadow_color_tex = 0;
+        }
         if (m_shadow_depth_tex != 0) {
             rlUnloadTexture(m_shadow_depth_tex);
             m_shadow_depth_tex = 0;
@@ -810,6 +849,7 @@ void main() {
     void drawGroundPlane(VG_Real ground_y_m) {
         if (!m_initialized) return;
         bindSimpleMaterial(VG_Vec4(0.24f, 0.26f, 0.30f, 1.0f), 0.05f, 0.84f, 0.0f, VG_Vec3(0.0f));
+        ensureShadowMapBound();
         const VG_Mat4 model = glm::translate(VG_Mat4(1.0f), VG_Vec3(0.0f, ground_y_m - 0.002f, 0.0f));
         DrawMesh(m_ground_mesh, m_pbr_mat, vg_glmToRaylibMatrix(model));
     }
@@ -833,6 +873,7 @@ void main() {
                     ? VG_Vec4(0.42f, 0.45f, 0.50f, 1.0f)
                     : (sleeping ? VG_Vec4(0.32f, 0.62f, 0.46f, 1.0f) : VG_Vec4(0.86f, 0.58f, 0.22f, 1.0f));
                 bindSimpleMaterial(col, is_static ? 0.15f : 0.35f, is_static ? 0.68f : 0.38f, 0.0f, VG_Vec3(0.0f));
+                ensureShadowMapBound();
                 DrawMesh(m_box_mesh, m_pbr_mat, xf);
             }
         }
@@ -861,6 +902,7 @@ void main() {
             const bool is_tendon = (mname.find("tendon") != std::string::npos || mname.find("ligament") != std::string::npos);
 
             if (layer_filter != nullptr && gpu.m_has_anatomical_layers) {
+                if (layer_filter->m_skin_mode == 2 && !is_skin && !layer_filter->m_show_physics_fibers) continue;
                 if (is_skin && layer_filter->m_skin_mode != 2) continue;
                 if (is_bone && !layer_filter->m_show_bones) continue;
                 if (is_muscle && !layer_filter->m_show_muscles) continue;
@@ -955,7 +997,7 @@ void main() {
             rlEnableTexture(mr_tex.id);
             rlActiveTextureSlot(3);
             rlEnableTexture(ao_tex.id);
-            rlActiveTextureSlot(0);
+            ensureShadowMapBound();
 
             m_pbr_mat.maps[MATERIAL_MAP_DIFFUSE].texture = albedo_tex;
             DrawMesh(sm.m_mesh, m_pbr_mat, xf);
@@ -989,11 +1031,14 @@ void main() {
             const VG_Mat4 m = glm::translate(VG_Mat4(1.0f), p0) *
                 glm::mat4_cast(orientYToDir(diff / len)) *
                 glm::scale(VG_Mat4(1.0f), VG_Vec3(radius, len, radius));
+            if (!shadow_pass) {
+                ensureShadowMapBound();
+            }
             DrawMesh(m_cylinder_mesh, shadow_pass ? m_shadow_mat : m_pbr_mat, vg_glmToRaylibMatrix(m));
         };
 
         // Ligamentos capsulares dinámicos (siempre reflejan tensión/strain real en las articulaciones)
-        if (layers.m_show_ligaments) {
+        if (layers.m_show_ligaments && (!has_sculpted_layers || layers.m_skin_mode != 2 || layers.m_show_physics_fibers)) {
             for (const VG_LigamentConstraint& lig : biomech.m_ligaments) {
                 if (lig.m_torn != 0 || lig.m_body_a >= bcount || lig.m_body_b >= bcount) continue;
                 const VG_Vec3 pa = bodies.m_positions[lig.m_body_a] + bodies.m_orientations[lig.m_body_a] * lig.m_local_anchor_a;
@@ -1005,7 +1050,7 @@ void main() {
                         0.02f, 0.48f, 0.12f * m_cur_cfg.m_sss_strength, VG_Vec3(0.95f, 0.6f, 0.3f)
                     );
                 }
-                drawCylinderSeg(pa, pb, 0.0042f);
+                drawCylinderSeg(pa, pb, 0.0030f);
             }
         }
 
@@ -1062,6 +1107,13 @@ void main() {
     }
 
 private:
+    void ensureShadowMapBound() const {
+        if (!m_initialized || m_shadow_depth_tex == 0) return;
+        rlActiveTextureSlot(10);
+        rlEnableTexture(m_shadow_depth_tex);
+        rlActiveTextureSlot(0);
+    }
+
     void bindSimpleMaterial(const VG_Vec4& col, float metal, float rough, float sss, const VG_Vec3& sss_col) {
         const int zero = 0;
         const float one = 1.0f;
@@ -1100,9 +1152,10 @@ private:
                 height[static_cast<VG_Size>(y * S + x)] = h;
 
                 const VG_Size idx = static_cast<VG_Size>((y * S + x) * 4);
-                const float r = std::clamp(0.68f + 0.22f * fiber1 + fascia * 0.45f, 0.0f, 1.0f);
-                const float g = std::clamp(0.18f + 0.12f * fiber1 + fascia * 0.72f, 0.0f, 1.0f);
-                const float b = std::clamp(0.16f + 0.10f * fiber1 + fascia * 0.68f, 0.0f, 1.0f);
+                // Estriación en luminancia cálida neutra para modular el color base carmesí del material sin saturarlo a rojo neón
+                const float r = std::clamp(0.76f + 0.18f * fiber1 + fascia * 0.24f, 0.0f, 1.0f);
+                const float g = std::clamp(0.62f + 0.20f * fiber1 + fascia * 0.36f, 0.0f, 1.0f);
+                const float b = std::clamp(0.60f + 0.20f * fiber1 + fascia * 0.36f, 0.0f, 1.0f);
                 rgba[idx + 0] = static_cast<unsigned char>(r * 255.0f);
                 rgba[idx + 1] = static_cast<unsigned char>(g * 255.0f);
                 rgba[idx + 2] = static_cast<unsigned char>(b * 255.0f);
@@ -1176,6 +1229,7 @@ private:
     bool m_initialized = false;
     int m_shadow_size = 2048;
     unsigned int m_shadow_fbo = 0;
+    unsigned int m_shadow_color_tex = 0;
     unsigned int m_shadow_depth_tex = 0;
 
     VG_PbrRenderSettings m_cur_cfg{};

@@ -91,13 +91,26 @@ struct VG_TendonConstraint {
     VG_Vec3 m_local_anchor_b{0.0f};
     VG_Real m_rest_length_m = 0.12f;
     VG_Real m_radius_m = 0.009f;
-    VG_Real m_compliance = 0.00003f;       // Colágeno muy rígido con ligera elasticidad
+    VG_Real m_compliance = 0.0014f;       // Colágeno elástico-rígido (permite excursión fisiológica con vientre muscular)
     VG_Real m_rupture_strain = 0.65f;
     VG_Real m_current_strain = 0.0f;
     uint8_t m_ruptured = 0;
 };
 
 namespace detail {
+
+inline VG_Vec3 safeNormalizeVec(const VG_Vec3& v, const VG_Vec3& fallback = VG_Vec3(0.0f, 1.0f, 0.0f)) {
+    const VG_Real len_sq = glm::dot(v, v);
+    if (!std::isfinite(len_sq) || len_sq <= 1e-10f) {
+        return fallback;
+    }
+    return v / std::sqrt(len_sq);
+}
+
+inline VG_Vec3 pickPerpAxis(const VG_Vec3& axis) {
+    const VG_Vec3 ref = (std::abs(axis.x) < 0.8f) ? VG_Vec3(1.0f, 0.0f, 0.0f) : VG_Vec3(0.0f, 0.0f, 1.0f);
+    return safeNormalizeVec(glm::cross(axis, ref), VG_Vec3(0.0f, 1.0f, 0.0f));
+}
 
 inline void applyRigidPosImpulseXPBD(
     VG_RigidBodySystem& bodies,
@@ -110,7 +123,7 @@ inline void applyRigidPosImpulseXPBD(
     VG_Real compliance,
     VG_Real h_sec
 ) {
-    if (error_mag <= 1e-7f) return;
+    if (body_a == body_b || !std::isfinite(error_mag) || error_mag <= 1e-7f) return;
 
     const bool act_a = (bodies.m_inv_masses[body_a] > 0.0f) && (bodies.m_is_sleeping[body_a] == 0);
     const bool act_b = (bodies.m_inv_masses[body_b] > 0.0f) && (bodies.m_is_sleeping[body_b] == 0);
@@ -130,25 +143,26 @@ inline void applyRigidPosImpulseXPBD(
 
     const VG_Real gen_wa = w_a + glm::dot(rn_loc_a, inv_Ia * rn_loc_a);
     const VG_Real gen_wb = w_b + glm::dot(rn_loc_b, inv_Ib * rn_loc_b);
-    const VG_Real alpha_tilde = compliance / std::max(h_sec * h_sec, 1e-10f);
+    const VG_Real alpha_tilde = std::max(0.0f, compliance) / std::max(h_sec * h_sec, 1e-10f);
     const VG_Real denom = gen_wa + gen_wb + alpha_tilde;
-    if (denom <= 1e-9f) return;
+    if (!std::isfinite(denom) || denom <= 1e-9f) return;
 
     // A se mueve hacia -corr_dir y B hacia +corr_dir para cerrar (pA - pB)
     const VG_Real lambda = error_mag / denom;
+    if (!std::isfinite(lambda)) return;
     const VG_Vec3 p = lambda * corr_dir;
 
     if (act_a) {
         bodies.m_positions[body_a] -= w_a * p;
         const VG_Vec3 dtheta_a = q_a * (inv_Ia * (rn_loc_a * (-lambda)));
         const VG_Quat dq_a(0.0f, dtheta_a.x, dtheta_a.y, dtheta_a.z);
-        bodies.m_orientations[body_a] = glm::normalize(q_a + 0.5f * (dq_a * q_a));
+        bodies.m_orientations[body_a] = vg_safeNormalizeQuat(q_a + 0.5f * (dq_a * q_a));
     }
     if (act_b) {
         bodies.m_positions[body_b] += w_b * p;
         const VG_Vec3 dtheta_b = q_b * (inv_Ib * (rn_loc_b * lambda));
         const VG_Quat dq_b(0.0f, dtheta_b.x, dtheta_b.y, dtheta_b.z);
-        bodies.m_orientations[body_b] = glm::normalize(q_b + 0.5f * (dq_b * q_b));
+        bodies.m_orientations[body_b] = vg_safeNormalizeQuat(q_b + 0.5f * (dq_b * q_b));
     }
 }
 
@@ -162,7 +176,7 @@ inline void applyRigidAngularCorrectionXPBD(
     VG_Real compliance,
     VG_Real h_sec
 ) {
-    if (std::abs(angle_rad) <= 1e-6f) return;
+    if (body_a == body_b || !std::isfinite(angle_rad) || std::abs(angle_rad) <= 1e-6f) return;
 
     const bool act_a = (bodies.m_inv_masses[body_a] > 0.0f) && (bodies.m_is_sleeping[body_a] == 0);
     const bool act_b = (bodies.m_inv_masses[body_b] > 0.0f) && (bodies.m_is_sleeping[body_b] == 0);
@@ -178,20 +192,21 @@ inline void applyRigidAngularCorrectionXPBD(
 
     const VG_Real wa = glm::dot(n_loc_a, inv_Ia * n_loc_a);
     const VG_Real wb = glm::dot(n_loc_b, inv_Ib * n_loc_b);
-    const VG_Real alpha_tilde = compliance / std::max(h_sec * h_sec, 1e-10f);
+    const VG_Real alpha_tilde = std::max(0.0f, compliance) / std::max(h_sec * h_sec, 1e-10f);
     const VG_Real denom = wa + wb + alpha_tilde;
-    if (denom <= 1e-9f) return;
+    if (!std::isfinite(denom) || denom <= 1e-9f) return;
 
     const VG_Real lambda = angle_rad / denom;
+    if (!std::isfinite(lambda)) return;
     if (act_a) {
         const VG_Vec3 dt_a = q_a * (inv_Ia * (n_loc_a * lambda));
         const VG_Quat dq_a(0.0f, dt_a.x, dt_a.y, dt_a.z);
-        bodies.m_orientations[body_a] = glm::normalize(q_a + 0.5f * (dq_a * q_a));
+        bodies.m_orientations[body_a] = vg_safeNormalizeQuat(q_a + 0.5f * (dq_a * q_a));
     }
     if (act_b) {
         const VG_Vec3 dt_b = q_b * (inv_Ib * (n_loc_b * (-lambda)));
         const VG_Quat dq_b(0.0f, dt_b.x, dt_b.y, dt_b.z);
-        bodies.m_orientations[body_b] = glm::normalize(q_b + 0.5f * (dq_b * q_b));
+        bodies.m_orientations[body_b] = vg_safeNormalizeQuat(q_b + 0.5f * (dq_b * q_b));
     }
 }
 
@@ -306,26 +321,25 @@ struct VG_BiomechSystem {
 
             // B) Límites angulares según tipo anatómico
             if (j.m_type == VG_JointType::ConeTwist) {
-                const VG_Vec3 ax_a = glm::normalize(bodies.m_orientations[j.m_body_a] * j.m_local_axis_a);
-                const VG_Vec3 ax_b = glm::normalize(bodies.m_orientations[j.m_body_b] * j.m_local_axis_b);
+                const VG_Vec3 ax_a = detail::safeNormalizeVec(bodies.m_orientations[j.m_body_a] * j.m_local_axis_a, VG_Vec3(0.0f, 1.0f, 0.0f));
+                const VG_Vec3 ax_b = detail::safeNormalizeVec(bodies.m_orientations[j.m_body_b] * j.m_local_axis_b, VG_Vec3(0.0f, 1.0f, 0.0f));
                 const VG_Real cos_swing = std::clamp(glm::dot(ax_a, ax_b), -1.0f, 1.0f);
                 const VG_Real swing_rad = std::acos(cos_swing);
                 if (swing_rad > j.m_swing_limit_rad) {
                     const VG_Vec3 cross_ab = glm::cross(ax_a, ax_b);
                     const VG_Real clen = glm::length(cross_ab);
-                    if (clen > 1e-5f) {
-                        const VG_Vec3 swing_axis = cross_ab / clen;
-                        const VG_Real excess = swing_rad - j.m_swing_limit_rad;
-                        detail::applyRigidAngularCorrectionXPBD(
-                            bodies, j.m_body_a, j.m_body_b,
-                            swing_axis, excess, j.m_ang_compliance, h_sec
-                        );
-                    }
+                    // Fallback determinista para singularidad 180 deg (dot == -1)
+                    const VG_Vec3 swing_axis = (clen > 1e-5f) ? (cross_ab / clen) : detail::pickPerpAxis(ax_a);
+                    const VG_Real excess = swing_rad - j.m_swing_limit_rad;
+                    detail::applyRigidAngularCorrectionXPBD(
+                        bodies, j.m_body_a, j.m_body_b,
+                        swing_axis, excess, j.m_ang_compliance, h_sec
+                    );
                 }
 
                 // Límite de torsión axial (twist) alrededor del eje principal
-                const VG_Vec3 ax_a2 = glm::normalize(bodies.m_orientations[j.m_body_a] * j.m_local_axis_a);
-                const VG_Vec3 ax_b2 = glm::normalize(bodies.m_orientations[j.m_body_b] * j.m_local_axis_b);
+                const VG_Vec3 ax_a2 = detail::safeNormalizeVec(bodies.m_orientations[j.m_body_a] * j.m_local_axis_a, VG_Vec3(0.0f, 1.0f, 0.0f));
+                const VG_Vec3 ax_b2 = detail::safeNormalizeVec(bodies.m_orientations[j.m_body_b] * j.m_local_axis_b, VG_Vec3(0.0f, 1.0f, 0.0f));
                 VG_Vec3 twist_axis = ax_a2 + ax_b2;
                 const VG_Real tlen = glm::length(twist_axis);
                 if (tlen > 1e-4f) {
@@ -354,21 +368,30 @@ struct VG_BiomechSystem {
                     }
                 }
             } else if (j.m_type == VG_JointType::Hinge) {
-                // 1) Alinear los dos ejes de bisagra (elimina 2 grados de libertad rotacionales)
-                const VG_Vec3 ha = glm::normalize(bodies.m_orientations[j.m_body_a] * j.m_local_ortho_a);
-                const VG_Vec3 hb = glm::normalize(bodies.m_orientations[j.m_body_b] * j.m_local_ortho_b);
+                // 1) Alinear los dos ejes de bisagra (elimina 2 grados de libertad rotacionales; maneja 180 deg)
+                const VG_Vec3 ha = detail::safeNormalizeVec(bodies.m_orientations[j.m_body_a] * j.m_local_ortho_a, VG_Vec3(1.0f, 0.0f, 0.0f));
+                const VG_Vec3 hb = detail::safeNormalizeVec(bodies.m_orientations[j.m_body_b] * j.m_local_ortho_b, VG_Vec3(1.0f, 0.0f, 0.0f));
                 const VG_Vec3 align_cross = glm::cross(ha, hb);
                 const VG_Real align_sin = glm::length(align_cross);
+                const VG_Real align_cos = std::clamp(glm::dot(ha, hb), -1.0f, 1.0f);
                 if (align_sin > 1e-5f) {
-                    const VG_Real align_angle = std::atan2(align_sin, std::clamp(glm::dot(ha, hb), -1.0f, 1.0f));
+                    const VG_Real align_angle = std::atan2(align_sin, align_cos);
                     detail::applyRigidAngularCorrectionXPBD(
                         bodies, j.m_body_a, j.m_body_b,
                         align_cross / align_sin, align_angle, j.m_ang_compliance * 0.5f, h_sec
                     );
+                } else if (align_cos < 0.0f) {
+                    // Singularidad anti-paralela 180 deg
+                    detail::applyRigidAngularCorrectionXPBD(
+                        bodies, j.m_body_a, j.m_body_b,
+                        detail::pickPerpAxis(ha), 3.14159265f, j.m_ang_compliance * 0.5f, h_sec
+                    );
                 }
 
-                // 2) Limitar el ángulo firmado de flexión [hinge_min_rad, hinge_max_rad]
-                const VG_Vec3 h_axis = glm::normalize(bodies.m_orientations[j.m_body_a] * j.m_local_ortho_a);
+                // 2) Limitar el ángulo firmado de flexión relativo al centro del rango (evita salto en ±pi)
+                const VG_Vec3 ha2 = detail::safeNormalizeVec(bodies.m_orientations[j.m_body_a] * j.m_local_ortho_a, VG_Vec3(1.0f, 0.0f, 0.0f));
+                const VG_Vec3 hb2 = detail::safeNormalizeVec(bodies.m_orientations[j.m_body_b] * j.m_local_ortho_b, ha2);
+                const VG_Vec3 h_axis = detail::safeNormalizeVec(ha2 + hb2, ha2);
                 VG_Vec3 ba = bodies.m_orientations[j.m_body_a] * j.m_local_axis_a;
                 VG_Vec3 bb = bodies.m_orientations[j.m_body_b] * j.m_local_axis_b;
                 ba -= glm::dot(ba, h_axis) * h_axis;
@@ -381,30 +404,38 @@ struct VG_BiomechSystem {
                     const VG_Real sin_phi = glm::dot(glm::cross(ba, bb), h_axis);
                     const VG_Real cos_phi = std::clamp(glm::dot(ba, bb), -1.0f, 1.0f);
                     const VG_Real phi = std::atan2(sin_phi, cos_phi);
-                    if (phi < j.m_hinge_min_rad) {
+                    const VG_Real center = 0.5f * (j.m_hinge_min_rad + j.m_hinge_max_rad);
+                    const VG_Real half_span = std::max(0.0f, 0.5f * (j.m_hinge_max_rad - j.m_hinge_min_rad));
+                    const VG_Real rel = std::remainder(phi - center, 6.28318530718f);
+                    if (rel < -half_span) {
                         detail::applyRigidAngularCorrectionXPBD(
                             bodies, j.m_body_a, j.m_body_b,
-                            h_axis, phi - j.m_hinge_min_rad, j.m_ang_compliance, h_sec
+                            h_axis, rel + half_span, j.m_ang_compliance, h_sec
                         );
-                    } else if (phi > j.m_hinge_max_rad) {
+                    } else if (rel > half_span) {
                         detail::applyRigidAngularCorrectionXPBD(
                             bodies, j.m_body_a, j.m_body_b,
-                            h_axis, phi - j.m_hinge_max_rad, j.m_ang_compliance, h_sec
+                            h_axis, rel - half_span, j.m_ang_compliance, h_sec
                         );
                     }
                 }
             }
 
-            // C) Amortiguamiento relativo independiente del substep (evita frenar el balanceo natural de extremidades)
-            if (j.m_angular_damping > 0.0f) {
-                const bool act_a = (bodies.m_inv_masses[j.m_body_a] > 0.0f) && (bodies.m_is_sleeping[j.m_body_a] == 0);
-                const bool act_b = (bodies.m_inv_masses[j.m_body_b] > 0.0f) && (bodies.m_is_sleeping[j.m_body_b] == 0);
-                if (act_a && act_b) {
-                    const VG_Vec3 rel_w = bodies.m_angular_velocities[j.m_body_b] - bodies.m_angular_velocities[j.m_body_a];
-                    const VG_Real damp_k = std::clamp(j.m_angular_damping * h_sec * 40.0f, 0.0f, 0.20f);
-                    const VG_Vec3 damp = rel_w * damp_k;
-                    bodies.m_angular_velocities[j.m_body_a] += damp * 0.5f;
-                    bodies.m_angular_velocities[j.m_body_b] -= damp * 0.5f;
+            // C) Amortiguamiento angular XPBD real sobre delta-orientación relativa (sobrevive al Step 4,
+            // conserva momento angular según inv_I y soporta anclajes estáticos)
+            if (j.m_angular_damping > 0.0f && j.m_body_a != j.m_body_b) {
+                const VG_Quat dq_a = bodies.m_orientations[j.m_body_a] * glm::conjugate(bodies.m_prev_orientations[j.m_body_a]);
+                const VG_Quat dq_b = bodies.m_orientations[j.m_body_b] * glm::conjugate(bodies.m_prev_orientations[j.m_body_b]);
+                VG_Quat rel_dq = dq_b * glm::conjugate(dq_a);
+                if (rel_dq.w < 0.0f) rel_dq = -rel_dq;
+                const VG_Vec3 rel_vec = 2.0f * VG_Vec3(rel_dq.x, rel_dq.y, rel_dq.z);
+                const VG_Real rel_ang = glm::length(rel_vec);
+                if (rel_ang > 1e-5f) {
+                    const VG_Real damp_k = std::clamp(j.m_angular_damping * h_sec * 18.0f, 0.0f, 0.22f);
+                    detail::applyRigidAngularCorrectionXPBD(
+                        bodies, j.m_body_a, j.m_body_b,
+                        rel_vec / rel_ang, rel_ang * damp_k, 0.0f, h_sec
+                    );
                 }
             }
         }
@@ -414,20 +445,27 @@ struct VG_BiomechSystem {
             if (lig.m_torn != 0 || lig.m_body_a >= bcount || lig.m_body_b >= bcount) {
                 continue;
             }
+            const bool sleep_a = bodies.m_is_sleeping[lig.m_body_a] != 0;
+            const bool sleep_b = bodies.m_is_sleeping[lig.m_body_b] != 0;
             const VG_Vec3 p_a = bodies.m_positions[lig.m_body_a] + (bodies.m_orientations[lig.m_body_a] * lig.m_local_anchor_a);
             const VG_Vec3 p_b = bodies.m_positions[lig.m_body_b] + (bodies.m_orientations[lig.m_body_b] * lig.m_local_anchor_b);
             const VG_Vec3 diff = p_a - p_b;
             const VG_Real dist = glm::length(diff);
-            if (dist <= lig.m_max_length_m) {
+            if (dist <= lig.m_max_length_m || dist <= 1e-6f) {
                 lig.m_current_strain = 0.0f;
                 continue;
             }
 
+            if (sleep_a != sleep_b) {
+                if (bodies.m_inv_masses[lig.m_body_a] > 0.0f) bodies.wakeBody(lig.m_body_a);
+                if (bodies.m_inv_masses[lig.m_body_b] > 0.0f) bodies.wakeBody(lig.m_body_b);
+            }
             const VG_Real stretch = dist - lig.m_max_length_m;
             const VG_Real denom_len = std::max(lig.m_max_length_m, 1e-4f);
             lig.m_current_strain = stretch / denom_len;
             if (lig.m_tear_strain > 0.0f && lig.m_current_strain > lig.m_tear_strain) {
                 lig.m_torn = 1;
+                lig.m_current_strain = 0.0f;
                 continue;
             }
 
@@ -438,7 +476,7 @@ struct VG_BiomechSystem {
             );
         }
 
-        // 2b. Resolver tendones anatómicos (colágeno denso con almacenamiento elástico)
+        // 2b. Resolver tendones anatómicos (colágeno denso con almacenamiento elástico continuo)
         for (VG_TendonConstraint& ten : m_tendons) {
             if (ten.m_ruptured != 0 || ten.m_body_a >= bcount || ten.m_body_b >= bcount) {
                 continue;
@@ -447,23 +485,30 @@ struct VG_BiomechSystem {
             const VG_Vec3 p_b = bodies.m_positions[ten.m_body_b] + (bodies.m_orientations[ten.m_body_b] * ten.m_local_anchor_b);
             const VG_Vec3 diff = p_a - p_b;
             const VG_Real dist = glm::length(diff);
-            // Un tendón en serie con un músculo (ej. rotuliano o Aquiles) permite la excursión fisiológica
-            // del vientre muscular antes de tensarse al límite de recorrido articular.
-            const VG_Real slack_len = ten.m_rest_length_m * 1.48f;
-            if (dist <= slack_len) {
-                ten.m_current_strain = std::max(0.0f, (dist - ten.m_rest_length_m) / std::max(ten.m_rest_length_m, 1e-4f)) * 0.35f;
+            const VG_Real rest_len = std::max(ten.m_rest_length_m, 1e-4f);
+            const VG_Real slack_len = rest_len * 1.48f;
+            if (dist <= slack_len || dist <= 1e-6f) {
+                ten.m_current_strain = std::max(0.0f, (dist - rest_len) / rest_len) * 0.35f;
                 continue;
             }
+
+            const bool sleep_a = bodies.m_is_sleeping[ten.m_body_a] != 0;
+            const bool sleep_b = bodies.m_is_sleeping[ten.m_body_b] != 0;
+            if (sleep_a != sleep_b) {
+                if (bodies.m_inv_masses[ten.m_body_a] > 0.0f) bodies.wakeBody(ten.m_body_a);
+                if (bodies.m_inv_masses[ten.m_body_b] > 0.0f) bodies.wakeBody(ten.m_body_b);
+            }
             const VG_Real stretch = dist - slack_len;
-            ten.m_current_strain = stretch / std::max(ten.m_rest_length_m, 1e-4f);
+            ten.m_current_strain = 0.48f * 0.35f + (stretch / rest_len);
             if (ten.m_rupture_strain > 0.0f && ten.m_current_strain > ten.m_rupture_strain) {
                 ten.m_ruptured = 1;
+                ten.m_current_strain = 0.0f;
                 continue;
             }
             detail::applyRigidPosImpulseXPBD(
                 bodies, ten.m_body_a, ten.m_body_b,
                 ten.m_local_anchor_a, ten.m_local_anchor_b,
-                diff / dist, stretch, std::max(ten.m_compliance, 0.0012f), h_sec
+                diff / dist, stretch, std::max(0.0f, ten.m_compliance), h_sec
             );
         }
 
@@ -535,7 +580,15 @@ struct VG_FleshLayer {
         if (!mesh.hasSkinning() || armature.empty()) return;
 
         for (VG_Size i = 0; i < vcount && i < mesh.m_joint_indices.size(); ++i) {
-            const VG_Index primary_bone = mesh.m_joint_indices[i].x;
+            VG_Index primary_bone = mesh.m_joint_indices[i].x;
+            if (i < mesh.m_joint_weights.size()) {
+                const VG_Vec4 w = mesh.m_joint_weights[i];
+                const glm::uvec4 ji = mesh.m_joint_indices[i];
+                VG_Real best_w = w.x;
+                if (w.y > best_w) { best_w = w.y; primary_bone = ji.y; }
+                if (w.z > best_w) { best_w = w.z; primary_bone = ji.z; }
+                if (w.w > best_w) { best_w = w.w; primary_bone = ji.w; }
+            }
             if (primary_bone >= armature.boneCount()) continue;
             const std::string bname = detail::toLowerCopy(armature.m_bones[primary_bone].m_name);
             if (bname.find("head") != std::string::npos) {
@@ -562,9 +615,12 @@ struct VG_FleshLayer {
         std::vector<VG_Vec3>& out_positions
     ) {
         const VG_Size n = skinned_positions.size();
-        if (n == 0) return;
+        if (n == 0) {
+            out_positions.clear();
+            return;
+        }
 
-        if (!m_enabled || m_positions.size() != n) {
+        if (!m_enabled || m_positions.size() != n || m_velocities.size() != n || m_softness.size() != n) {
             out_positions = skinned_positions;
             return;
         }
@@ -573,11 +629,12 @@ struct VG_FleshLayer {
         const bool has_nrm = (skinned_normals.size() == n);
         const VG_Real bulge = std::clamp(avg_muscle_activation, 0.0f, 1.0f) * m_bulge_amplitude_m;
         const VG_Real max_disp = std::max(0.004f, m_max_displacement_m);
-        const VG_Real max_disp_sq = max_disp * max_disp;
         const VG_Real damp_factor = std::exp(-m_damping * dt);
         constexpr VG_Real flesh_margin_m = 0.006f;
 
-        out_positions.resize(n);
+        if (out_positions.size() != n) {
+            out_positions.resize(n);
+        }
         for (VG_Size i = 0; i < n; ++i) {
             const VG_Real soft = m_softness[i];
             VG_Vec3 target = skinned_positions[i];
@@ -588,25 +645,32 @@ struct VG_FleshLayer {
             if (soft <= 0.01f) {
                 m_positions[i] = target;
                 m_velocities[i] = VG_Vec3(0.0f);
-                out_positions[i] = target;
-                continue;
-            }
+            } else {
+                const VG_Vec3 disp_to_target = target - m_positions[i];
+                const VG_Real d2_target = glm::dot(disp_to_target, disp_to_target);
+                // Detección de teletransporte: evitar explosión de muelle
+                if (!std::isfinite(d2_target) || d2_target > 0.25f) {
+                    m_positions[i] = target;
+                    m_velocities[i] = VG_Vec3(0.0f);
+                } else {
+                    const VG_Real eff_stiff = std::min(m_stiffness / std::max(0.25f, soft), 0.75f / (dt * dt));
+                    m_velocities[i] += disp_to_target * (eff_stiff * dt);
+                    m_velocities[i] *= damp_factor;
+                    m_positions[i] += m_velocities[i] * dt;
 
-            // Integración semi-implícita muelle-amortiguador hacia la pose skinned + abultamiento muscular
-            const VG_Vec3 disp_to_target = target - m_positions[i];
-            const VG_Real eff_stiff = m_stiffness / std::max(0.25f, soft);
-            m_velocities[i] += disp_to_target * (eff_stiff * dt);
-            m_velocities[i] *= damp_factor;
-            m_positions[i] += m_velocities[i] * dt;
-
-            // Limitar desplazamiento máximo respecto al hueso (evita desgarros visuales)
-            VG_Vec3 offset = m_positions[i] - target;
-            const VG_Real off_sq = glm::dot(offset, offset);
-            const VG_Real local_max = max_disp * soft;
-            if (off_sq > local_max * local_max && off_sq > 1e-10f) {
-                offset *= (local_max / std::sqrt(off_sq));
-                m_positions[i] = target + offset;
-                m_velocities[i] *= 0.5f;
+                    // Limitar desplazamiento máximo respecto al hueso y quitar velocidad saliente
+                    VG_Vec3 offset = m_positions[i] - target;
+                    const VG_Real off_sq = glm::dot(offset, offset);
+                    const VG_Real local_max = max_disp * soft;
+                    if (off_sq > local_max * local_max && off_sq > 1e-10f) {
+                        const VG_Vec3 dir = offset / std::sqrt(off_sq);
+                        m_positions[i] = target + dir * local_max;
+                        const VG_Real vn = glm::dot(m_velocities[i], dir);
+                        if (vn > 0.0f) {
+                            m_velocities[i] -= dir * vn;
+                        }
+                    }
+                }
             }
 
             // Compresión contra plano de suelo (y = ground_y_m)
@@ -615,23 +679,21 @@ struct VG_FleshLayer {
                 if (m_velocities[i].y < 0.0f) m_velocities[i].y = 0.0f;
             }
 
-            // Compresión contra nivel estático BVH si existe
+            // Compresión contra nivel estático BVH si existe (usando distancia con signo)
             if (static_bvh != nullptr && !static_bvh->empty()) {
                 static_bvh->querySphere(m_positions[i], 0.02f, [&](VG_Index, const VG_BvhTriangle& tri) {
                     const VG_Vec3 closest = vg_closestPointOnTriangle(m_positions[i], tri.m_a, tri.m_b, tri.m_c);
                     const VG_Vec3 diff = m_positions[i] - closest;
-                    const VG_Real d2 = glm::dot(diff, diff);
-                    if (d2 < flesh_margin_m * flesh_margin_m) {
-                        const VG_Real d = std::sqrt(std::max(d2, 1e-10f));
-                        const VG_Vec3 nrm = (d > 1e-5f) ? (diff / d) : tri.m_normal;
-                        if (glm::dot(nrm, tri.m_normal) >= 0.0f) {
-                            m_positions[i] += tri.m_normal * (flesh_margin_m - d);
-                        }
+                    const VG_Real signed_d = glm::dot(diff, tri.m_normal);
+                    const VG_Vec3 tang = diff - signed_d * tri.m_normal;
+                    if (glm::dot(tang, tang) <= 0.015f * 0.015f && signed_d < flesh_margin_m && signed_d > -0.10f) {
+                        m_positions[i] += tri.m_normal * (flesh_margin_m - signed_d);
+                        const VG_Real vn = glm::dot(m_velocities[i], tri.m_normal);
+                        if (vn < 0.0f) m_velocities[i] -= tri.m_normal * vn;
                     }
                 });
             }
 
-            (void)max_disp_sq;
             out_positions[i] = m_positions[i];
         }
     }
@@ -664,11 +726,16 @@ struct VG_BiomechRigBinding {
         std::vector<VG_Mat4>& out_global_pose
     ) const {
         if (!m_active) return;
-        const VG_Size n = m_bone_to_rigid.size();
-        out_global_pose.resize(n, VG_Mat4(1.0f));
+        const VG_Size n = std::min(m_bone_to_rigid.size(), m_body_to_bone_local.size());
+        if (out_global_pose.size() != n) {
+            out_global_pose.resize(n, VG_Mat4(1.0f));
+        }
         for (VG_Size i = 0; i < n; ++i) {
             const VG_Index b_idx = m_bone_to_rigid[i];
-            if (b_idx >= bodies.size()) continue;
+            if (b_idx >= bodies.size()) {
+                out_global_pose[i] = VG_Mat4(1.0f);
+                continue;
+            }
             const VG_Mat4 body_world =
                 glm::translate(VG_Mat4(1.0f), bodies.m_positions[b_idx]) *
                 glm::mat4_cast(bodies.m_orientations[b_idx]);
@@ -748,7 +815,7 @@ inline bool vg_buildBiomechRigFromArmature(
         } else if (child_count > 1 && is_torso) {
             tail_dir = VG_Vec3(0.0f, 1.0f, 0.0f);
             seg_len = (lname.find("pelvis") != std::string::npos) ? 0.15f : 0.21f;
-        } else if (bone.m_parent_bone >= 0) {
+        } else if (bone.m_parent_bone >= 0 && static_cast<VG_Size>(bone.m_parent_bone) < bone_count) {
             const VG_Vec3 phead = world_offset + VG_Vec3(rest_global[static_cast<VG_Size>(bone.m_parent_bone)][3]);
             const VG_Vec3 diff = head_w - phead;
             const VG_Real dlen = glm::length(diff);
@@ -936,13 +1003,43 @@ inline bool vg_buildBiomechRigFromArmature(
         }
         biomech.m_joints.push_back(joint);
 
-        // Par de ligamentos colaterales estabilizando la cápsula articular
-        const VG_Vec3 side_offset = shared_ortho_w * 0.045f;
-        const VG_Vec3 along_offset = shared_axis_w * 0.055f;
+        // Par de ligamentos colaterales estabilizando la cápsula articular (dimensiones anatómicas por articulación)
+        const bool is_foot_joint = (lname.find("foot") != std::string::npos);
+        const bool is_upperarm_joint = (lname.find("upperarm") != std::string::npos);
+        VG_Real lig_side_m = 0.032f;
+        VG_Real lig_along_a_m = 0.034f;
+        VG_Real lig_along_b_m = 0.034f;
+        if (lname.find("hand") != std::string::npos) {
+            lig_side_m = 0.017f; lig_along_a_m = 0.022f; lig_along_b_m = 0.022f;
+        } else if (lname.find("forearm") != std::string::npos || lname.find("elbow") != std::string::npos) {
+            lig_side_m = 0.023f; lig_along_a_m = 0.030f; lig_along_b_m = 0.030f;
+        } else if (is_upperarm_joint) {
+            lig_side_m = 0.024f; lig_along_a_m = 0.016f; lig_along_b_m = 0.034f;
+        } else if (lname.find("neck") != std::string::npos || lname.find("head") != std::string::npos) {
+            lig_side_m = 0.022f; lig_along_a_m = 0.022f; lig_along_b_m = 0.024f;
+        } else if (lname.find("spine") != std::string::npos || lname.find("chest") != std::string::npos) {
+            lig_side_m = 0.034f; lig_along_a_m = 0.032f; lig_along_b_m = 0.032f;
+        } else if (lname.find("thigh") != std::string::npos) {
+            lig_side_m = 0.038f; lig_along_a_m = 0.026f; lig_along_b_m = 0.044f;
+        } else if (lname.find("shin") != std::string::npos || lname.find("knee") != std::string::npos) {
+            lig_side_m = 0.034f; lig_along_a_m = 0.042f; lig_along_b_m = 0.042f;
+        } else if (is_foot_joint) {
+            lig_side_m = 0.026f; lig_along_a_m = 0.034f; lig_along_b_m = 0.020f;
+        }
+        const VG_Vec3 lig_side_dir = is_foot_joint ? VG_Vec3(1.0f, 0.0f, 0.0f) : shared_ortho_w;
+        const VG_Vec3 lig_along_dir = is_foot_joint ? VG_Vec3(0.0f, 1.0f, 0.0f) : shared_axis_w;
+        const VG_Vec3 side_offset = lig_side_dir * lig_side_m;
+        const VG_Vec3 medial_a_dir = is_upperarm_joint
+            ? detail::safeNormalizeVec(bodies.m_positions[body_a] - pivot_w, -shared_axis_w)
+            : -lig_along_dir;
         for (VG_Real sign : {-1.0f, 1.0f}) {
-            const VG_Vec3 anchor_a_w = pivot_w - along_offset + side_offset * sign;
-            const VG_Vec3 anchor_b_w = pivot_w + along_offset + side_offset * sign;
-            const VG_Real rest_len = glm::length(anchor_b_w - anchor_a_w);
+            const VG_Vec3 anchor_a_w = is_foot_joint
+                ? (pivot_w + lig_along_dir * lig_along_a_m + side_offset * sign)
+                : (pivot_w + medial_a_dir * lig_along_a_m + side_offset * sign);
+            const VG_Vec3 anchor_b_w = is_foot_joint
+                ? (pivot_w - VG_Vec3(0.0f, lig_along_b_m, -0.01f) + side_offset * sign)
+                : (pivot_w + lig_along_dir * lig_along_b_m + side_offset * sign);
+            const VG_Real rest_len = std::max(0.01f, glm::length(anchor_b_w - anchor_a_w));
 
             VG_LigamentConstraint lig{};
             lig.m_body_a = body_a;
@@ -1016,7 +1113,11 @@ inline bool vg_buildBiomechRigFromArmature(
             addTendon("BicepsDistalTendon" + side_tag, pivot_w - shared_axis_w * 0.04f + VG_Vec3(0.0f, 0.0f, 0.036f), pivot_w + shared_axis_w * 0.07f + VG_Vec3(0.0f, 0.0f, 0.032f), 0.007f);
             addTendon("TricepsOlecranonTendon" + side_tag, pivot_w - shared_axis_w * 0.05f - VG_Vec3(0.0f, 0.0f, 0.038f), pivot_w + shared_axis_w * 0.04f - VG_Vec3(0.0f, 0.0f, 0.035f), 0.008f);
         } else if (lname.find("upperarm") != std::string::npos) {
-            addMusclePair("Deltoid" + side_tag, "Latissimus" + side_tag, VG_Vec3(0.0f, 1.0f, 0.0f), 0.062f, 0.10f, 0.13f, 0.00022f, 0.032f);
+            const bool is_left_arm = (lname.find("_l") != std::string::npos);
+            const VG_Vec3 arm_lever = (std::abs(shared_axis_w.y) > 0.5f)
+                ? VG_Vec3(is_left_arm ? -1.0f : 1.0f, 0.25f, 0.35f)
+                : VG_Vec3(0.0f, 1.0f, 0.0f);
+            addMusclePair("Deltoid" + side_tag, "Latissimus" + side_tag, arm_lever, 0.052f, 0.09f, 0.12f, 0.00022f, 0.032f);
             addTendon("RotatorCuffTendon" + side_tag, pivot_w + VG_Vec3(0.0f, 0.04f, 0.03f), pivot_w + shared_axis_w * 0.08f + VG_Vec3(0.0f, 0.02f, 0.02f), 0.008f);
         } else if (lname.find("hand") != std::string::npos) {
             addMusclePair("ForearmFlexor" + side_tag, "ForearmExtensor" + side_tag, VG_Vec3(0.0f, 0.0f, 1.0f), 0.024f, 0.13f, 0.05f, 0.00024f, 0.014f);

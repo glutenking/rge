@@ -1,10 +1,18 @@
 #pragma once
 
 #include "vg/vg_scene.hpp"
+#include "vg/vg_skeleton.hpp"
 #include "vg/vg_types.hpp"
 
-#include <cstdio>
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -42,6 +50,18 @@ public:
         return m_frames.size();
     }
 
+    VG_Size findFrameForTime(VG_Real time_sec) const {
+        if (m_frames.empty()) return 0;
+        if (!std::isfinite(time_sec) || time_sec <= m_frames.front().m_time_sec) return 0;
+        if (time_sec >= m_frames.back().m_time_sec) return m_frames.size() - 1;
+        for (VG_Size i = 0; i + 1 < m_frames.size(); ++i) {
+            if (time_sec >= m_frames[i].m_time_sec && time_sec <= m_frames[i + 1].m_time_sec) {
+                return (time_sec - m_frames[i].m_time_sec <= m_frames[i + 1].m_time_sec - time_sec) ? i : (i + 1);
+            }
+        }
+        return m_frames.size() - 1;
+    }
+
     void recordFrame(
         VG_Real time_sec,
         uint64_t step,
@@ -49,10 +69,8 @@ public:
         const VG_ParticleSystem& particles,
         const VG_RigidBodySystem& rigid_bodies
     ) {
-        if (m_frames.empty()) {
-            m_entity_names.clear();
-            m_entity_ids.clear();
-            for (const VG_Entity& e : scene.m_entities) {
+        for (const VG_Entity& e : scene.m_entities) {
+            if (std::find(m_entity_ids.begin(), m_entity_ids.end(), e.m_id) == m_entity_ids.end()) {
                 m_entity_names.push_back(e.m_name);
                 m_entity_ids.push_back(e.m_id);
             }
@@ -69,7 +87,8 @@ public:
             kf.m_position = scene.getEntityPosition(e, particles, rigid_bodies);
             if (e.m_rigid_index >= 0 && static_cast<VG_Size>(e.m_rigid_index) < rigid_bodies.size()) {
                 kf.m_orientation = rigid_bodies.m_orientations[static_cast<VG_Size>(e.m_rigid_index)];
-            } else if (e.m_particle_count > 0 && (e.m_particle_begin + e.m_particle_count) <= particles.size()) {
+            } else if (e.m_particle_count > 0 &&
+                       static_cast<VG_Size>(e.m_particle_begin) + static_cast<VG_Size>(e.m_particle_count) <= particles.size()) {
                 kf.m_vertices.reserve(e.m_particle_count);
                 for (VG_Index i = 0; i < e.m_particle_count; ++i) {
                     kf.m_vertices.push_back(particles.m_positions[e.m_particle_begin + i]);
@@ -98,16 +117,19 @@ public:
             }
             if (e->m_rigid_index >= 0 && static_cast<VG_Size>(e->m_rigid_index) < rigid_bodies.size()) {
                 const VG_Size r_idx = static_cast<VG_Size>(e->m_rigid_index);
+                const VG_Quat q = detail::vg_safeNormalizeQuat(kf.m_orientation);
                 rigid_bodies.m_positions[r_idx] = kf.m_position;
                 rigid_bodies.m_prev_positions[r_idx] = kf.m_position;
-                rigid_bodies.m_orientations[r_idx] = kf.m_orientation;
-                rigid_bodies.m_prev_orientations[r_idx] = kf.m_orientation;
+                rigid_bodies.m_orientations[r_idx] = q;
+                rigid_bodies.m_prev_orientations[r_idx] = q;
                 rigid_bodies.m_linear_velocities[r_idx] = VG_Vec3(0.0f);
                 rigid_bodies.m_angular_velocities[r_idx] = VG_Vec3(0.0f);
-            } else if (!kf.m_vertices.empty() && (e->m_particle_begin + e->m_particle_count) <= particles.size()) {
-                const VG_Size copy_count = std::min<VG_Size>(e->m_particle_count, kf.m_vertices.size());
-                for (VG_Size i = 0; i < copy_count; ++i) {
-                    const VG_Size p_idx = e->m_particle_begin + i;
+                rigid_bodies.wakeBody(static_cast<VG_Index>(r_idx));
+            } else if (!kf.m_vertices.empty() &&
+                       kf.m_vertices.size() == static_cast<VG_Size>(e->m_particle_count) &&
+                       static_cast<VG_Size>(e->m_particle_begin) + static_cast<VG_Size>(e->m_particle_count) <= particles.size()) {
+                for (VG_Size i = 0; i < kf.m_vertices.size(); ++i) {
+                    const VG_Size p_idx = static_cast<VG_Size>(e->m_particle_begin) + i;
                     particles.m_positions[p_idx] = kf.m_vertices[i];
                     particles.m_prev_positions[p_idx] = kf.m_vertices[i];
                     particles.m_velocities[p_idx] = VG_Vec3(0.0f);
@@ -116,19 +138,30 @@ public:
         }
     }
 
-    // Exportación JSON lista para importar en Clysm (transforms + caché de vértices opcional).
+    // Exportación JSON lista para importar en Clysm (locale-independent y strings escapados).
     bool exportJson(const std::string& path, bool include_soft_vertices = true) const {
         std::ofstream out(path);
         if (!out.is_open()) {
             return false;
         }
+        out.imbue(std::locale::classic());
+        out << std::setprecision(7);
+
+        VG_Real fps = 60.0f;
+        if (m_frames.size() >= 2) {
+            const VG_Real dur = m_frames.back().m_time_sec - m_frames.front().m_time_sec;
+            if (dur > 1e-4f) {
+                fps = static_cast<VG_Real>(m_frames.size() - 1) / dur;
+            }
+        }
+        auto sF = [](VG_Real v) -> VG_Real { return std::isfinite(v) ? v : 0.0f; };
 
         out << "{\n";
-        out << "  \"fps\": 60,\n";
+        out << "  \"fps\": " << sF(fps) << ",\n";
         out << "  \"frame_count\": " << m_frames.size() << ",\n";
         out << "  \"entities\": [";
         for (VG_Size i = 0; i < m_entity_names.size(); ++i) {
-            out << "{\"id\": " << m_entity_ids[i] << ", \"name\": \"" << m_entity_names[i] << "\"}";
+            out << "{\"id\": " << m_entity_ids[i] << ", \"name\": \"" << detail::skel_io::escapeJson(m_entity_names[i]) << "\"}";
             if (i + 1 < m_entity_names.size()) out << ", ";
         }
         out << "],\n";
@@ -137,18 +170,18 @@ public:
         for (VG_Size f = 0; f < m_frames.size(); ++f) {
             const VG_AnimationFrame& frame = m_frames[f];
             out << "    {\n";
-            out << "      \"time\": " << frame.m_time_sec << ",\n";
+            out << "      \"time\": " << sF(frame.m_time_sec) << ",\n";
             out << "      \"step\": " << frame.m_step << ",\n";
             out << "      \"keys\": [\n";
             for (VG_Size k = 0; k < frame.m_entities.size(); ++k) {
                 const VG_EntityKeyframe& kf = frame.m_entities[k];
                 out << "        {\"id\": " << kf.m_entity_id
-                    << ", \"pos\": [" << kf.m_position.x << ", " << kf.m_position.y << ", " << kf.m_position.z << "]"
-                    << ", \"rot\": [" << kf.m_orientation.x << ", " << kf.m_orientation.y << ", " << kf.m_orientation.z << ", " << kf.m_orientation.w << "]";
+                    << ", \"pos\": [" << sF(kf.m_position.x) << ", " << sF(kf.m_position.y) << ", " << sF(kf.m_position.z) << "]"
+                    << ", \"rot\": [" << sF(kf.m_orientation.x) << ", " << sF(kf.m_orientation.y) << ", " << sF(kf.m_orientation.z) << ", " << sF(kf.m_orientation.w) << "]";
                 if (include_soft_vertices && !kf.m_vertices.empty()) {
                     out << ", \"verts\": [";
                     for (VG_Size v = 0; v < kf.m_vertices.size(); ++v) {
-                        out << "[" << kf.m_vertices[v].x << ", " << kf.m_vertices[v].y << ", " << kf.m_vertices[v].z << "]";
+                        out << "[" << sF(kf.m_vertices[v].x) << ", " << sF(kf.m_vertices[v].y) << ", " << sF(kf.m_vertices[v].z) << "]";
                         if (v + 1 < kf.m_vertices.size()) out << ", ";
                     }
                     out << "]";
@@ -159,10 +192,10 @@ public:
             out << "    }" << (f + 1 < m_frames.size() ? "," : "") << "\n";
         }
         out << "  ]\n}\n";
-        return true;
+        return out.good();
     }
 
-    // Importación JSON de un clip previamente exportado (transforms + vértices de soft-bodies).
+    // Importación JSON segura (sin excepciones, quote-aware, no destructiva si falla).
     bool importJson(const std::string& path) {
         std::ifstream in(path);
         if (!in.is_open()) {
@@ -172,157 +205,136 @@ public:
         ss << in.rdbuf();
         const std::string content = ss.str();
 
-        clear();
+        VG_AnimationClip tmp;
 
-        // 1. Leer cabecera "entities": [{"id": ..., "name": "..."}, ...]
-        const size_t ent_start = content.find("\"entities\": [");
-        if (ent_start != std::string::npos) {
-            const size_t ent_end = content.find(']', ent_start);
-            if (ent_end != std::string::npos) {
-                size_t cur = ent_start;
-                while (true) {
-                    const size_t o = content.find('{', cur);
-                    if (o == std::string::npos || o >= ent_end) break;
-                    const size_t c = content.find('}', o);
-                    if (c == std::string::npos || c > ent_end) break;
-                    const std::string block = content.substr(o, c - o + 1);
-                    cur = c + 1;
-
-                    VG_Index id = 0;
-                    const size_t id_pos = block.find("\"id\": ");
-                    if (id_pos != std::string::npos) {
-                        id = static_cast<VG_Index>(std::stoul(block.substr(id_pos + 6)));
-                    }
-                    std::string name;
-                    const size_t n_pos = block.find("\"name\": \"");
-                    if (n_pos != std::string::npos) {
-                        const size_t n_end = block.find('"', n_pos + 9);
-                        if (n_end != std::string::npos) {
-                            name = block.substr(n_pos + 9, n_end - (n_pos + 9));
-                        }
-                    }
-                    m_entity_ids.push_back(id);
-                    m_entity_names.push_back(name);
-                }
-            }
+        // 1. Leer cabecera "entities": [...]
+        std::string ent_sec;
+        if (detail::skel_io::extractArraySection(content, "entities", ent_sec)) {
+            detail::skel_io::forEachObjectInArray(ent_sec, [&](const std::string& block) {
+                VG_Index id = 0;
+                detail::skel_io::extractUint(block, "id", id);
+                const std::string name = detail::skel_io::extractString(block, "name");
+                tmp.m_entity_ids.push_back(id);
+                tmp.m_entity_names.push_back(name);
+            });
         }
 
         // 2. Leer "frames": [...]
-        size_t f_cur = content.find("\"frames\": [");
-        if (f_cur == std::string::npos) {
+        std::string frames_sec;
+        if (!detail::skel_io::extractArraySection(content, "frames", frames_sec)) {
             return false;
         }
 
-        auto parseVec3 = [](const std::string& src, size_t start, VG_Vec3& out_v) -> size_t {
-            const size_t l = src.find('[', start);
-            if (l == std::string::npos) return std::string::npos;
-            const size_t r = src.find(']', l);
-            if (r == std::string::npos) return std::string::npos;
-            std::string inner = src.substr(l + 1, r - l - 1);
-            for (char& ch : inner) if (ch == ',') ch = ' ';
-            std::istringstream iss(inner);
-            iss >> out_v.x >> out_v.y >> out_v.z;
-            return r + 1;
-        };
-
-        auto parseQuat = [](const std::string& src, size_t start, VG_Quat& out_q) -> size_t {
-            const size_t l = src.find('[', start);
-            if (l == std::string::npos) return std::string::npos;
-            const size_t r = src.find(']', l);
-            if (r == std::string::npos) return std::string::npos;
-            std::string inner = src.substr(l + 1, r - l - 1);
-            for (char& ch : inner) if (ch == ',') ch = ' ';
-            std::istringstream iss(inner);
-            iss >> out_q.x >> out_q.y >> out_q.z >> out_q.w;
-            return r + 1;
-        };
-
-        while (true) {
-            const size_t t_pos = content.find("\"time\": ", f_cur);
-            if (t_pos == std::string::npos) break;
-            const size_t next_t = content.find("\"time\": ", t_pos + 8);
-            const size_t frame_end = (next_t == std::string::npos) ? content.size() : next_t;
-            f_cur = frame_end;
-
-            VG_AnimationFrame frame;
-            frame.m_time_sec = std::stof(content.substr(t_pos + 8));
-            const size_t s_pos = content.find("\"step\": ", t_pos);
-            if (s_pos != std::string::npos && s_pos < frame_end) {
-                frame.m_step = std::stoull(content.substr(s_pos + 8));
+        auto parseQuat = [](const std::string& block, const char* key, VG_Quat& out_q) {
+            size_t pos = detail::skel_io::findTopLevelKeyColon(block, key);
+            if (pos == std::string::npos) return;
+            while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+            if (pos >= block.size() || block[pos] != '[') return;
+            ++pos;
+            float vals[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            for (int k = 0; k < 4; ++k) {
+                while (pos < block.size() && (std::isspace(static_cast<unsigned char>(block[pos])) || block[pos] == ',')) ++pos;
+                const char* ptr = block.c_str() + pos;
+                char* endp = nullptr;
+                errno = 0;
+                const float v = std::strtof(ptr, &endp);
+                if (endp == ptr || errno == ERANGE || !std::isfinite(v)) return;
+                vals[k] = v;
+                pos = static_cast<size_t>(endp - block.c_str());
             }
+            out_q = detail::vg_safeNormalizeQuat(VG_Quat(vals[3], vals[0], vals[1], vals[2]));
+        };
 
-            const size_t keys_pos = content.find("\"keys\": [", t_pos);
-            if (keys_pos != std::string::npos && keys_pos < frame_end) {
-                size_t k_cur = keys_pos;
-                while (k_cur < frame_end) {
-                    const size_t ko = content.find('{', k_cur);
-                    if (ko == std::string::npos || ko >= frame_end) break;
-                    const size_t kc = content.find('}', ko);
-                    if (kc == std::string::npos || kc >= frame_end) break;
-                    const std::string kblock = content.substr(ko, kc - ko + 1);
-                    k_cur = kc + 1;
+        auto parseUint64 = [](const std::string& block, const char* key, uint64_t fb) -> uint64_t {
+            size_t pos = detail::skel_io::findTopLevelKeyColon(block, key);
+            if (pos == std::string::npos) return fb;
+            while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+            if (pos >= block.size() || block[pos] == '-') return fb;
+            const char* ptr = block.c_str() + pos;
+            char* endp = nullptr;
+            errno = 0;
+            const unsigned long long v = std::strtoull(ptr, &endp, 10);
+            if (endp == ptr || errno == ERANGE) return fb;
+            return static_cast<uint64_t>(v);
+        };
 
+        detail::skel_io::forEachObjectInArray(frames_sec, [&](const std::string& fblock) {
+            VG_AnimationFrame frame;
+            if (detail::skel_io::findTopLevelKeyColon(fblock, "time") == std::string::npos) {
+                return;
+            }
+            frame.m_time_sec = detail::skel_io::extractFloat(fblock, "time", 0.0f);
+            frame.m_step = parseUint64(fblock, "step", 0);
+
+            std::string keys_sec;
+            if (detail::skel_io::extractArraySection(fblock, "keys", keys_sec)) {
+                detail::skel_io::forEachObjectInArray(keys_sec, [&](const std::string& kblock) {
                     VG_EntityKeyframe kf;
-                    const size_t id_pos = kblock.find("\"id\": ");
-                    if (id_pos != std::string::npos) {
-                        kf.m_entity_id = static_cast<VG_Index>(std::stoul(kblock.substr(id_pos + 6)));
-                    }
-                    const size_t p_pos = kblock.find("\"pos\": ");
-                    if (p_pos != std::string::npos) {
-                        parseVec3(kblock, p_pos + 7, kf.m_position);
-                    }
-                    const size_t r_pos = kblock.find("\"rot\": ");
-                    if (r_pos != std::string::npos) {
-                        parseQuat(kblock, r_pos + 7, kf.m_orientation);
-                    }
-                    const size_t v_pos = kblock.find("\"verts\": [");
-                    if (v_pos != std::string::npos) {
-                        size_t vc = v_pos + 10;
-                        while (vc < kblock.size()) {
-                            const size_t vl = kblock.find('[', vc);
-                            if (vl == std::string::npos) break;
-                            VG_Vec3 vert{};
-                            const size_t next_vc = parseVec3(kblock, vl, vert);
-                            if (next_vc == std::string::npos) break;
-                            kf.m_vertices.push_back(vert);
-                            vc = next_vc;
+                    detail::skel_io::extractUint(kblock, "id", kf.m_entity_id);
+                    kf.m_position = detail::skel_io::extractVec3(kblock, "pos", VG_Vec3(0.0f));
+                    parseQuat(kblock, "rot", kf.m_orientation);
+
+                    std::string verts_sec;
+                    if (detail::skel_io::extractArraySection(kblock, "verts", verts_sec)) {
+                        size_t vp = 0;
+                        while (vp < verts_sec.size()) {
+                            const size_t l = verts_sec.find('[', vp);
+                            if (l == std::string::npos) break;
+                            const size_t r = verts_sec.find(']', l + 1);
+                            if (r == std::string::npos) break;
+                            size_t cp = l + 1;
+                            float vals[3] = {0.0f, 0.0f, 0.0f};
+                            bool ok = true;
+                            for (int k = 0; k < 3; ++k) {
+                                while (cp < r && (std::isspace(static_cast<unsigned char>(verts_sec[cp])) || verts_sec[cp] == ',')) ++cp;
+                                const char* ptr = verts_sec.c_str() + cp;
+                                char* endp = nullptr;
+                                errno = 0;
+                                const float v = std::strtof(ptr, &endp);
+                                if (endp == ptr || errno == ERANGE || !std::isfinite(v)) { ok = false; break; }
+                                vals[k] = v;
+                                cp = static_cast<size_t>(endp - verts_sec.c_str());
+                            }
+                            if (ok) {
+                                kf.m_vertices.emplace_back(vals[0], vals[1], vals[2]);
+                            }
+                            vp = r + 1;
                         }
                     }
                     frame.m_entities.push_back(std::move(kf));
-                }
+                });
             }
-            m_frames.push_back(std::move(frame));
-        }
+            tmp.m_frames.push_back(std::move(frame));
+        });
 
-        return !m_frames.empty();
+        if (tmp.m_frames.empty()) {
+            return false;
+        }
+        *this = std::move(tmp);
+        return true;
     }
 
-    // Exportación CSV compacta de transforms (ideal para hojas de cálculo o importadores rápidos).
+    // Exportación CSV compacta y sin truncamiento de buffer (locale-independent).
     bool exportCsv(const std::string& path) const {
         std::ofstream out(path);
         if (!out.is_open()) {
             return false;
         }
+        out.imbue(std::locale::classic());
+        out << std::setprecision(7);
         out << "frame,time_sec,step,entity_id,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,rot_w\n";
-        char line[256];
         for (VG_Size f = 0; f < m_frames.size(); ++f) {
             const VG_AnimationFrame& frame = m_frames[f];
             for (const VG_EntityKeyframe& kf : frame.m_entities) {
-                std::snprintf(
-                    line,
-                    sizeof(line),
-                    "%zu,%.4f,%llu,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
-                    f,
-                    frame.m_time_sec,
-                    static_cast<unsigned long long>(frame.m_step),
-                    kf.m_entity_id,
-                    kf.m_position.x, kf.m_position.y, kf.m_position.z,
-                    kf.m_orientation.x, kf.m_orientation.y, kf.m_orientation.z, kf.m_orientation.w
-                );
-                out << line;
+                out << f << ','
+                    << frame.m_time_sec << ','
+                    << frame.m_step << ','
+                    << kf.m_entity_id << ','
+                    << kf.m_position.x << ',' << kf.m_position.y << ',' << kf.m_position.z << ','
+                    << kf.m_orientation.x << ',' << kf.m_orientation.y << ',' << kf.m_orientation.z << ',' << kf.m_orientation.w << '\n';
             }
         }
-        return true;
+        return out.good();
     }
 };
 

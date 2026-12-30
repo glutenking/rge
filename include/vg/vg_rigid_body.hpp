@@ -26,6 +26,13 @@ struct VG_RigidBodySystem {
     std::vector<uint8_t> m_is_sleeping;
     std::vector<VG_SignedIndex> m_no_collide_group; // >= 0: evita auto-colisión entre huesos del mismo personaje
 
+    // Buffers scratch pre-alocados (cero asignaciones dentro de step(), sin límite fijo de 256 cuerpos)
+    std::vector<VG_Real> m_pre_vys;
+    std::vector<uint8_t> m_hit_ground;
+    std::vector<uint8_t> m_had_support;
+    std::vector<uint8_t> m_wake_visited;
+    std::vector<VG_Index> m_wake_queue;
+
     void reserve(VG_Size capacity) {
         m_positions.reserve(capacity);
         m_prev_positions.reserve(capacity);
@@ -39,6 +46,11 @@ struct VG_RigidBodySystem {
         m_sleep_timers.reserve(capacity);
         m_is_sleeping.reserve(capacity);
         m_no_collide_group.reserve(capacity);
+        m_pre_vys.reserve(capacity);
+        m_hit_ground.reserve(capacity);
+        m_had_support.reserve(capacity);
+        m_wake_visited.reserve(capacity);
+        m_wake_queue.reserve(capacity);
     }
 
     void clear() {
@@ -54,6 +66,15 @@ struct VG_RigidBodySystem {
         m_sleep_timers.clear();
         m_is_sleeping.clear();
         m_no_collide_group.clear();
+        m_pre_vys.clear();
+        m_hit_ground.clear();
+        m_had_support.clear();
+        m_wake_visited.clear();
+        m_wake_queue.clear();
+    }
+
+    bool empty() const {
+        return m_positions.empty();
     }
 
     void wakeBody(VG_Index index) {
@@ -71,11 +92,20 @@ struct VG_RigidBodySystem {
     }
 
     // Despierta únicamente la isla de contacto conectada al cuerpo start_idx (BFS por proximidad AABB rotada).
-    // Los cuerpos apartados que no tocan la pila permanecen dormidos (verde menta).
+    // Usa buffers pre-alocados m_wake_visited/m_wake_queue (cero heap allocs dentro de step()).
     void wakeIsland(VG_Index start_idx, VG_Real margin_m = 0.06f) {
         const VG_Size count = m_positions.size();
         if (start_idx >= count) {
             return;
+        }
+
+        if (m_wake_visited.size() < count) {
+            m_wake_visited.resize(count, 0);
+        }
+        std::fill(m_wake_visited.begin(), m_wake_visited.begin() + static_cast<std::ptrdiff_t>(count), static_cast<uint8_t>(0));
+        m_wake_queue.clear();
+        if (m_wake_queue.capacity() < count) {
+            m_wake_queue.reserve(count);
         }
 
         auto worldHalfExtents = [&](VG_Size i) -> VG_Vec3 {
@@ -88,22 +118,18 @@ struct VG_RigidBodySystem {
             );
         };
 
-        std::vector<uint8_t> visited(count, 0);
-        std::vector<VG_Index> queue;
-        queue.reserve(count);
-
-        visited[start_idx] = 1;
+        m_wake_visited[start_idx] = 1;
         wakeBody(start_idx);
-        queue.push_back(start_idx);
+        m_wake_queue.push_back(start_idx);
 
         VG_Size head = 0;
-        while (head < queue.size()) {
-            const VG_Size a = queue[head++];
+        while (head < m_wake_queue.size()) {
+            const VG_Size a = m_wake_queue[head++];
             const VG_Vec3 pos_a = m_positions[a];
             const VG_Vec3 whe_a = worldHalfExtents(a) + VG_Vec3(margin_m);
 
             for (VG_Size b = 0; b < count; ++b) {
-                if (visited[b] != 0 || m_inv_masses[b] <= 0.0f) {
+                if (m_wake_visited[b] != 0 || m_inv_masses[b] <= 0.0f) {
                     continue;
                 }
                 const VG_Vec3 whe_b = worldHalfExtents(b) + VG_Vec3(margin_m);
@@ -111,12 +137,28 @@ struct VG_RigidBodySystem {
                 if (d.x <= (whe_a.x + whe_b.x) &&
                     d.y <= (whe_a.y + whe_b.y) &&
                     d.z <= (whe_a.z + whe_b.z)) {
-                    visited[b] = 1;
+                    m_wake_visited[b] = 1;
                     wakeBody(static_cast<VG_Index>(b));
-                    queue.push_back(static_cast<VG_Index>(b));
+                    m_wake_queue.push_back(static_cast<VG_Index>(b));
                 }
             }
         }
+    }
+
+    static VG_Vec3 computeBoxInvInertia(VG_Real mass_kg, const VG_Vec3& half_extents) {
+        if (!(mass_kg > 0.0f)) {
+            return VG_Vec3(0.0f);
+        }
+        const VG_Vec3 sz = glm::max(glm::abs(half_extents), VG_Vec3(1e-4f)) * 2.0f;
+        const VG_Real factor = mass_kg / 12.0f;
+        const VG_Real ix = factor * (sz.y * sz.y + sz.z * sz.z);
+        const VG_Real iy = factor * (sz.x * sz.x + sz.z * sz.z);
+        const VG_Real iz = factor * (sz.x * sz.x + sz.y * sz.y);
+        return VG_Vec3(
+            (ix > 1e-12f) ? (1.0f / ix) : 0.0f,
+            (iy > 1e-12f) ? (1.0f / iy) : 0.0f,
+            (iz > 1e-12f) ? (1.0f / iz) : 0.0f
+        );
     }
 
     VG_Index addBox(
@@ -127,19 +169,16 @@ struct VG_RigidBodySystem {
         const VG_Vec3& angular_velocity = VG_Vec3(0.0f)
     ) {
         const VG_Index index = static_cast<VG_Index>(m_positions.size());
-        const VG_Real inv_mass = (mass_kg > 0.0f) ? (1.0f / mass_kg) : 0.0f;
-        VG_Vec3 inv_inertia(0.0f);
-        if (mass_kg > 0.0f) {
-            const VG_Vec3 size = half_extents * 2.0f;
-            const VG_Real factor = mass_kg / 12.0f;
-            inv_inertia = VG_Vec3(
-                1.0f / (factor * (size.y * size.y + size.z * size.z)),
-                1.0f / (factor * (size.x * size.x + size.z * size.z)),
-                1.0f / (factor * (size.x * size.x + size.y * size.y))
-            );
-        }
+        const VG_Vec3 safe_he = glm::max(glm::abs(half_extents), VG_Vec3(1e-4f));
+        const VG_Real safe_mass = std::isfinite(mass_kg) ? mass_kg : 0.0f;
+        const VG_Real inv_mass = (safe_mass > 0.0f) ? (1.0f / safe_mass) : 0.0f;
+        const VG_Vec3 inv_inertia = computeBoxInvInertia(safe_mass, safe_he);
 
-        const VG_Quat q = glm::normalize(orientation);
+        const VG_Real q_len_sq = glm::dot(orientation, orientation);
+        const VG_Quat q = (std::isfinite(q_len_sq) && q_len_sq > 1e-12f)
+            ? (orientation / std::sqrt(q_len_sq))
+            : VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
+
         m_positions.push_back(position);
         m_prev_positions.push_back(position);
         m_orientations.push_back(q);
@@ -148,10 +187,15 @@ struct VG_RigidBodySystem {
         m_angular_velocities.push_back(angular_velocity);
         m_inv_masses.push_back(inv_mass);
         m_inv_inertias.push_back(inv_inertia);
-        m_half_extents.push_back(half_extents);
+        m_half_extents.push_back(safe_he);
         m_sleep_timers.push_back(0.0f);
         m_is_sleeping.push_back(0);
         m_no_collide_group.push_back(-1);
+
+        m_pre_vys.push_back(0.0f);
+        m_hit_ground.push_back(0);
+        m_had_support.push_back(0);
+        m_wake_visited.push_back(0);
         return index;
     }
 
@@ -169,6 +213,14 @@ struct VG_RigidContactManifold {
     VG_Index m_count = 0;
     VG_Real m_max_penetration = 0.0f;
 };
+
+inline VG_Quat vg_safeNormalizeQuat(const VG_Quat& q) {
+    const VG_Real len_sq = glm::dot(q, q);
+    if (!std::isfinite(len_sq) || len_sq <= 1e-12f) {
+        return VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
+    }
+    return q / std::sqrt(len_sq);
+}
 
 inline VG_Index vg_clipPolygonAgainstPlane(
     const VG_Vec3* in_verts,
@@ -403,7 +455,12 @@ inline bool vg_computeObbManifold(
     }
 
     if (out_manifold.m_count == 0) {
-        out_manifold.m_points[0] = deepest_pt + ref_n * (0.5f * min_overlap);
+        // Fallback seguro: proyectar/recortar el punto de contacto sobre los límites de la cara de referencia
+        const VG_Vec3 rel = deepest_pt - ref_center;
+        const VG_Real c1 = std::clamp(glm::dot(rel, ref_u[ref_ax1]), -ref_he[ref_ax1], ref_he[ref_ax1]);
+        const VG_Real c2 = std::clamp(glm::dot(rel, ref_u[ref_ax2]), -ref_he[ref_ax2], ref_he[ref_ax2]);
+        const VG_Vec3 clamped_ref = ref_center + ref_u[ref_ax1] * c1 + ref_u[ref_ax2] * c2;
+        out_manifold.m_points[0] = clamped_ref - ref_n * (0.5f * min_overlap);
         out_manifold.m_penetrations[0] = min_overlap;
         out_manifold.m_max_penetration = min_overlap;
         out_manifold.m_count = 1;
@@ -423,7 +480,7 @@ inline void vg_stepRigidBodiesWithConstraints(
     VG_Index substeps,
     ConstraintFn&& solve_constraints
 ) {
-    if (substeps == 0 || bodies.size() == 0) {
+    if (!std::isfinite(dt_sec) || !(dt_sec > 1e-7f) || substeps == 0 || bodies.empty()) {
         return;
     }
 
@@ -437,7 +494,28 @@ inline void vg_stepRigidBodiesWithConstraints(
     const VG_Real inv_h = 1.0f / h;
     const VG_Size count = bodies.size();
 
+    // Garantizar tamaño suficiente en buffers scratch (solo asigna si se redimensionó desde fuera de addBox)
+    if (bodies.m_pre_vys.size() < count) bodies.m_pre_vys.resize(count, 0.0f);
+    if (bodies.m_hit_ground.size() < count) bodies.m_hit_ground.resize(count, 0);
+    if (bodies.m_had_support.size() < count) bodies.m_had_support.resize(count, 0);
+
+    const VG_Real g_len = glm::length(gravity);
+    const VG_Vec3 up_dir = (g_len > 1e-4f) ? (-gravity / g_len) : VG_Vec3(0.0f, 1.0f, 0.0f);
+
+    // Factores de amortiguamiento invariantes al número de substeps (calibrados a substeps=8 @ 60 Hz)
+    const VG_Real lin_damp_art = std::exp(-1.92f * h);
+    const VG_Real lin_damp_rig = std::exp(-0.24f * h);
+    const VG_Real ground_damp_art = std::exp(-60.0f * h);
+    const VG_Real ang_damp_sup_art = std::exp(-29.7f * h);
+    const VG_Real ang_damp_sup_rig = std::exp(-7.25f * h);
+    const VG_Real ang_damp_air_art = std::exp(-3.85f * h);
+    const VG_Real ang_damp_air_rig = std::exp(-0.96f * h);
+
     for (VG_Index s = 0; s < substeps; ++s) {
+        std::fill(bodies.m_had_support.begin(), bodies.m_had_support.begin() + static_cast<std::ptrdiff_t>(count), static_cast<uint8_t>(0));
+        std::fill(bodies.m_hit_ground.begin(), bodies.m_hit_ground.begin() + static_cast<std::ptrdiff_t>(count), static_cast<uint8_t>(0));
+        std::fill(bodies.m_pre_vys.begin(), bodies.m_pre_vys.begin() + static_cast<std::ptrdiff_t>(count), 0.0f);
+
         // 1. Predicción lineal y angular (cuaternión)
         for (VG_Size i = 0; i < count; ++i) {
             const VG_Real w = bodies.m_inv_masses[i];
@@ -454,11 +532,10 @@ inline void vg_stepRigidBodiesWithConstraints(
             const VG_Vec3 omega = bodies.m_angular_velocities[i];
             const VG_Quat omega_q(0.0f, omega.x, omega.y, omega.z);
             const VG_Quat q = bodies.m_orientations[i] + (0.5f * h) * (omega_q * bodies.m_orientations[i]);
-            bodies.m_orientations[i] = glm::normalize(q);
+            bodies.m_orientations[i] = detail::vg_safeNormalizeQuat(q);
         }
 
-        // 2. Colisión caja-caja (OBB vs OBB con SAT 15 ejes + manifold simétrico Jacobi + Coulomb)
-        bool had_support_contact[256] = {false};
+        // 2. Colisión caja-caja (OBB vs OBB con SAT 15 ejes + manifold simétrico Jacobi + Coulomb exacto)
         for (VG_Size i = 0; i < count; ++i) {
             for (VG_Size j = i + 1; j < count; ++j) {
                 if (i < bodies.m_no_collide_group.size() && j < bodies.m_no_collide_group.size() &&
@@ -481,13 +558,20 @@ inline void vg_stepRigidBodiesWithConstraints(
                     continue;
                 }
 
-                // Despertar cuerpos dormidos solo ante un impacto significativo;
-                // en micro-contactos de apilamiento, tratar el soporte dormido como masa fija temporal.
-                const VG_Vec3 rel_vel = bodies.m_linear_velocities[j] - bodies.m_linear_velocities[i];
-                const VG_Real rel_vn = glm::dot(rel_vel, manifold.m_normal);
+                // Evaluar velocidad relativa en el punto de contacto incluyendo velocidad angular (omega x r)
+                const VG_Vec3 mid_pt = manifold.m_points[0];
+                const VG_Vec3 vp_a = bodies.m_linear_velocities[i] + glm::cross(bodies.m_angular_velocities[i], mid_pt - bodies.m_positions[i]);
+                const VG_Vec3 vp_b = bodies.m_linear_velocities[j] + glm::cross(bodies.m_angular_velocities[j], mid_pt - bodies.m_positions[j]);
+                const VG_Real rel_vn = glm::dot(vp_b - vp_a, manifold.m_normal);
+
+                // Despertar la isla completa para que bloques superiores dormidos nunca queden flotando en el aire
                 if (rel_vn < -0.22f || manifold.m_max_penetration > 0.006f) {
-                    if (bodies.m_inv_masses[i] > 0.0f) bodies.wakeBody(static_cast<VG_Index>(i));
-                    if (bodies.m_inv_masses[j] > 0.0f) bodies.wakeBody(static_cast<VG_Index>(j));
+                    if (bodies.m_inv_masses[i] > 0.0f && bodies.m_is_sleeping[i] != 0) {
+                        bodies.wakeIsland(static_cast<VG_Index>(i));
+                    }
+                    if (bodies.m_inv_masses[j] > 0.0f && bodies.m_is_sleeping[j] != 0) {
+                        bodies.wakeIsland(static_cast<VG_Index>(j));
+                    }
                 }
 
                 const bool active_a = (bodies.m_inv_masses[i] > 0.0f) && (bodies.m_is_sleeping[i] == 0);
@@ -501,8 +585,9 @@ inline void vg_stepRigidBodiesWithConstraints(
                     continue;
                 }
 
-                if (i < 256 && manifold.m_normal.y < -0.35f) had_support_contact[i] = true;
-                if (j < 256 && manifold.m_normal.y >  0.35f) had_support_contact[j] = true;
+                const VG_Real n_dot_up = glm::dot(manifold.m_normal, up_dir);
+                if (n_dot_up < -0.35f) bodies.m_had_support[i] = 1;
+                if (n_dot_up >  0.35f) bodies.m_had_support[j] = 1;
 
                 const VG_Vec3 n = manifold.m_normal;
                 const VG_Quat q_a = bodies.m_orientations[i];
@@ -543,9 +628,7 @@ inline void vg_stepRigidBodiesWithConstraints(
                     normal_scale = manifold.m_max_penetration / lin_sep;
                 }
 
-                // Split-impulse: si hay penetración estática profunda (ej. spawn solapado),
-                // desplazar también prev_position/prev_orientation en el exceso para no inyectar
-                // velocidades explosivas artificiales al dividir entre h.
+                // Split-impulse: evitar velocidades explosivas artificiales ante solapamiento profundo
                 const VG_Real dynamic_budget = std::max(0.0f, -rel_vn) * h + (1.5f * h);
                 VG_Real split_ratio = 0.0f;
                 if (manifold.m_max_penetration > dynamic_budget && manifold.m_max_penetration > 1e-6f) {
@@ -556,13 +639,13 @@ inline void vg_stepRigidBodiesWithConstraints(
                     const VG_Vec3 dp_a = acc_pos_a * normal_scale;
                     const VG_Vec3 dt_a = acc_theta_a * normal_scale;
                     bodies.m_positions[i] += dp_a;
-                    bodies.m_orientations[i] = glm::normalize(
+                    bodies.m_orientations[i] = detail::vg_safeNormalizeQuat(
                         bodies.m_orientations[i] + 0.5f * (VG_Quat(0.0f, dt_a.x, dt_a.y, dt_a.z) * bodies.m_orientations[i])
                     );
                     if (split_ratio > 0.0f) {
                         bodies.m_prev_positions[i] += dp_a * split_ratio;
                         const VG_Vec3 sdt_a = dt_a * split_ratio;
-                        bodies.m_prev_orientations[i] = glm::normalize(
+                        bodies.m_prev_orientations[i] = detail::vg_safeNormalizeQuat(
                             bodies.m_prev_orientations[i] + 0.5f * (VG_Quat(0.0f, sdt_a.x, sdt_a.y, sdt_a.z) * bodies.m_prev_orientations[i])
                         );
                     }
@@ -571,25 +654,26 @@ inline void vg_stepRigidBodiesWithConstraints(
                     const VG_Vec3 dp_b = acc_pos_b * normal_scale;
                     const VG_Vec3 dt_b = acc_theta_b * normal_scale;
                     bodies.m_positions[j] += dp_b;
-                    bodies.m_orientations[j] = glm::normalize(
+                    bodies.m_orientations[j] = detail::vg_safeNormalizeQuat(
                         bodies.m_orientations[j] + 0.5f * (VG_Quat(0.0f, dt_b.x, dt_b.y, dt_b.z) * bodies.m_orientations[j])
                     );
                     if (split_ratio > 0.0f) {
                         bodies.m_prev_positions[j] += dp_b * split_ratio;
                         const VG_Vec3 sdt_b = dt_b * split_ratio;
-                        bodies.m_prev_orientations[j] = glm::normalize(
+                        bodies.m_prev_orientations[j] = detail::vg_safeNormalizeQuat(
                             bodies.m_prev_orientations[j] + 0.5f * (VG_Quat(0.0f, sdt_b.x, sdt_b.y, sdt_b.z) * bodies.m_prev_orientations[j])
                         );
                     }
                 }
 
-                // Fricción de Coulomb caja-caja en los puntos del manifold
+                // Fricción de Coulomb caja-caja (normalizada correctamente sin doble división por inv_contacts)
                 const VG_Quat qf_a = bodies.m_orientations[i];
                 const VG_Quat qf_b = bodies.m_orientations[j];
                 const VG_Quat qf_a_conj = glm::conjugate(qf_a);
                 const VG_Quat qf_b_conj = glm::conjugate(qf_b);
                 VG_Vec3 f_pos_a(0.0f), f_theta_a(0.0f);
                 VG_Vec3 f_pos_b(0.0f), f_theta_b(0.0f);
+                VG_Real max_tang_len = 0.0f;
 
                 for (VG_Index k = 0; k < manifold.m_count; ++k) {
                     if (normal_lambdas[k] <= 0.0f) {
@@ -611,6 +695,7 @@ inline void vg_stepRigidBodiesWithConstraints(
                     if (tang_len <= 1e-7f) {
                         continue;
                     }
+                    max_tang_len = std::max(max_tang_len, tang_len);
 
                     const VG_Vec3 t_dir = tang_disp / tang_len;
                     const VG_Vec3 local_ra_t = qf_a_conj * glm::cross(r_a, t_dir);
@@ -635,32 +720,34 @@ inline void vg_stepRigidBodiesWithConstraints(
                     f_theta_b -= qf_b * (inv_I_b * (local_rb_t * lambda_t));
                 }
 
-                const VG_Real inv_contacts = 1.0f / static_cast<VG_Real>(manifold.m_count);
+                // Escalar únicamente si la suma excedería el desplazamiento tangencial (evita inversión/oscilación)
+                VG_Real fric_scale = 1.0f;
+                const VG_Real f_rel_len = glm::length(f_pos_a - f_pos_b);
+                if (f_rel_len > max_tang_len && f_rel_len > 1e-8f) {
+                    fric_scale = max_tang_len / f_rel_len;
+                }
                 if (active_a) {
-                    bodies.m_positions[i] += f_pos_a * inv_contacts;
-                    const VG_Vec3 dt_a = f_theta_a * inv_contacts;
-                    bodies.m_orientations[i] = glm::normalize(
+                    bodies.m_positions[i] += f_pos_a * fric_scale;
+                    const VG_Vec3 dt_a = f_theta_a * fric_scale;
+                    bodies.m_orientations[i] = detail::vg_safeNormalizeQuat(
                         bodies.m_orientations[i] + 0.5f * (VG_Quat(0.0f, dt_a.x, dt_a.y, dt_a.z) * bodies.m_orientations[i])
                     );
                 }
                 if (active_b) {
-                    bodies.m_positions[j] += f_pos_b * inv_contacts;
-                    const VG_Vec3 dt_b = f_theta_b * inv_contacts;
-                    bodies.m_orientations[j] = glm::normalize(
+                    bodies.m_positions[j] += f_pos_b * fric_scale;
+                    const VG_Vec3 dt_b = f_theta_b * fric_scale;
+                    bodies.m_orientations[j] = detail::vg_safeNormalizeQuat(
                         bodies.m_orientations[j] + 0.5f * (VG_Quat(0.0f, dt_b.x, dt_b.y, dt_b.z) * bodies.m_orientations[j])
                     );
                 }
             }
         }
 
-        // 2b. Restricciones XPBD de articulaciones / ligamentos / músculos (2 pases antes del contacto con el suelo
-        // para que la fricción de Coulomb del suelo tenga la última palabra y evite deslizamiento indefinido)
+        // 2b. Restricciones XPBD de articulaciones / ligamentos / músculos (2 pases antes del contacto con el suelo)
         solve_constraints(bodies, h);
         solve_constraints(bodies, h);
 
         // 3. Contacto contra el suelo (y = ground_y_m)
-        VG_Real pre_vys[256] = {0.0f};
-        uint8_t hit_ground[256] = {0};
         for (VG_Size i = 0; i < count; ++i) {
             const VG_Real w = bodies.m_inv_masses[i];
             if (w <= 0.0f || bodies.m_is_sleeping[i] != 0) {
@@ -668,7 +755,7 @@ inline void vg_stepRigidBodiesWithConstraints(
             }
 
             const VG_Real pre_vy = bodies.m_linear_velocities[i].y;
-            if (i < 256) pre_vys[i] = pre_vy;
+            bodies.m_pre_vys[i] = pre_vy;
 
             const VG_Vec3 he = bodies.m_half_extents[i];
             const VG_Vec3 corners[8] = {
@@ -728,22 +815,24 @@ inline void vg_stepRigidBodiesWithConstraints(
                 const VG_Vec3 dtheta = acc_normal_theta * normal_scale;
                 bodies.m_positions[i] += dp_g;
                 const VG_Quat dq_n(0.0f, dtheta.x, dtheta.y, dtheta.z);
-                bodies.m_orientations[i] = glm::normalize(
+                bodies.m_orientations[i] = detail::vg_safeNormalizeQuat(
                     bodies.m_orientations[i] + 0.5f * (dq_n * bodies.m_orientations[i])
                 );
                 if (ground_split > 0.0f) {
                     bodies.m_prev_positions[i] += dp_g * ground_split;
                     const VG_Vec3 sdt_g = dtheta * ground_split;
                     const VG_Quat sdq_n(0.0f, sdt_g.x, sdt_g.y, sdt_g.z);
-                    bodies.m_prev_orientations[i] = glm::normalize(
+                    bodies.m_prev_orientations[i] = detail::vg_safeNormalizeQuat(
                         bodies.m_prev_orientations[i] + 0.5f * (sdq_n * bodies.m_prev_orientations[i])
                     );
                 }
 
+                // Fricción de Coulomb contra el suelo (sin doble división por hit_count)
                 const VG_Quat q_fric = bodies.m_orientations[i];
                 const VG_Quat q_fric_conj = glm::conjugate(q_fric);
                 VG_Vec3 acc_fric_pos(0.0f);
                 VG_Vec3 acc_fric_theta(0.0f);
+                VG_Real max_tang_len = 0.0f;
 
                 for (VG_Index c = 0; c < 8; ++c) {
                     if (normal_lambdas[c] <= 0.0f) {
@@ -763,6 +852,7 @@ inline void vg_stepRigidBodiesWithConstraints(
                     if (tang_len <= 1e-7f) {
                         continue;
                     }
+                    max_tang_len = std::max(max_tang_len, tang_len);
 
                     const VG_Vec3 t_dir = tang_disp / tang_len;
                     const VG_Vec3 r_cross_t = glm::cross(r, t_dir);
@@ -782,40 +872,44 @@ inline void vg_stepRigidBodiesWithConstraints(
                     acc_fric_theta -= q_fric * (inv_I * (local_rt * lambda_t));
                 }
 
-                const VG_Real inv_hits = 1.0f / static_cast<VG_Real>(hit_count);
-                bodies.m_positions[i] += acc_fric_pos * inv_hits;
-                const VG_Vec3 dtheta_f = acc_fric_theta * inv_hits;
+                VG_Real fric_scale = 1.0f;
+                const VG_Real acc_f_len = glm::length(acc_fric_pos);
+                if (acc_f_len > max_tang_len && acc_f_len > 1e-8f) {
+                    fric_scale = max_tang_len / acc_f_len;
+                }
+                bodies.m_positions[i] += acc_fric_pos * fric_scale;
+                const VG_Vec3 dtheta_f = acc_fric_theta * fric_scale;
                 const VG_Quat dq_f(0.0f, dtheta_f.x, dtheta_f.y, dtheta_f.z);
-                bodies.m_orientations[i] = glm::normalize(
+                bodies.m_orientations[i] = detail::vg_safeNormalizeQuat(
                     bodies.m_orientations[i] + 0.5f * (dq_f * bodies.m_orientations[i])
                 );
-                if (i < 256) hit_ground[i] = 1;
+                bodies.m_hit_ground[i] = 1;
             }
         }
 
-        // 4. Actualización de velocidades XPBD, fricción de reposo en suelo y Sleep
+        // 4. Actualización de velocidades XPBD (con amortiguamiento invariante al substep), fricción de reposo y Sleep
         for (VG_Size i = 0; i < count; ++i) {
             const VG_Real w = bodies.m_inv_masses[i];
             if (w <= 0.0f || bodies.m_is_sleeping[i] != 0) {
                 continue;
             }
 
-            const bool hit_g = (i < 256 && hit_ground[i] != 0);
-            const bool supported = hit_g || (i < 256 && had_support_contact[i]);
+            const bool hit_g = (bodies.m_hit_ground[i] != 0);
+            const bool supported = hit_g || (bodies.m_had_support[i] != 0);
             const bool is_articulated = (i < bodies.m_no_collide_group.size() && bodies.m_no_collide_group[i] >= 0);
 
-            bodies.m_linear_velocities[i] =
-                (bodies.m_positions[i] - bodies.m_prev_positions[i]) * inv_h * (is_articulated ? 0.996f : 0.9995f);
+            const VG_Vec3 v = (bodies.m_positions[i] - bodies.m_prev_positions[i]) * inv_h * (is_articulated ? lin_damp_art : lin_damp_rig);
+            bodies.m_linear_velocities[i] = (std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)) ? v : VG_Vec3(0.0f);
 
-            if (hit_g && i < 256 && pre_vys[i] < -0.5f) {
+            if (hit_g && bodies.m_pre_vys[i] < -0.5f) {
                 // Los huesos/cuerpos articulados absorben el impacto (bajo rebote) frente a cajas rígidas
-                bodies.m_linear_velocities[i].y = -pre_vys[i] * (is_articulated ? 0.04f : 0.35f);
+                bodies.m_linear_velocities[i].y = -bodies.m_pre_vys[i] * (is_articulated ? 0.04f : 0.35f);
             }
 
             if (hit_g && is_articulated) {
                 // Fricción tangencial realista en contacto con el suelo para frenar deslizamiento residual
-                bodies.m_linear_velocities[i].x *= 0.88f;
-                bodies.m_linear_velocities[i].z *= 0.88f;
+                bodies.m_linear_velocities[i].x *= ground_damp_art;
+                bodies.m_linear_velocities[i].z *= ground_damp_art;
                 const VG_Real horiz_sq =
                     bodies.m_linear_velocities[i].x * bodies.m_linear_velocities[i].x +
                     bodies.m_linear_velocities[i].z * bodies.m_linear_velocities[i].z;
@@ -827,9 +921,11 @@ inline void vg_stepRigidBodiesWithConstraints(
 
             const VG_Quat dq = bodies.m_orientations[i] * glm::conjugate(bodies.m_prev_orientations[i]);
             const VG_Real sign = (dq.w < 0.0f) ? -1.0f : 1.0f;
-            const VG_Real ang_damp = supported ? (is_articulated ? 0.94f : 0.985f) : (is_articulated ? 0.992f : 0.998f);
-            bodies.m_angular_velocities[i] =
-                VG_Vec3(dq.x, dq.y, dq.z) * (2.0f * sign * inv_h * ang_damp);
+            const VG_Real ang_damp = supported
+                ? (is_articulated ? ang_damp_sup_art : ang_damp_sup_rig)
+                : (is_articulated ? ang_damp_air_art : ang_damp_air_rig);
+            const VG_Vec3 omg = VG_Vec3(dq.x, dq.y, dq.z) * (2.0f * sign * inv_h * ang_damp);
+            bodies.m_angular_velocities[i] = (std::isfinite(omg.x) && std::isfinite(omg.y) && std::isfinite(omg.z)) ? omg : VG_Vec3(0.0f);
 
             if (supported) {
                 const VG_Real lin_sq = glm::dot(bodies.m_linear_velocities[i], bodies.m_linear_velocities[i]);
@@ -875,23 +971,32 @@ inline void vg_solveRigidParticleCollisions(
     VG_RigidBodySystem& bodies,
     VG_ParticleSystem& particles,
     VG_Real particle_radius_m,
-    VG_Real relaxation = 0.45f
+    VG_Real relaxation = 0.45f,
+    VG_Real h_sec = 0.0f
 ) {
     const VG_Size body_count = bodies.size();
     const VG_Size part_count = particles.size();
-    if (body_count == 0 || part_count == 0) {
+    if (body_count == 0 || part_count == 0 || particle_radius_m <= 0.0f) {
         return;
     }
 
+    const VG_Real eff_h = (h_sec > 1e-6f) ? h_sec : (VG_DEFAULT_FIXED_DT_SEC / static_cast<VG_Real>(VG_DEFAULT_SUBSTEPS));
+    const VG_Real inv_h = 1.0f / eff_h;
+    const VG_Real r_sq = particle_radius_m * particle_radius_m;
+
     for (VG_Size b = 0; b < body_count; ++b) {
-        const VG_Vec3 b_pos = bodies.m_positions[b];
-        const VG_Quat q = bodies.m_orientations[b];
-        const VG_Quat q_inv = glm::conjugate(q);
         const VG_Vec3 he = bodies.m_half_extents[b];
         const VG_Real bound_r = glm::length(he) + particle_radius_m;
         const VG_Real bound_r_sq = bound_r * bound_r;
+        const VG_Vec3 prev_b_pos = bodies.m_prev_positions[b];
+        const VG_Quat prev_q_inv = glm::conjugate(bodies.m_prev_orientations[b]);
 
         for (VG_Size p_idx = 0; p_idx < part_count; ++p_idx) {
+            // Refrescar transform de la caja en cada partícula para evitar sobre-corrección N-veces
+            const VG_Vec3 b_pos = bodies.m_positions[b];
+            const VG_Quat q = bodies.m_orientations[b];
+            const VG_Quat q_inv = glm::conjugate(q);
+
             const VG_Vec3 p_pos = particles.m_positions[p_idx];
             const VG_Vec3 d_world = p_pos - b_pos;
             if (glm::dot(d_world, d_world) > bound_r_sq) {
@@ -909,21 +1014,20 @@ inline void vg_solveRigidParticleCollisions(
             bool born_inside = false;
 
             if (dist_sq > 1e-10f) {
-                if (dist_sq >= particle_radius_m * particle_radius_m) {
+                if (dist_sq >= r_sq) {
                     continue;
                 }
                 const VG_Real dist = std::sqrt(dist_sq);
                 local_n = diff_local / dist;
                 penetration = particle_radius_m - dist;
             } else {
-                // La partícula está dentro de la OBB: comprobar desde qué cara entró usando prev_positions
-                const VG_Vec3 prev_local = q_inv * (particles.m_prev_positions[p_idx] - b_pos);
+                // La partícula está dentro de la OBB: usar prev_positions de AMBOS cuerpos para detectar cara de entrada
+                const VG_Vec3 prev_local = prev_q_inv * (particles.m_prev_positions[p_idx] - prev_b_pos);
                 const VG_Vec3 prev_clamped = glm::clamp(prev_local, -he, he);
                 const VG_Vec3 prev_diff = prev_local - prev_clamped;
                 const VG_Real prev_dist_sq = glm::dot(prev_diff, prev_diff);
 
                 if (prev_dist_sq > 1e-10f) {
-                    // Entró desde fuera: expulsar por la cara de entrada para evitar enganche en la cara trasera
                     const VG_Vec3 entry_dir = prev_diff / std::sqrt(prev_dist_sq);
                     const VG_Real ax = std::abs(entry_dir.x);
                     const VG_Real ay = std::abs(entry_dir.y);
@@ -942,7 +1046,6 @@ inline void vg_solveRigidParticleCollisions(
                         penetration = (he.z - local_n.z * local_p.z) + particle_radius_m;
                     }
                 } else {
-                    // Nació o fue arrastrada dentro del muro en [EDIT]: expulsar por la cara más cercana con split-impulse
                     born_inside = true;
                     const VG_Real dx = he.x - std::abs(local_p.x);
                     const VG_Real dy = he.y - std::abs(local_p.y);
@@ -964,8 +1067,8 @@ inline void vg_solveRigidParticleCollisions(
             }
 
             const VG_Real w_p = particles.m_inv_masses[p_idx];
-            if (bodies.m_is_sleeping[b] != 0 && penetration > 0.002f) {
-                bodies.wakeBody(static_cast<VG_Index>(b));
+            if (bodies.m_is_sleeping[b] != 0 && bodies.m_inv_masses[b] > 0.0f && penetration > 0.002f) {
+                bodies.wakeIsland(static_cast<VG_Index>(b));
             }
             const bool active_b = (bodies.m_inv_masses[b] > 0.0f) && (bodies.m_is_sleeping[b] == 0);
             const VG_Real w_b = active_b ? bodies.m_inv_masses[b] : 0.0f;
@@ -982,24 +1085,22 @@ inline void vg_solveRigidParticleCollisions(
 
             const VG_Real eff_relax = (w_p <= 0.0f || w_b <= 0.0f) ? 1.0f : relaxation;
             const VG_Real lambda = (penetration * eff_relax) / w_sum;
+            const VG_Vec3 pre_v_p = particles.m_velocities[p_idx];
+
             if (w_p > 0.0f) {
                 const VG_Vec3 dp_p = (w_p * lambda) * world_n;
                 particles.m_positions[p_idx] += dp_p;
                 if (born_inside) {
-                    // Evitar inyectar velocidades explosivas cuando un vértice fue colocado dentro del muro
                     particles.m_prev_positions[p_idx] += dp_p;
                 }
-                // Amortiguar componente de velocidad hacia el interior y frenar levemente la tangencial (roce metal-muro)
-                const VG_Real vn = glm::dot(particles.m_velocities[p_idx], world_n);
+                const VG_Real vn = glm::dot(pre_v_p, world_n);
                 if (vn < 0.0f) {
                     const VG_Vec3 v_normal = vn * world_n;
-                    const VG_Vec3 v_tang = particles.m_velocities[p_idx] - v_normal;
+                    const VG_Vec3 v_tang = pre_v_p - v_normal;
                     if (w_b <= 0.0f) {
                         if (world_n.y >= 0.5f) {
-                            // Superficie de rampa/suelo: deslizar suavemente para poder subir y saltar
                             particles.m_velocities[p_idx] = v_tang * 0.995f;
                         } else {
-                            // Impacto inelástico contra muro/pilar vertical para absorber energía en abolladuras
                             particles.m_velocities[p_idx] = v_tang * 0.75f;
                         }
                     } else {
@@ -1010,16 +1111,31 @@ inline void vg_solveRigidParticleCollisions(
             if (active_b) {
                 const VG_Vec3 dp_b = (w_b * lambda) * world_n;
                 bodies.m_positions[b] -= dp_b;
-                // Split-impulse suave solo para partículas libres; si es un vértice arrastrado (w_p == 0)
-                // debe empujar al bloque rígido con firmeza sin que el vértice lo atraviese.
                 if (w_p > 0.0f) {
                     bodies.m_prev_positions[b] -= dp_b * 0.65f;
                 }
                 const VG_Vec3 world_dtheta = q * (inv_I * (local_rn * lambda));
                 const VG_Quat dq(0.0f, world_dtheta.x, world_dtheta.y, world_dtheta.z);
-                bodies.m_orientations[b] = glm::normalize(
+                bodies.m_orientations[b] = detail::vg_safeNormalizeQuat(
                     bodies.m_orientations[b] - 0.5f * (dq * bodies.m_orientations[b])
                 );
+
+                // Transferir impulso lineal y angular real al cuerpo rígido para que los golpes de coches/soft-bodies se sientan
+                const VG_Vec3 r_world = q * r_local;
+                const VG_Vec3 v_b_pt = bodies.m_linear_velocities[b] + glm::cross(bodies.m_angular_velocities[b], r_world);
+                const VG_Real vn_rel = glm::dot(pre_v_p - v_b_pt, world_n);
+                if (vn_rel < 0.0f && !born_inside) {
+                    constexpr VG_Real restitution = 0.25f;
+                    const VG_Real j_imp = (-(1.0f + restitution) * vn_rel) / w_sum;
+                    const VG_Vec3 impulse = world_n * std::min(j_imp, 25.0f / std::max(w_b, 1e-4f));
+                    bodies.m_linear_velocities[b] -= impulse * w_b;
+                    const VG_Vec3 local_ang_imp = q_inv * glm::cross(r_world, impulse);
+                    bodies.m_angular_velocities[b] -= q * (inv_I * local_ang_imp);
+                } else if (w_p <= 0.0f) {
+                    // Vértice arrastrado manualmente (cinemático) empujando la caja
+                    const VG_Vec3 v_push = (-dp_b) * inv_h * 0.25f;
+                    bodies.m_linear_velocities[b] += glm::clamp(v_push, VG_Vec3(-8.0f), VG_Vec3(8.0f));
+                }
             }
         }
     }

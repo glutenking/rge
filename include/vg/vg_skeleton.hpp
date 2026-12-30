@@ -6,8 +6,14 @@
 #include "vg/vg_xpbd_solver.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -57,83 +63,226 @@ struct VG_Skeleton {
 namespace detail {
 namespace skel_io {
 
+inline std::string escapeJson(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<uint32_t>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+inline bool readQuotedStringAt(const std::string& s, size_t start, std::string& out_str, size_t& out_end) {
+    if (start >= s.size() || s[start] != '"') return false;
+    out_str.clear();
+    for (size_t i = start + 1; i < s.size(); ++i) {
+        const char ch = s[i];
+        if (ch == '\\' && i + 1 < s.size()) {
+            const char nx = s[++i];
+            switch (nx) {
+                case '"':  out_str.push_back('"'); break;
+                case '\\': out_str.push_back('\\'); break;
+                case '/':  out_str.push_back('/'); break;
+                case 'b':  out_str.push_back('\b'); break;
+                case 'f':  out_str.push_back('\f'); break;
+                case 'n':  out_str.push_back('\n'); break;
+                case 'r':  out_str.push_back('\r'); break;
+                case 't':  out_str.push_back('\t'); break;
+                default:   out_str.push_back(nx); break;
+            }
+        } else if (ch == '"') {
+            out_end = i + 1;
+            return true;
+        } else {
+            out_str.push_back(ch);
+        }
+    }
+    return false;
+}
+
+inline size_t findTopLevelKeyColon(const std::string& block, const char* key) {
+    const std::string target(key);
+    int brace_depth = 0;
+    int bracket_depth = 0;
+    size_t i = 0;
+    while (i < block.size()) {
+        const char ch = block[i];
+        if (ch == '"') {
+            std::string str;
+            size_t end_i = i + 1;
+            if (!readQuotedStringAt(block, i, str, end_i)) {
+                return std::string::npos;
+            }
+            if (brace_depth <= 1 && bracket_depth == 0 && str == target) {
+                size_t p = end_i;
+                while (p < block.size() && std::isspace(static_cast<unsigned char>(block[p]))) ++p;
+                if (p < block.size() && block[p] == ':') {
+                    return p + 1;
+                }
+            }
+            i = end_i;
+            continue;
+        }
+        if (ch == '{') ++brace_depth;
+        else if (ch == '}') --brace_depth;
+        else if (ch == '[') ++bracket_depth;
+        else if (ch == ']') --bracket_depth;
+        ++i;
+    }
+    return std::string::npos;
+}
+
 inline std::string extractString(const std::string& block, const char* key) {
-    const std::string pattern = std::string("\"") + key + "\"";
-    size_t pos = block.find(pattern);
+    size_t pos = findTopLevelKeyColon(block, key);
     if (pos == std::string::npos) return "";
-    pos = block.find(':', pos + pattern.size());
-    if (pos == std::string::npos) return "";
-    const size_t q1 = block.find('"', pos + 1);
-    if (q1 == std::string::npos) return "";
-    const size_t q2 = block.find('"', q1 + 1);
-    if (q2 == std::string::npos) return "";
-    return block.substr(q1 + 1, q2 - q1 - 1);
+    while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+    std::string out;
+    size_t end_pos = pos;
+    if (readQuotedStringAt(block, pos, out, end_pos)) {
+        return out;
+    }
+    return "";
 }
 
 inline VG_Real extractFloat(const std::string& block, const char* key, VG_Real fallback) {
-    const std::string pattern = std::string("\"") + key + "\"";
-    size_t pos = block.find(pattern);
+    size_t pos = findTopLevelKeyColon(block, key);
     if (pos == std::string::npos) return fallback;
-    pos = block.find(':', pos + pattern.size());
-    if (pos == std::string::npos) return fallback;
-    try {
-        return std::stof(block.substr(pos + 1));
-    } catch (...) {
+    while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+    const char* ptr = block.c_str() + pos;
+    char* end = nullptr;
+    errno = 0;
+    const float val = std::strtof(ptr, &end);
+    if (end == ptr || errno == ERANGE || !std::isfinite(val)) {
         return fallback;
     }
+    return static_cast<VG_Real>(val);
 }
 
-inline VG_Index extractUint(const std::string& block, const char* key, VG_Index fallback) {
-    const std::string pattern = std::string("\"") + key + "\"";
-    size_t pos = block.find(pattern);
-    if (pos == std::string::npos) return fallback;
-    pos = block.find(':', pos + pattern.size());
-    if (pos == std::string::npos) return fallback;
-    try {
-        return static_cast<VG_Index>(std::stoul(block.substr(pos + 1)));
-    } catch (...) {
-        return fallback;
+inline bool extractUint(const std::string& block, const char* key, VG_Index& out_val) {
+    size_t pos = findTopLevelKeyColon(block, key);
+    if (pos == std::string::npos) return false;
+    while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+    if (pos >= block.size() || block[pos] == '-') return false;
+    const char* ptr = block.c_str() + pos;
+    char* end = nullptr;
+    errno = 0;
+    const long long val = std::strtoll(ptr, &end, 10);
+    if (end == ptr || errno == ERANGE || val < 0 || val > static_cast<long long>(UINT32_MAX)) {
+        return false;
     }
+    out_val = static_cast<VG_Index>(val);
+    return true;
 }
 
 inline VG_Vec3 extractVec3(const std::string& block, const char* key, const VG_Vec3& fallback) {
-    const std::string pattern = std::string("\"") + key + "\"";
-    size_t pos = block.find(pattern);
+    size_t pos = findTopLevelKeyColon(block, key);
     if (pos == std::string::npos) return fallback;
-    pos = block.find('[', pos + pattern.size());
-    if (pos == std::string::npos) return fallback;
-    const size_t end = block.find(']', pos + 1);
-    if (end == std::string::npos) return fallback;
-
-    std::string inner = block.substr(pos + 1, end - pos - 1);
-    for (char& ch : inner) {
-        if (ch == ',') ch = ' ';
+    while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+    if (pos >= block.size() || block[pos] != '[') return fallback;
+    ++pos;
+    VG_Real vals[3] = {0.0f, 0.0f, 0.0f};
+    for (int k = 0; k < 3; ++k) {
+        while (pos < block.size() && (std::isspace(static_cast<unsigned char>(block[pos])) || block[pos] == ',')) ++pos;
+        const char* ptr = block.c_str() + pos;
+        char* end = nullptr;
+        errno = 0;
+        const float v = std::strtof(ptr, &end);
+        if (end == ptr || errno == ERANGE || !std::isfinite(v)) return fallback;
+        vals[k] = static_cast<VG_Real>(v);
+        pos = static_cast<size_t>(end - block.c_str());
     }
-    std::istringstream iss(inner);
-    VG_Vec3 v = fallback;
-    iss >> v.x >> v.y >> v.z;
-    return v;
+    return VG_Vec3(vals[0], vals[1], vals[2]);
 }
 
-inline std::string extractArraySection(const std::string& content, const char* key) {
-    const std::string pattern = std::string("\"") + key + "\"";
-    size_t pos = content.find(pattern);
-    if (pos == std::string::npos) return "";
-    const size_t arr_start = content.find('[', pos + pattern.size());
-    if (arr_start == std::string::npos) return "";
+inline bool extractArraySection(const std::string& content, const char* key, std::string& out_section) {
+    out_section.clear();
+    size_t pos = findTopLevelKeyColon(content, key);
+    if (pos == std::string::npos) return false;
+    while (pos < content.size() && std::isspace(static_cast<unsigned char>(content[pos]))) ++pos;
+    if (pos >= content.size() || content[pos] != '[') return false;
+    const size_t arr_start = pos;
 
     int depth = 0;
-    for (size_t i = arr_start; i < content.size(); ++i) {
-        if (content[i] == '[') {
-            ++depth;
-        } else if (content[i] == ']') {
+    size_t i = arr_start;
+    while (i < content.size()) {
+        const char ch = content[i];
+        if (ch == '"') {
+            std::string dummy;
+            size_t end_i = i + 1;
+            if (!readQuotedStringAt(content, i, dummy, end_i)) return false;
+            i = end_i;
+            continue;
+        }
+        if (ch == '[') ++depth;
+        else if (ch == ']') {
             --depth;
             if (depth == 0) {
-                return content.substr(arr_start + 1, i - arr_start - 1);
+                out_section = content.substr(arr_start + 1, i - arr_start - 1);
+                return true;
             }
         }
+        ++i;
     }
-    return "";
+    return false;
+}
+
+template <typename Fn>
+inline void forEachObjectInArray(const std::string& section, Fn&& fn) {
+    size_t i = 0;
+    while (i < section.size()) {
+        if (section[i] == '"') {
+            std::string dummy;
+            size_t end_i = i + 1;
+            if (!readQuotedStringAt(section, i, dummy, end_i)) break;
+            i = end_i;
+            continue;
+        }
+        if (section[i] == '{') {
+            const size_t start = i;
+            int depth = 0;
+            bool ok = false;
+            while (i < section.size()) {
+                if (section[i] == '"') {
+                    std::string dummy;
+                    size_t end_i = i + 1;
+                    if (!readQuotedStringAt(section, i, dummy, end_i)) return;
+                    i = end_i;
+                    continue;
+                }
+                if (section[i] == '{') ++depth;
+                else if (section[i] == '}') {
+                    --depth;
+                    if (depth == 0) {
+                        fn(section.substr(start, i - start + 1));
+                        ++i;
+                        ok = true;
+                        break;
+                    }
+                }
+                ++i;
+            }
+            if (!ok) break;
+            continue;
+        }
+        ++i;
+    }
 }
 
 } // namespace skel_io
@@ -144,10 +293,11 @@ inline bool vg_saveSkeletonJson(const std::string& path, const VG_Skeleton& skel
     if (!out.is_open()) {
         return false;
     }
+    out.imbue(std::locale::classic());
 
     out << "{\n";
-    out << "  \"name\": \"" << skel.m_name << "\",\n";
-    out << "  \"visual_mesh\": \"" << skel.m_visual_mesh_path << "\",\n";
+    out << "  \"name\": \"" << detail::skel_io::escapeJson(skel.m_name) << "\",\n";
+    out << "  \"visual_mesh\": \"" << detail::skel_io::escapeJson(skel.m_visual_mesh_path) << "\",\n";
 
     out << "  \"nodes\": [\n";
     for (VG_Size i = 0; i < skel.m_nodes.size(); ++i) {
@@ -169,7 +319,7 @@ inline bool vg_saveSkeletonJson(const std::string& path, const VG_Skeleton& skel
             << ", \"plasticity_rate\": " << b.m_plasticity_rate
             << ", \"max_plastic_strain\": " << b.m_max_plastic_strain
             << ", \"break_strain\": " << b.m_break_strain
-            << ", \"group\": \"" << b.m_group << "\"}"
+            << ", \"group\": \"" << detail::skel_io::escapeJson(b.m_group) << "\"}"
             << (i + 1 < skel.m_beams.size() ? "," : "") << "\n";
     }
     out << "  ],\n";
@@ -184,7 +334,7 @@ inline bool vg_saveSkeletonJson(const std::string& path, const VG_Skeleton& skel
     }
     out << "  ]\n";
     out << "}\n";
-    return true;
+    return out.good();
 }
 
 inline bool vg_loadSkeletonJson(const std::string& path, VG_Skeleton& out_skel) {
@@ -192,75 +342,77 @@ inline bool vg_loadSkeletonJson(const std::string& path, VG_Skeleton& out_skel) 
     if (!in.is_open()) {
         return false;
     }
-
     std::ostringstream ss;
     ss << in.rdbuf();
     const std::string content = ss.str();
 
-    out_skel.clear();
-    out_skel.m_name = detail::skel_io::extractString(content, "name");
-    out_skel.m_visual_mesh_path = detail::skel_io::extractString(content, "visual_mesh");
+    VG_Skeleton tmp;
+    tmp.m_name = detail::skel_io::extractString(content, "name");
+    tmp.m_visual_mesh_path = detail::skel_io::extractString(content, "visual_mesh");
 
-    const std::string nodes_sec = detail::skel_io::extractArraySection(content, "nodes");
-    size_t cursor = 0;
-    while (true) {
-        const size_t obj_start = nodes_sec.find('{', cursor);
-        if (obj_start == std::string::npos) break;
-        const size_t obj_end = nodes_sec.find('}', obj_start);
-        if (obj_end == std::string::npos) break;
-        const std::string block = nodes_sec.substr(obj_start, obj_end - obj_start + 1);
-        cursor = obj_end + 1;
-
+    std::string nodes_sec;
+    if (!detail::skel_io::extractArraySection(content, "nodes", nodes_sec)) {
+        return false;
+    }
+    detail::skel_io::forEachObjectInArray(nodes_sec, [&](const std::string& block) {
         VG_SkeletonNode n{};
         n.m_pos = detail::skel_io::extractVec3(block, "pos", VG_Vec3(0.0f));
-        n.m_mass_kg = detail::skel_io::extractFloat(block, "mass", 1.0f);
-        n.m_friction = detail::skel_io::extractFloat(block, "friction", 0.03f);
-        out_skel.m_nodes.push_back(n);
+        n.m_mass_kg = std::max(0.0f, detail::skel_io::extractFloat(block, "mass", 1.0f));
+        n.m_friction = std::clamp(detail::skel_io::extractFloat(block, "friction", 0.03f), 0.0f, 1.0f);
+        tmp.m_nodes.push_back(n);
+    });
+    if (tmp.m_nodes.empty()) {
+        return false;
     }
+    const VG_Size n_count = tmp.m_nodes.size();
 
-    const std::string beams_sec = detail::skel_io::extractArraySection(content, "beams");
-    cursor = 0;
-    while (true) {
-        const size_t obj_start = beams_sec.find('{', cursor);
-        if (obj_start == std::string::npos) break;
-        const size_t obj_end = beams_sec.find('}', obj_start);
-        if (obj_end == std::string::npos) break;
-        const std::string block = beams_sec.substr(obj_start, obj_end - obj_start + 1);
-        cursor = obj_end + 1;
-
-        VG_SkeletonBeam b{};
-        b.m_a = detail::skel_io::extractUint(block, "a", 0);
-        b.m_b = detail::skel_io::extractUint(block, "b", 0);
-        b.m_compliance = detail::skel_io::extractFloat(block, "compliance", 0.00004f);
-        b.m_yield_strain = detail::skel_io::extractFloat(block, "yield_strain", 0.035f);
-        b.m_plasticity_rate = detail::skel_io::extractFloat(block, "plasticity_rate", 0.65f);
-        b.m_max_plastic_strain = detail::skel_io::extractFloat(block, "max_plastic_strain", 0.60f);
-        b.m_break_strain = detail::skel_io::extractFloat(block, "break_strain", 0.42f);
-        b.m_group = detail::skel_io::extractString(block, "group");
-        if (b.m_group.empty()) {
-            b.m_group = "chassis";
+    std::string beams_sec;
+    if (detail::skel_io::findTopLevelKeyColon(content, "beams") != std::string::npos) {
+        if (!detail::skel_io::extractArraySection(content, "beams", beams_sec)) {
+            return false; // Sección beams truncada/corrupta
         }
-        out_skel.m_beams.push_back(b);
+        detail::skel_io::forEachObjectInArray(beams_sec, [&](const std::string& block) {
+            VG_SkeletonBeam b{};
+            if (!detail::skel_io::extractUint(block, "a", b.m_a) ||
+                !detail::skel_io::extractUint(block, "b", b.m_b)) {
+                return;
+            }
+            if (b.m_a >= n_count || b.m_b >= n_count || b.m_a == b.m_b) {
+                return;
+            }
+            b.m_compliance = std::max(0.0f, detail::skel_io::extractFloat(block, "compliance", 0.00004f));
+            b.m_yield_strain = std::max(0.0f, detail::skel_io::extractFloat(block, "yield_strain", 0.035f));
+            b.m_plasticity_rate = std::clamp(detail::skel_io::extractFloat(block, "plasticity_rate", 0.65f), 0.0f, 1.0f);
+            b.m_max_plastic_strain = std::clamp(detail::skel_io::extractFloat(block, "max_plastic_strain", 0.60f), 0.0f, 0.90f);
+            b.m_break_strain = std::max(0.0f, detail::skel_io::extractFloat(block, "break_strain", 0.42f));
+            b.m_group = detail::skel_io::extractString(block, "group");
+            if (b.m_group.empty()) {
+                b.m_group = "chassis";
+            }
+            tmp.m_beams.push_back(b);
+        });
     }
 
-    const std::string tris_sec = detail::skel_io::extractArraySection(content, "triangles");
-    cursor = 0;
-    while (true) {
-        const size_t obj_start = tris_sec.find('{', cursor);
-        if (obj_start == std::string::npos) break;
-        const size_t obj_end = tris_sec.find('}', obj_start);
-        if (obj_end == std::string::npos) break;
-        const std::string block = tris_sec.substr(obj_start, obj_end - obj_start + 1);
-        cursor = obj_end + 1;
-
-        VG_SkeletonTriangle t{};
-        t.m_a = detail::skel_io::extractUint(block, "a", 0);
-        t.m_b = detail::skel_io::extractUint(block, "b", 0);
-        t.m_c = detail::skel_io::extractUint(block, "c", 0);
-        out_skel.m_triangles.push_back(t);
+    std::string tris_sec;
+    if (detail::skel_io::findTopLevelKeyColon(content, "triangles") != std::string::npos) {
+        if (!detail::skel_io::extractArraySection(content, "triangles", tris_sec)) {
+            return false;
+        }
+        detail::skel_io::forEachObjectInArray(tris_sec, [&](const std::string& block) {
+            VG_SkeletonTriangle t{};
+            if (!detail::skel_io::extractUint(block, "a", t.m_a) ||
+                !detail::skel_io::extractUint(block, "b", t.m_b) ||
+                !detail::skel_io::extractUint(block, "c", t.m_c)) {
+                return;
+            }
+            if (t.m_a >= n_count || t.m_b >= n_count || t.m_c >= n_count) return;
+            if (t.m_a == t.m_b || t.m_b == t.m_c || t.m_a == t.m_c) return;
+            tmp.m_triangles.push_back(t);
+        });
     }
 
-    return !out_skel.m_nodes.empty();
+    out_skel = std::move(tmp);
+    return true;
 }
 
 // Genera automáticamente un esqueleto Node-Beam triangulado ajustado al AABB de cualquier malla .obj.
@@ -281,24 +433,36 @@ inline VG_Skeleton vg_generateSkeletonFromObj(
         return skel;
     }
 
-    nx = std::max<VG_Index>(2, nx);
-    ny = std::max<VG_Index>(2, ny);
-    nz = std::max<VG_Index>(2, nz);
+    nx = std::clamp<VG_Index>(nx, 2, 16);
+    ny = std::clamp<VG_Index>(ny, 2, 16);
+    nz = std::clamp<VG_Index>(nz, 2, 16);
 
-    VG_Vec3 mn = mesh.m_vertices[0];
-    VG_Vec3 mx = mn;
+    bool has_valid = false;
+    VG_Vec3 mn(0.0f), mx(0.0f);
     for (const VG_Vec3& v : mesh.m_vertices) {
-        mn = glm::min(mn, v);
-        mx = glm::max(mx, v);
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) continue;
+        if (!has_valid) {
+            mn = mx = v;
+            has_valid = true;
+        } else {
+            mn = glm::min(mn, v);
+            mx = glm::max(mx, v);
+        }
     }
+    if (!has_valid) {
+        return skel;
+    }
+    const VG_Vec3 center = 0.5f * (mn + mx);
     const VG_Vec3 size = glm::max(mx - mn, VG_Vec3(0.05f));
+    const VG_Vec3 origin = center - size * 0.5f;
     const VG_Vec3 step{
         size.x / static_cast<VG_Real>(nx - 1),
         size.y / static_cast<VG_Real>(ny - 1),
         size.z / static_cast<VG_Real>(nz - 1)
     };
 
-    const VG_Index total_nodes = nx * ny * nz;
+    const uint64_t total_u64 = static_cast<uint64_t>(nx) * static_cast<uint64_t>(ny) * static_cast<uint64_t>(nz);
+    const VG_Index total_nodes = static_cast<VG_Index>(total_u64);
     const VG_Real node_mass = (material.m_mass_kg > 0.0f)
         ? (material.m_mass_kg / static_cast<VG_Real>(total_nodes))
         : 0.0f;
@@ -312,13 +476,13 @@ inline VG_Skeleton vg_generateSkeletonFromObj(
         for (VG_Index iy = 0; iy < ny; ++iy) {
             for (VG_Index ix = 0; ix < nx; ++ix) {
                 VG_SkeletonNode n{};
-                n.m_pos = mn + VG_Vec3(
+                n.m_pos = origin + VG_Vec3(
                     static_cast<VG_Real>(ix) * step.x,
                     static_cast<VG_Real>(iy) * step.y,
                     static_cast<VG_Real>(iz) * step.z
                 );
                 n.m_mass_kg = node_mass;
-                n.m_friction = material.m_dynamic_friction * 0.06f;
+                n.m_friction = std::clamp(material.m_dynamic_friction * 0.06f, 0.0f, 1.0f);
                 skel.m_nodes.push_back(n);
             }
         }
@@ -327,6 +491,7 @@ inline VG_Skeleton vg_generateSkeletonFromObj(
     std::unordered_set<uint64_t> unique_edges;
     unique_edges.reserve(static_cast<VG_Size>(total_nodes) * 16u);
     auto addBeam = [&](VG_Index a, VG_Index b) {
+        if (a == b) return;
         const VG_Index lo = std::min(a, b);
         const VG_Index hi = std::max(a, b);
         const uint64_t key = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
@@ -334,11 +499,11 @@ inline VG_Skeleton vg_generateSkeletonFromObj(
             VG_SkeletonBeam beam{};
             beam.m_a = lo;
             beam.m_b = hi;
-            beam.m_compliance = material.m_distance_compliance;
-            beam.m_yield_strain = material.m_yield_strain;
-            beam.m_plasticity_rate = material.m_plasticity_rate;
-            beam.m_max_plastic_strain = material.m_max_plastic_strain;
-            beam.m_break_strain = material.m_break_strain;
+            beam.m_compliance = std::max(0.0f, material.m_distance_compliance);
+            beam.m_yield_strain = std::max(0.0f, material.m_yield_strain);
+            beam.m_plasticity_rate = std::clamp(material.m_plasticity_rate, 0.0f, 1.0f);
+            beam.m_max_plastic_strain = std::clamp(material.m_max_plastic_strain, 0.0f, 0.90f);
+            beam.m_break_strain = std::max(0.0f, material.m_break_strain);
             beam.m_group = "chassis";
             skel.m_beams.push_back(beam);
         }
@@ -393,6 +558,7 @@ inline VG_Skeleton vg_generateSkeletonFromObj(
 }
 
 // Extrae una entidad soft-body/frame en ejecución (centrada en su centroide) como VG_Skeleton exportable.
+// Omite las vigas rotas (m_broken != 0) para no reconstruir cables gigantes tras un choque.
 inline VG_Skeleton vg_extractSkeletonFromEntity(
     const std::string& name,
     const std::string& mesh_path,
@@ -408,19 +574,21 @@ inline VG_Skeleton vg_extractSkeletonFromEntity(
     skel.m_name = name;
     skel.m_visual_mesh_path = mesh_path;
 
-    if (p_count == 0 || (p_begin + p_count) > particles.size()) {
+    const VG_Size begin_s = static_cast<VG_Size>(p_begin);
+    const VG_Size count_s = static_cast<VG_Size>(p_count);
+    if (count_s == 0 || begin_s > particles.size() || count_s > (particles.size() - begin_s)) {
         return skel;
     }
 
     VG_Vec3 centroid(0.0f);
-    for (VG_Index i = 0; i < p_count; ++i) {
-        centroid += particles.m_positions[p_begin + i];
+    for (VG_Size i = 0; i < count_s; ++i) {
+        centroid += particles.m_positions[begin_s + i];
     }
-    centroid /= static_cast<VG_Real>(p_count);
+    centroid /= static_cast<VG_Real>(count_s);
 
-    skel.m_nodes.reserve(p_count);
-    for (VG_Index i = 0; i < p_count; ++i) {
-        const VG_Size p_idx = p_begin + i;
+    skel.m_nodes.reserve(count_s);
+    for (VG_Size i = 0; i < count_s; ++i) {
+        const VG_Size p_idx = begin_s + i;
         VG_SkeletonNode n{};
         n.m_pos = particles.m_positions[p_idx] - centroid;
         n.m_mass_kg = (particles.m_inv_masses[p_idx] > 0.0f) ? (1.0f / particles.m_inv_masses[p_idx]) : 0.0f;
@@ -428,12 +596,15 @@ inline VG_Skeleton vg_extractSkeletonFromEntity(
         skel.m_nodes.push_back(n);
     }
 
-    const VG_Index p_end = p_begin + p_count;
-    skel.m_beams.reserve(d_count);
-    for (VG_Index i = 0; i < d_count; ++i) {
-        if ((d_begin + i) >= solver.m_distance_constraints.size()) break;
-        const VG_DistanceConstraint& dc = solver.m_distance_constraints[d_begin + i];
-        if (dc.m_idx_a < p_begin || dc.m_idx_a >= p_end || dc.m_idx_b < p_begin || dc.m_idx_b >= p_end) {
+    const VG_Size p_end_s = begin_s + count_s;
+    const VG_Size d_begin_s = static_cast<VG_Size>(d_begin);
+    const VG_Size d_count_s = static_cast<VG_Size>(d_count);
+    skel.m_beams.reserve(d_count_s);
+    for (VG_Size i = 0; i < d_count_s; ++i) {
+        if (d_begin_s + i >= solver.m_distance_constraints.size()) break;
+        const VG_DistanceConstraint& dc = solver.m_distance_constraints[d_begin_s + i];
+        if (dc.m_broken != 0) continue;
+        if (dc.m_idx_a < begin_s || dc.m_idx_a >= p_end_s || dc.m_idx_b < begin_s || dc.m_idx_b >= p_end_s) {
             continue;
         }
         VG_SkeletonBeam b{};
@@ -450,9 +621,9 @@ inline VG_Skeleton vg_extractSkeletonFromEntity(
 
     for (const VG_SurfaceTriangle& t : solver.m_surface_triangles) {
         if (t.m_body_id == body_id &&
-            t.m_idx_a >= p_begin && t.m_idx_a < p_end &&
-            t.m_idx_b >= p_begin && t.m_idx_b < p_end &&
-            t.m_idx_c >= p_begin && t.m_idx_c < p_end) {
+            t.m_idx_a >= begin_s && t.m_idx_a < p_end_s &&
+            t.m_idx_b >= begin_s && t.m_idx_b < p_end_s &&
+            t.m_idx_c >= begin_s && t.m_idx_c < p_end_s) {
             skel.m_triangles.push_back({t.m_idx_a - p_begin, t.m_idx_b - p_begin, t.m_idx_c - p_begin});
         }
     }

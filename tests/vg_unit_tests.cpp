@@ -1,14 +1,18 @@
 #include "vg/vg_active_ragdoll.hpp"
+#include "vg/vg_animation_clip.hpp"
 #include "vg/vg_biomechanics.hpp"
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_entity.hpp"
 #include "vg/vg_flexbody.hpp"
 #include "vg/vg_gltf_loader.hpp"
+#include "vg/vg_job_system.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
+#include "vg/vg_scene_io.hpp"
 #include "vg/vg_skeleton.hpp"
+#include "vg/vg_spatial_hash_grid.hpp"
 #include "vg/vg_triangle_bvh.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_vehicle.hpp"
@@ -17,6 +21,9 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -116,7 +123,7 @@ void testSoftBodyVolumePreservation() {
         }
     }
     const vg::VG_Index tets[5][4] = {
-        {0, 1, 2, 4}, {3, 1, 4, 2}, {5, 1, 4, 7}, {6, 2, 4, 7}, {7, 1, 2, 4}
+        {0, 1, 2, 4}, {3, 1, 7, 2}, {5, 1, 4, 7}, {6, 2, 4, 7}, {7, 1, 2, 4}
     };
     for (const auto& t : tets) {
         solver.addVolumeConstraint(particles, t[0], t[1], t[2], t[3], 0.00005f);
@@ -1400,18 +1407,23 @@ void testActiveRagdollWalksAndTimelineImpulse() {
 
     stepN(90); // 1.5 s caminando
     const vg::VG_Vec3 pelvis_walk = bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)]];
+    const vg::VG_Vec3 chest_walk = bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_chest_bone)]];
 
     stepN(30); // +0.5 s tras el impacto programado en t=1.5 s
     const vg::VG_Vec3 pelvis_hit = bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)]];
+    const vg::VG_Vec3 chest_hit = bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_chest_bone)]];
 
     const bool events_fired = (track.m_events[0].m_fired != 0) && (track.m_events[1].m_fired != 0);
     const bool walked_ok = (pelvis_walk.z > 0.45f) && (pelvis_walk.y > 0.72f);
-    const bool reacted_ok = std::isfinite(pelvis_hit.x) && ((pelvis_hit.x - pelvis_walk.x) > 0.12f);
+    // Con fricción de Coulomb realista y pelvis relajada durante bracing, el pecho absorbe el mayor desplazamiento lateral
+    const bool reacted_ok = std::isfinite(pelvis_hit.x) && std::isfinite(chest_hit.x) &&
+        ((pelvis_hit.x - pelvis_walk.x) > 0.075f) && ((chest_hit.x - chest_walk.x) > 0.14f);
 
     const bool ok = events_fired && walked_ok && reacted_ok;
     if (!ok) {
-        std::printf("  [diag] fired=%d walk=(%.3f, %.3f, %.3f) hit=(%.3f, %.3f, %.3f)\n",
-            events_fired ? 1 : 0, pelvis_walk.x, pelvis_walk.y, pelvis_walk.z, pelvis_hit.x, pelvis_hit.y, pelvis_hit.z);
+        std::printf("  [diag] fired=%d walk=(%.3f, %.3f, %.3f) hit=(%.3f, %.3f, %.3f) d_chest_x=%.3f\n",
+            events_fired ? 1 : 0, pelvis_walk.x, pelvis_walk.y, pelvis_walk.z,
+            pelvis_hit.x, pelvis_hit.y, pelvis_hit.z, chest_hit.x - chest_walk.x);
     }
     check(ok, "active_ragdoll_walks_and_timeline_impulse", "(walk progression or scheduled timeline impulse failed)");
 }
@@ -1491,6 +1503,581 @@ void testActiveRagdollCleanBipedalGait() {
     check(ok, "active_ragdoll_clean_bipedal_gait", "(gait failed uprightness, foot lift clearance, or straight progression)");
 }
 
+void testCorePhysicsEdgeCases() {
+    bool ok = true;
+
+    // 1. dt <= 0, NaN dt, substeps == 0, y step() sin initBroadphase()
+    vg::VG_ParticleSystem particles;
+    particles.addParticle({0.0f, 1.0f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), 0.05f);
+    vg::VG_XpbdSolver solver;
+    solver.step(particles, 0.0f, 4);
+    solver.step(particles, -0.016f, 4);
+    solver.step(particles, std::numeric_limits<vg::VG_Real>::quiet_NaN(), 4);
+    solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, 0);
+    // Ahora step() válido sin haber llamado initBroadphase() manualmente
+    solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, 4);
+    if (!std::isfinite(particles.m_positions[0].y) || particles.m_positions[0].y >= 1.0f) {
+        std::printf("  [diag] core 1: dt<=0 / auto-broadphase py=%.4f\n", particles.m_positions[0].y);
+        ok = false;
+    }
+
+    // 2. SpatialHashGrid con NaN e índices enormes no debe colgarse ni salirse de rango
+    vg::VG_SpatialHashGrid grid;
+    grid.init(0.25f, 32, 16);
+    std::vector<vg::VG_Vec3> bad_pos = {
+        {std::numeric_limits<vg::VG_Real>::quiet_NaN(), 0.0f, 0.0f},
+        {1e20f, -1e20f, 1e15f},
+        {0.0f, 0.0f, 0.0f}
+    };
+    grid.build(bad_pos);
+    vg::VG_Size bucket = grid.hashPosition(bad_pos[1]);
+    if (bucket >= 32) { std::printf("  [diag] core 2a: bucket=%zu\n", bucket); ok = false; }
+    // Empty build
+    std::vector<vg::VG_Vec3> empty_pos;
+    grid.build(empty_pos);
+
+    // 3. Closest point sobre triángulo degenerado (0/0) no debe devolver NaN
+    vg::VG_Vec3 cp = vg::vg_closestPointOnTriangle(
+        {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f});
+    if (!std::isfinite(cp.x) || !std::isfinite(cp.y) || !std::isfinite(cp.z)) {
+        std::printf("  [diag] core 3: degen tri cp NaN\n");
+        ok = false;
+    }
+
+    // 4. Tetraedro pequeño (1.5 cm) pesado preserva volumen sin NaN
+    vg::VG_ParticleSystem small_p;
+    vg::VG_XpbdSolver small_s;
+    small_s.m_enable_sphere_collisions = false;
+    small_s.m_particle_radius_m = 0.004f;
+    small_s.m_gravity = vg::VG_Vec3(0.0f);
+    const vg::VG_Real h = 0.015f;
+    small_p.addParticle({0.0f, 0.05f, 0.0f}, 0.5f, vg::VG_Vec3(0.0f), 0.002f);
+    small_p.addParticle({h, 0.05f, 0.0f}, 0.5f, vg::VG_Vec3(0.0f), 0.002f);
+    small_p.addParticle({0.0f, 0.05f, h}, 0.5f, vg::VG_Vec3(0.0f), 0.002f);
+    small_p.addParticle({0.0f, 0.05f + h, 0.0f}, 0.5f, vg::VG_Vec3(0.0f), 0.002f);
+    small_s.addVolumeConstraint(small_p, 0, 1, 2, 3, 0.0f);
+    // Comprimir ligeramente
+    small_p.m_positions[3].y = 0.05f + h * 0.4f;
+    for (int i = 0; i < 30; ++i) {
+        small_s.step(small_p, vg::VG_DEFAULT_FIXED_DT_SEC, 4);
+    }
+    const vg::VG_Real vol_after = glm::dot(
+        small_p.m_positions[3] - small_p.m_positions[0],
+        glm::cross(small_p.m_positions[1] - small_p.m_positions[0], small_p.m_positions[2] - small_p.m_positions[0])) / 6.0f;
+    for (vg::VG_Size i = 0; i < 4; ++i) {
+        if (!std::isfinite(small_p.m_positions[i].x) || !std::isfinite(small_p.m_positions[i].y)) {
+            std::printf("  [diag] core 4a: small tet NaN at %zu\n", i);
+            ok = false;
+        }
+    }
+    if (std::abs(vol_after) < 1e-8f) {
+        std::printf("  [diag] core 4b: small tet vol_after=%.10f\n", vol_after);
+        ok = false;
+    }
+
+    // 5. VG_JobSystem reentrancy
+    vg::VG_JobSystem jobs(2);
+    std::atomic<int> sum{0};
+    jobs.parallelFor(64, 4, [&](vg::VG_Size b, vg::VG_Size e) {
+        jobs.parallelFor(e - b, 1, [&](vg::VG_Size ib, vg::VG_Size ie) {
+            sum.fetch_add(static_cast<int>(ie - ib), std::memory_order_relaxed);
+        });
+    });
+    if (sum.load() != 64) { std::printf("  [diag] core 5: sum=%d\n", sum.load()); ok = false; }
+
+    // 6. Radio negativo sanitizado
+    vg::VG_ParticleSystem neg_p;
+    neg_p.addParticle({0.0f, 1.0f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), 0.02f);
+    vg::VG_XpbdSolver neg_solver;
+    neg_solver.m_particle_radius_m = -0.5f;
+    neg_solver.step(neg_p, vg::VG_DEFAULT_FIXED_DT_SEC, 4);
+    if (!std::isfinite(neg_p.m_positions[0].y)) ok = false;
+
+    check(ok, "core_physics_edge_cases", "(failed dt<=0, NaN hash, degen tri, small tet, reentrancy, or neg radius)");
+}
+
+void testRigid260BodiesAndWakeIsland() {
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(270);
+    const vg::VG_Vec3 gravity{0.0f, -9.81f, 0.0f};
+
+    // 256 cajas en rejilla 16x16 (supera el antiguo límite estático de 256 junto con la torre)
+    for (int z = 0; z < 16; ++z) {
+        for (int x = 0; x < 16; ++x) {
+            bodies.addBox({(x - 7.5f) * 1.4f, 0.25f, (z - 7.5f) * 1.4f}, {0.25f, 0.25f, 0.25f}, 1.0f);
+        }
+    }
+    // Torre de 4 cajas apiladas (total 260 cuerpos)
+    const vg::VG_Vec3 tower_xz{0.0f, 0.0f, 25.0f};
+    const vg::VG_Index base_idx = bodies.addBox({tower_xz.x, 0.50f, tower_xz.z}, {0.5f, 0.5f, 0.5f}, 2.0f);
+    bodies.addBox({tower_xz.x, 1.50f, tower_xz.z}, {0.5f, 0.5f, 0.5f}, 2.0f);
+    bodies.addBox({tower_xz.x, 2.50f, tower_xz.z}, {0.5f, 0.5f, 0.5f}, 2.0f);
+    const vg::VG_Index top_idx = bodies.addBox({tower_xz.x, 3.50f, tower_xz.z}, {0.5f, 0.5f, 0.5f}, 2.0f);
+
+    for (int i = 0; i < 240; ++i) {
+        vg::vg_stepRigidBodies(bodies, gravity, 0.0f, vg::VG_DEFAULT_FIXED_DT_SEC, 8);
+    }
+
+    bool all_finite = true;
+    vg::VG_Size sleeping_count = 0;
+    for (vg::VG_Size i = 0; i < bodies.size(); ++i) {
+        if (!std::isfinite(bodies.m_positions[i].y)) all_finite = false;
+        if (bodies.m_is_sleeping[i] != 0) ++sleeping_count;
+    }
+
+    // Golpear la base de la torre: las cajas superiores deben despertarse y caer
+    bodies.wakeBody(base_idx);
+    bodies.m_linear_velocities[base_idx] = vg::VG_Vec3(12.0f, 0.0f, 0.0f);
+    for (int i = 0; i < 90; ++i) {
+        vg::vg_stepRigidBodies(bodies, gravity, 0.0f, vg::VG_DEFAULT_FIXED_DT_SEC, 8);
+    }
+    const bool top_fell = (bodies.m_positions[top_idx].y < 3.0f);
+    if (!all_finite || sleeping_count < 250 || !top_fell) {
+        std::printf("  [diag] finite=%d sleeping=%zu/%zu top_y=%.3f\n",
+            all_finite ? 1 : 0, sleeping_count, bodies.size(), bodies.m_positions[top_idx].y);
+    }
+    check(all_finite && sleeping_count >= 250 && top_fell,
+        "rigid_260_bodies_and_wake_island", "(260 boxes settle/sleep or tower knock failed to wake)");
+}
+
+void testBvhEdgeCases() {
+    bool ok = true;
+
+    // 1. Muro vertical con cara trasera: una caja acercándose por detrás no debe ser succionada
+    vg::VG_ObjMesh wall;
+    wall.m_vertices = {
+        {0.0f, 0.0f, -2.0f}, {0.0f, 0.0f, 2.0f}, {0.0f, 4.0f, 2.0f}, {0.0f, 4.0f, -2.0f}
+    };
+    wall.m_indices = {0, 1, 2, 0, 2, 3}; // Normal hacia -X o +X según winding
+    vg::VG_TriangleBvh wall_bvh;
+    wall_bvh.build(wall.m_vertices, wall.m_indices, vg::VG_Vec3(0.0f), 1.0f);
+    // Determinar el lado trasero a partir de la normal real del triángulo
+    vg::VG_Vec3 tri_n = glm::normalize(glm::cross(wall.m_vertices[1] - wall.m_vertices[0], wall.m_vertices[2] - wall.m_vertices[0]));
+    vg::VG_RigidBodySystem bodies;
+    bodies.addBox(tri_n * (-0.35f) + vg::VG_Vec3(0.0f, 1.5f, 0.0f), {0.5f, 0.5f, 0.5f}, 1.0f);
+    bodies.m_linear_velocities[0] = tri_n * (-0.2f);
+    vg::vg_solveRigidBodiesVsStaticBvh(bodies, wall_bvh);
+    // No debe tirar la caja hacia el lado opuesto de donde venía
+    if (glm::dot(bodies.m_positions[0], tri_n) > 0.2f) ok = false;
+
+    // 2. BVH con 300 triángulos sesgados + raycast casi paralelo con dirección negativa
+    vg::VG_ObjMesh skew;
+    for (int i = 0; i < 300; ++i) {
+        const vg::VG_Real x = static_cast<vg::VG_Real>(i) * 0.1f;
+        const vg::VG_Index base = static_cast<vg::VG_Index>(skew.m_vertices.size());
+        skew.m_vertices.push_back({x, 0.0f, -1.0f});
+        skew.m_vertices.push_back({x + 0.08f, 0.0f, 1.0f});
+        skew.m_vertices.push_back({x + 0.04f, 0.5f, 0.0f});
+        skew.m_indices.push_back(base);
+        skew.m_indices.push_back(base + 1);
+        skew.m_indices.push_back(base + 2);
+    }
+    vg::VG_TriangleBvh skew_bvh;
+    skew_bvh.build(skew.m_vertices, skew.m_indices, vg::VG_Vec3(0.0f), 1.0f);
+    vg::VG_RaycastHit hit{};
+    const bool hit_ok = skew_bvh.raycast({15.04f, 0.25f, -5.0f}, {0.0f, 0.0f, 1.0f}, 20.0f, hit);
+    if (!hit_ok || !std::isfinite(hit.m_distance_m)) ok = false;
+
+    // Raycast negativo casi paralelo no debe crashear ni dar NaN
+    vg::VG_RaycastHit neg_hit{};
+    (void)skew_bvh.raycast({35.0f, 0.25f, 0.0f}, {-1.0f, 1e-8f, 0.0f}, 100.0f, neg_hit);
+
+    // 3. Escala negativa invierte winding/normal correctamente
+    vg::VG_TriangleBvh neg_bvh;
+    neg_bvh.build(wall.m_vertices, wall.m_indices, vg::VG_Vec3(0.0f), -1.0f);
+    vg::VG_Vec3 neg_n = neg_bvh.m_triangles[0].m_normal;
+    if (glm::dot(neg_n, tri_n) >= 0.0f) ok = false;
+
+    // 4. Partícula rápida cruzando un suelo plano BVH no debe hacer tunneling
+    vg::VG_ObjMesh floor_mesh;
+    floor_mesh.m_vertices = {
+        {-5.0f, 1.0f, -5.0f}, {5.0f, 1.0f, -5.0f}, {5.0f, 1.0f, 5.0f}, {-5.0f, 1.0f, 5.0f}
+    };
+    floor_mesh.m_indices = {0, 2, 1, 0, 3, 2}; // Normal +Y
+    vg::VG_TriangleBvh floor_bvh;
+    floor_bvh.build(floor_mesh.m_vertices, floor_mesh.m_indices, vg::VG_Vec3(0.0f), 1.0f);
+    vg::VG_ParticleSystem pts;
+    pts.addParticle({0.0f, 1.04f, 0.0f}, 1.0f, {0.0f, -50.0f, 0.0f}, 0.05f);
+    pts.m_prev_positions[0] = {0.0f, 1.04f, 0.0f};
+    pts.m_positions[0] = {0.0f, 0.97f, 0.0f}; // Cruzó y=1.0
+    vg::vg_solveParticlesVsStaticBvh(pts, floor_bvh, 0.05f, 0.0f);
+    if (pts.m_positions[0].y < 1.04f) ok = false;
+
+    check(ok, "bvh_edge_cases", "(backface suction, skewed BVH, neg scale winding, raycast, or crossing failed)");
+}
+
+void testBiomechAndActiveRagdollEdgeCases() {
+    bool ok = true;
+
+    // 1. Hinge ±pi wrap y ConeTwist 180° singularity sin NaN
+    vg::VG_RigidBodySystem bodies;
+    bodies.addBox({0.0f, 2.0f, 0.0f}, {0.1f, 0.2f, 0.1f}, 0.0f); // Estático
+    bodies.addBox({0.0f, 1.6f, 0.0f}, {0.1f, 0.2f, 0.1f}, 2.0f);
+    bodies.m_orientations[1] = glm::angleAxis(3.14f, vg::VG_Vec3(1.0f, 0.0f, 0.0f));
+    bodies.m_prev_orientations[1] = bodies.m_orientations[1];
+
+    vg::VG_BiomechSystem bio;
+    vg::VG_JointConstraint hinge{};
+    hinge.m_type = vg::VG_JointType::Hinge;
+    hinge.m_body_a = 0;
+    hinge.m_body_b = 1;
+    hinge.m_local_anchor_a = {0.0f, -0.2f, 0.0f};
+    hinge.m_local_anchor_b = {0.0f, 0.2f, 0.0f};
+    hinge.m_local_axis_a = {0.0f, -1.0f, 0.0f};
+    hinge.m_local_axis_b = {0.0f, -1.0f, 0.0f};
+    hinge.m_local_ortho_a = {1.0f, 0.0f, 0.0f};
+    hinge.m_local_ortho_b = {1.0f, 0.0f, 0.0f};
+    hinge.m_hinge_min_rad = -1.5f;
+    hinge.m_hinge_max_rad = 1.5f;
+    hinge.m_angular_damping = 0.0f;
+    bio.m_joints.push_back(hinge);
+    for (int i = 0; i < 60; ++i) {
+        bio.solve(bodies, vg::VG_DEFAULT_FIXED_DT_SEC / 8.0f);
+    }
+    if (!std::isfinite(bodies.m_positions[1].y) || !std::isfinite(bodies.m_orientations[1].w)) ok = false;
+
+    // 2. Angular damping frena visiblemente un péndulo
+    auto swingAmplitude = [&](vg::VG_Real damping) -> vg::VG_Real {
+        vg::VG_RigidBodySystem bs;
+        bs.addBox({0.0f, 2.0f, 0.0f}, {0.1f, 0.1f, 0.1f}, 0.0f);
+        bs.addBox({0.0f, 1.5f, 0.0f}, {0.1f, 0.3f, 0.1f}, 2.0f);
+        bs.m_angular_velocities[1] = {3.0f, 0.0f, 0.0f};
+        vg::VG_BiomechSystem b;
+        vg::VG_JointConstraint j{};
+        j.m_type = vg::VG_JointType::Hinge;
+        j.m_body_a = 0;
+        j.m_body_b = 1;
+        j.m_local_anchor_a = {0.0f, -0.1f, 0.0f};
+        j.m_local_anchor_b = {0.0f, 0.4f, 0.0f};
+        j.m_local_axis_a = {0.0f, -1.0f, 0.0f};
+        j.m_local_axis_b = {0.0f, -1.0f, 0.0f};
+        j.m_local_ortho_a = {1.0f, 0.0f, 0.0f};
+        j.m_local_ortho_b = {1.0f, 0.0f, 0.0f};
+        j.m_hinge_min_rad = -3.0f;
+        j.m_hinge_max_rad = 3.0f;
+        j.m_angular_damping = damping;
+        b.m_joints.push_back(j);
+        vg::VG_Real w_sum = 0.0f;
+        for (int i = 0; i < 15; ++i) {
+            vg::vg_stepRigidBodiesWithConstraints(bs, {0.0f, -9.81f, 0.0f}, 0.0f, vg::VG_DEFAULT_FIXED_DT_SEC, 8,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) { b.solve(rb, h); });
+            w_sum += glm::length(bs.m_angular_velocities[1]);
+        }
+        return w_sum;
+    };
+    if (swingAmplitude(0.85f) >= swingAmplitude(0.0f) * 0.90f) {
+        std::printf("  [diag] bio 2: damp0=%.3f damp085=%.3f\n", swingAmplitude(0.0f), swingAmplitude(0.85f));
+        ok = false;
+    }
+
+    // 3. ConeTwist 180° singularity
+    vg::VG_RigidBodySystem cb;
+    cb.addBox({0.0f, 2.0f, 0.0f}, {0.1f, 0.1f, 0.1f}, 0.0f);
+    cb.addBox({0.0f, 2.4f, 0.0f}, {0.1f, 0.2f, 0.1f}, 2.0f);
+    cb.m_orientations[1] = glm::angleAxis(3.1415926f, vg::VG_Vec3(0.0f, 0.0f, 1.0f));
+    cb.m_prev_orientations[1] = cb.m_orientations[1];
+    vg::VG_BiomechSystem cbio;
+    vg::VG_JointConstraint ct{};
+    ct.m_type = vg::VG_JointType::ConeTwist;
+    ct.m_body_a = 0;
+    ct.m_body_b = 1;
+    ct.m_local_anchor_a = {0.0f, 0.1f, 0.0f};
+    ct.m_local_anchor_b = {0.0f, -0.2f, 0.0f};
+    ct.m_local_axis_a = {0.0f, 1.0f, 0.0f};
+    ct.m_local_axis_b = {0.0f, 1.0f, 0.0f};
+    ct.m_swing_limit_rad = 0.8f;
+    cbio.m_joints.push_back(ct);
+    for (int i = 0; i < 30; ++i) {
+        cbio.solve(cb, vg::VG_DEFAULT_FIXED_DT_SEC / 8.0f);
+    }
+    if (!std::isfinite(cb.m_orientations[1].w) || !std::isfinite(cb.m_positions[1].y)) ok = false;
+
+    // 4. Active ragdoll edge cases sobre anatomical_human.glb si existe
+    vg::VG_GlbAsset asset;
+    if (vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset) && !asset.m_armature.m_bones.empty()) {
+        auto runRagdollCase = [&](const vg::VG_Vec3& offset, const vg::VG_Vec3& gravity,
+                                  vg::VG_RagdollBehavior behavior, vg::VG_Real strength,
+                                  vg::VG_Real speed, vg::VG_Real yaw, int frames,
+                                  vg::VG_Real& out_final_py, vg::VG_Real& out_min_y) {
+            vg::VG_RigidBodySystem rb;
+            vg::VG_BiomechSystem b;
+            vg::VG_BiomechRigBinding bind;
+            vg::vg_buildBiomechRigFromArmature(asset.m_armature, rb, b, bind, offset, 1);
+            vg::VG_ActiveRagdollController ctrl;
+            ctrl.init(rb, bind);
+            ctrl.m_behavior = behavior;
+            ctrl.m_motor_strength = strength;
+            ctrl.m_walk_speed_mps = speed;
+            ctrl.m_facing_yaw_rad = yaw;
+            out_min_y = 1e9f;
+            const vg::VG_Real h = vg::VG_DEFAULT_FIXED_DT_SEC / 8.0f;
+            for (int f = 0; f < frames; ++f) {
+                for (int s = 0; s < 8; ++s) {
+                    ctrl.step(rb, b, bind, 0.0f, nullptr, h, gravity);
+                    vg::vg_stepRigidBodiesWithConstraints(rb, gravity, 0.0f, h, 1,
+                        [&](vg::VG_RigidBodySystem& r, vg::VG_Real sub_h) {
+                            ctrl.solvePoseMotorsXPBD(r, bind, sub_h);
+                            b.solve(r, sub_h);
+                        });
+                }
+                if (ctrl.m_pelvis_bone >= 0) {
+                    const vg::VG_Real py = rb.m_positions[bind.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)]].y;
+                    if (!std::isfinite(py)) { out_final_py = -999.0f; return; }
+                    out_min_y = std::min(out_min_y, py);
+                }
+            }
+            out_final_py = (ctrl.m_pelvis_bone >= 0) ? rb.m_positions[bind.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)]].y : 0.0f;
+        };
+
+        vg::VG_Real py = 0.0f, miny = 0.0f;
+        // Offset +0.5m no levita
+        runRagdollCase({0.0f, 0.5f, 0.0f}, {0.0f, -9.81f, 0.0f}, vg::VG_RagdollBehavior::StandBalance, 1.0f, 0.0f, 0.0f, 120, py, miny);
+        if (py > 1.25f || py < 0.55f) { std::printf("  [diag] bio 4a offset: py=%.3f miny=%.3f\n", py, miny); ok = false; }
+
+        // Low-G no sale disparado hacia arriba
+        runRagdollCase({0.0f, 0.0f, 0.0f}, {0.0f, -1.62f, 0.0f}, vg::VG_RagdollBehavior::StandBalance, 1.0f, 0.0f, 0.0f, 120, py, miny);
+        if (py > 1.35f || py < 0.4f) { std::printf("  [diag] bio 4b lowG: py=%.3f miny=%.3f\n", py, miny); ok = false; }
+
+        // motor_strength extremo 2.0 y 0.02 sin explosión
+        runRagdollCase({0.0f, 0.0f, 0.0f}, {0.0f, -9.81f, 0.0f}, vg::VG_RagdollBehavior::WalkCycle, 2.0f, 2.2f, 1.57f, 90, py, miny);
+        if (py < 0.2f || py > 2.0f) { std::printf("  [diag] bio 4c str2: py=%.3f miny=%.3f\n", py, miny); ok = false; }
+        runRagdollCase({0.0f, 0.0f, 0.0f}, {0.0f, -9.81f, 0.0f}, vg::VG_RagdollBehavior::WalkCycle, 0.02f, -1.0f, 3.14f, 90, py, miny);
+        if (!std::isfinite(py)) { std::printf("  [diag] bio 4d str002 NaN\n"); ok = false; }
+
+        // Passive relaja músculos y deja caer
+        runRagdollCase({0.0f, 0.0f, 0.0f}, {0.0f, -9.81f, 0.0f}, vg::VG_RagdollBehavior::Passive, 1.0f, 0.0f, 0.0f, 120, py, miny);
+        if (py > 0.65f) { std::printf("  [diag] bio 4e passive: py=%.3f miny=%.3f\n", py, miny); ok = false; }
+    }
+
+    // 5. T-pose humanoid_rig.glb si existe
+    vg::VG_GlbAsset tpose_asset;
+    if (vg::vg_loadGlbAsset("assets/humanoid_rig.glb", tpose_asset) && !tpose_asset.m_armature.m_bones.empty()) {
+        vg::VG_RigidBodySystem rb;
+        vg::VG_BiomechSystem b;
+        vg::VG_BiomechRigBinding bind;
+        vg::vg_buildBiomechRigFromArmature(tpose_asset.m_armature, rb, b, bind, {0.0f, 0.0f, 0.0f}, 1);
+        vg::VG_ActiveRagdollController ctrl;
+        ctrl.init(rb, bind);
+        ctrl.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+        ctrl.m_walk_speed_mps = 1.0f;
+        const vg::VG_Real h = vg::VG_DEFAULT_FIXED_DT_SEC / 8.0f;
+        for (int f = 0; f < 90; ++f) {
+            for (int s = 0; s < 8; ++s) {
+                ctrl.step(rb, b, bind, 0.0f, nullptr, h, {0.0f, -9.81f, 0.0f});
+                vg::vg_stepRigidBodiesWithConstraints(rb, {0.0f, -9.81f, 0.0f}, 0.0f, h, 1,
+                    [&](vg::VG_RigidBodySystem& r, vg::VG_Real sub_h) {
+                        ctrl.solvePoseMotorsXPBD(r, bind, sub_h);
+                        b.solve(r, sub_h);
+                    });
+            }
+        }
+        for (vg::VG_Size i = 0; i < rb.size(); ++i) {
+            if (!std::isfinite(rb.m_positions[i].y)) ok = false;
+        }
+    }
+
+    check(ok, "biomech_and_active_ragdoll_edge_cases", "(hinge wrap, damping, cone-twist, offset, low-G, extreme strength, passive, or T-pose failed)");
+}
+
+void testVehicleAndFlexbodyEdgeCases() {
+    bool ok = true;
+
+    // 1. Coche boca abajo no conduce; coche en el aire no acelera; dirección en parado no gira ni derrapa de lado
+    auto makeCar = [](vg::VG_ParticleSystem& pts, vg::VG_VehicleDriveState& st, vg::VG_Real base_y) {
+        pts.addParticle({-1.0f, base_y, -0.8f}, 10.0f);
+        pts.addParticle({-1.0f, base_y,  0.8f}, 10.0f);
+        pts.addParticle({ 1.0f, base_y, -0.8f}, 10.0f);
+        pts.addParticle({ 1.0f, base_y,  0.8f}, 10.0f);
+        pts.addParticle({-1.0f, base_y + 1.0f, -0.8f}, 10.0f);
+        pts.addParticle({-1.0f, base_y + 1.0f,  0.8f}, 10.0f);
+        pts.addParticle({ 1.0f, base_y + 1.0f, -0.8f}, 10.0f);
+        pts.addParticle({ 1.0f, base_y + 1.0f,  0.8f}, 10.0f);
+        vg::vg_initVehicleDrive(st, 1, 0, 8, pts);
+    };
+
+    // En el aire (y=5m)
+    vg::VG_ParticleSystem air_p;
+    vg::VG_VehicleDriveState air_st;
+    makeCar(air_p, air_st, 5.0f);
+    vg::VG_VehicleInput gas{};
+    gas.m_throttle = 1.0f;
+    for (int i = 0; i < 30; ++i) {
+        vg::vg_stepVehicleDrive(air_st, air_p, gas, 0.0f, vg::VG_DEFAULT_FIXED_DT_SEC);
+    }
+    if (std::abs(air_p.m_velocities[0].x) > 1e-4f) ok = false;
+
+    // Dirección en parado
+    vg::VG_ParticleSystem idle_p;
+    vg::VG_VehicleDriveState idle_st;
+    makeCar(idle_p, idle_st, 0.1f);
+    vg::VG_VehicleInput steer_only{};
+    steer_only.m_steer = 1.0f;
+    for (int i = 0; i < 30; ++i) {
+        vg::vg_stepVehicleDrive(idle_st, idle_p, steer_only, 0.0f, vg::VG_DEFAULT_FIXED_DT_SEC);
+    }
+    if (std::abs(idle_p.m_velocities[0].z) > 1e-4f) ok = false;
+
+    // Entrada NaN sanitizada
+    vg::VG_VehicleInput nan_in{};
+    nan_in.m_throttle = std::numeric_limits<vg::VG_Real>::quiet_NaN();
+    nan_in.m_steer = std::numeric_limits<vg::VG_Real>::infinity();
+    vg::vg_stepVehicleDrive(idle_st, idle_p, nan_in, 0.0f, vg::VG_DEFAULT_FIXED_DT_SEC);
+    if (!std::isfinite(idle_p.m_velocities[0].x) || !std::isfinite(idle_p.m_velocities[0].z)) ok = false;
+
+    // 2. Flexbody fallido no colapsa a partícula 0
+    vg::VG_ObjMesh quad;
+    quad.m_vertices = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}};
+    quad.m_indices = {0, 1, 2};
+    vg::VG_FlexbodyMesh flex;
+    vg::VG_ParticleSystem empty_pts;
+    flex.bindToNodes(quad, {0.0f, 0.0f, 0.0f}, 1.0f, empty_pts, 0, 0);
+    if (flex.m_bind_mode[0] != vg::VG_FlexbodyMesh::VG_FLEX_UNBOUND) ok = false;
+    flex.updateDeformedVertices(empty_pts); // No crash, mantiene rest verts
+
+    // isTriangleTorn con NaN devuelve true
+    flex.m_deformed_vertices[0].x = std::numeric_limits<vg::VG_Real>::quiet_NaN();
+    if (!flex.isTriangleTorn(0)) ok = false;
+
+    // 3. Jaula pequeña de 4 cm rota correctamente sin perder orientación
+    vg::VG_ParticleSystem small_cage;
+    small_cage.addParticle({0.0f, 0.0f, 0.0f}, 1.0f);
+    small_cage.addParticle({0.04f, 0.0f, 0.0f}, 1.0f);
+    small_cage.addParticle({0.0f, 0.04f, 0.0f}, 1.0f);
+    small_cage.addParticle({0.0f, 0.0f, 0.04f}, 1.0f);
+    vg::VG_ObjMesh dot;
+    dot.m_vertices = {{0.02f, 0.01f, 0.01f}};
+    vg::VG_FlexbodyMesh sflex;
+    sflex.bindToNodes(dot, {0.0f, 0.0f, 0.0f}, 1.0f, small_cage, 0, 4);
+    if (sflex.m_bind_mode[0] != 1) ok = false;
+    // Estirar 18% sin colapsar
+    small_cage.m_positions[1].x = 0.04f * 1.18f;
+    sflex.updateDeformedVertices(small_cage);
+    if (!std::isfinite(sflex.m_deformed_vertices[0].x) || sflex.m_deformed_vertices[0].x <= 0.02f) ok = false;
+
+    // 4. Skeleton JSON con caracteres especiales [FL] y backslash roundtrip
+    vg::VG_Skeleton sk;
+    sk.m_name = "wheel[FL]\\front\"1";
+    sk.m_visual_mesh_path = "assets\\car.obj";
+    sk.m_nodes.push_back({{0.0f, 0.5f, 0.0f}, 1.0f, 0.2f});
+    sk.m_nodes.push_back({{1.0f, 0.5f, 0.0f}, 1.0f, 0.2f});
+    sk.m_beams.push_back({0, 1, 0.0001f, 0.04f, 0.5f, 0.5f, 0.0f});
+    const std::string tmp_skel = (std::filesystem::temp_directory_path() / "vg_test_edge_skel.vgskel").string();
+    bool saved = vg::vg_saveSkeletonJson(tmp_skel, sk);
+    vg::VG_Skeleton loaded;
+    bool loaded_ok = saved && vg::vg_loadSkeletonJson(tmp_skel, loaded);
+    std::filesystem::remove(tmp_skel);
+    if (!loaded_ok || loaded.m_name != sk.m_name || loaded.m_visual_mesh_path != sk.m_visual_mesh_path) ok = false;
+
+    check(ok, "vehicle_and_flexbody_edge_cases", "(air/idle/NaN vehicle, flex unbound/small/NaN, or skel escaping failed)");
+}
+
+void testLoadersAndIoEdgeCases() {
+    bool ok = true;
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+
+    // 1. OBJ con comentarios # e índices fuera de rango
+    const std::string obj_path = (tmp_dir / "vg_test_bad.obj").string();
+    {
+        std::ofstream f(obj_path);
+        f << "# comentario\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 # tri ok\nf 1 2 999\nf 1 1 2\n";
+    }
+    vg::VG_ObjMesh obj;
+    const bool obj_ok = vg::vg_loadObj(obj_path, obj);
+    std::filesystem::remove(obj_path);
+    if (!obj_ok || obj.m_indices.size() != 3) ok = false;
+
+    // 2. Armature con ciclo padre-hijo no debe entrar en bucle infinito
+    vg::VG_Armature arm;
+    vg::VG_Bone b0, b1;
+    b0.m_name = "A"; b0.m_parent_bone = 1;
+    b1.m_name = "B"; b1.m_parent_bone = 0;
+    arm.m_bones.push_back(b0);
+    arm.m_bones.push_back(b1);
+    arm.buildEvalOrder();
+    if (arm.m_eval_order.size() != 2) ok = false;
+
+    // 3. Skinning con escala no uniforme conserva normales unitarias finitas
+    std::vector<vg::VG_Mat4> skin_mats = {glm::scale(vg::VG_Mat4(1.0f), vg::VG_Vec3(4.0f, 1.0f, 1.0f))};
+    vg::VG_SkinnedMesh mesh;
+    mesh.m_positions = {{0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}};
+    mesh.m_normals = {glm::normalize(vg::VG_Vec3(1.0f, 1.0f, 0.0f)), glm::normalize(vg::VG_Vec3(1.0f, 0.0f, 0.0f))};
+    mesh.m_joint_indices = {vg::VG_UVec4(0), vg::VG_UVec4(0)};
+    mesh.m_joint_weights = {vg::VG_Vec4(1.0f, 0.0f, 0.0f, 0.0f), vg::VG_Vec4(1.0f, 0.0f, 0.0f, 0.0f)};
+    std::vector<vg::VG_Vec3> out_p, out_n;
+    vg::vg_skinMeshCpu(mesh, skin_mats, out_p, out_n);
+    // Para (1,1,0) con escala (4,1,1), normal inversa transpuesta apunta a (0.25, 1, 0) -> y > x
+    if (out_n.size() != 2 || !(out_n[0].y > out_n[0].x * 2.0f)) ok = false;
+
+    // 4. Scene JSON roundtrip preservando orientación, IDs, estático y nombres con caracteres especiales
+    vg::VG_Scene sc;
+    vg::VG_ParticleSystem pts;
+    vg::VG_XpbdSolver slv;
+    vg::VG_RigidBodySystem rbs;
+    vg::VG_BodyMaterial smat{};
+    smat.m_mass_kg = 0.0f;
+    const vg::VG_Quat rot = glm::angleAxis(0.75f, vg::VG_Vec3(0.0f, 1.0f, 0.0f));
+    const vg::VG_Index id_st = sc.addRigidBox(rbs, "Ramp \"Main\" [1]", {2.0f, 0.5f, -3.0f}, {1.0f, 0.25f, 2.0f}, smat, rot);
+    vg::VG_BodyMaterial dmat{};
+    dmat.m_mass_kg = 3.0f;
+    const vg::VG_Index id_ch = sc.addRigidBox(rbs, "Child\\Box", {2.0f, 2.0f, -3.0f}, {0.3f, 0.3f, 0.3f}, dmat);
+    if (auto* ce = sc.findEntity(id_ch)) ce->m_parent_id = id_st;
+    const std::string sc_path = (tmp_dir / "vg_test_scene.json").string();
+    const bool sc_saved = vg::vg_saveSceneJson(sc_path, sc, pts, rbs);
+    // Cargar JSON corrupto NO debe borrar la escena existente
+    const std::string bad_sc_path = (tmp_dir / "vg_test_bad_scene.json").string();
+    { std::ofstream bf(bad_sc_path); bf << "{broken"; }
+    const bool bad_loaded = vg::vg_loadSceneJson(bad_sc_path, sc, pts, slv, rbs);
+    std::filesystem::remove(bad_sc_path);
+    if (bad_loaded || sc.m_entities.size() != 2) ok = false;
+
+    vg::VG_Scene sc2;
+    vg::VG_ParticleSystem pts2;
+    vg::VG_XpbdSolver slv2;
+    vg::VG_RigidBodySystem rbs2;
+    const bool sc_loaded = sc_saved && vg::vg_loadSceneJson(sc_path, sc2, pts2, slv2, rbs2);
+    std::filesystem::remove(sc_path);
+    if (!sc_loaded || sc2.m_entities.size() != 2 || rbs2.m_inv_masses[0] != 0.0f) ok = false;
+    if (sc_loaded && sc2.m_entities[0].m_name != "Ramp \"Main\" [1]") ok = false;
+    if (sc_loaded && sc2.m_entities[1].m_parent_id != sc2.m_entities[0].m_id) ok = false;
+    if (sc_loaded && std::abs(glm::dot(rbs2.m_orientations[0], rot)) < 0.999f) ok = false;
+
+    // 5. VG_AnimationClip corrupto no crashea y Wheel [FL] roundtrip
+    vg::VG_AnimationClip clip;
+    clip.recordFrame(0.0f, 0, sc, pts, rbs);
+    const std::string clip_path = (tmp_dir / "vg_test_clip.json").string();
+    const bool clip_saved = clip.exportJson(clip_path);
+    const std::string bad_clip_path = (tmp_dir / "vg_test_bad_clip.json").string();
+    { std::ofstream bf(bad_clip_path); bf << "{\"frames\":[{\"time\":abc"; }
+    vg::VG_AnimationClip clip2;
+    const bool bad_clip_ok = clip2.importJson(bad_clip_path);
+    std::filesystem::remove(bad_clip_path);
+    if (bad_clip_ok) ok = false;
+    const bool clip_ok = clip_saved && clip2.importJson(clip_path) && clip2.frameCount() == 1;
+    std::filesystem::remove(clip_path);
+    if (!clip_ok) ok = false;
+
+    // 6. VG_CameraTrack 60 FPS roundtrip, ordenación addKeyframe y rechazo NaN
+    vg::VG_CameraTrack track;
+    track.addKeyframe({0.50f, {5.0f, 2.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.0f});
+    track.addKeyframe({0.00f, {0.0f, 2.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.0f});
+    track.addKeyframe({0.10f, {0.2f, 2.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.0f});
+    track.addKeyframe({std::numeric_limits<vg::VG_Real>::quiet_NaN(), {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 45.0f, 0.0f});
+    if (track.m_keyframes.size() != 3 || track.m_keyframes[0].m_time_sec != 0.0f) ok = false;
+    // Simular pista 60 FPS cargada desde JSON (debe preservar los 3 frames separados por 16.6ms)
+    track.m_keyframes.clear();
+    track.m_keyframes.push_back({0.0f, {0.0f, 2.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.0f});
+    track.m_keyframes.push_back({1.0f / 60.0f, {0.2f, 2.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.0f});
+    track.m_keyframes.push_back({2.0f / 60.0f, {0.4f, 2.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.0f});
+    const std::string tr_path = (tmp_dir / "vg_test_cam.json").string();
+    const bool tr_saved = vg::vg_saveCameraTrackJson(tr_path, track);
+    vg::VG_CameraTrack track2;
+    const bool tr_loaded = tr_saved && vg::vg_loadCameraTrackJson(tr_path, track2);
+    std::filesystem::remove(tr_path);
+    if (!tr_loaded || track2.m_keyframes.size() != 3) ok = false;
+
+    check(ok, "loaders_and_io_edge_cases", "(OBJ, cyclic armature, non-uniform skinning, scene.json, clip, or cam track failed)");
+}
+
 } // namespace
 
 int main() {
@@ -1527,9 +2114,15 @@ int main() {
     testActiveRagdollStandsUpright();
     testActiveRagdollWalksAndTimelineImpulse();
     testActiveRagdollCleanBipedalGait();
+    testCorePhysicsEdgeCases();
+    testRigid260BodiesAndWakeIsland();
+    testBvhEdgeCases();
+    testBiomechAndActiveRagdollEdgeCases();
+    testVehicleAndFlexbodyEdgeCases();
+    testLoadersAndIoEdgeCases();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (32/32)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (38/38)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

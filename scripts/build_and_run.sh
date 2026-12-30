@@ -14,7 +14,7 @@ if command -v nproc >/dev/null 2>&1; then
 else
     JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 fi
-cmake --build build --config Release -j "$JOBS"
+cmake --build build --config Release --target vg_sandbox -j "$JOBS"
 
 echo "[motorvg] Arrancando vg_sandbox..."
 ./build/vg_sandbox

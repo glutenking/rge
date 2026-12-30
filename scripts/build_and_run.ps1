@@ -9,7 +9,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[motorvg] Compilando Release..." -ForegroundColor Cyan
-    cmake --build build --config Release
+    cmake --build build --config Release --target vg_sandbox
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[motorvg] Arrancando vg_sandbox..." -ForegroundColor Green

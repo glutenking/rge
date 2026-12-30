@@ -119,7 +119,7 @@ struct VG_Armature {
         m_eval_order.clear();
     }
 
-    // Construye el orden topológico O(N) para evaluar FK sin recursión ni asignaciones
+    // Construye el orden topológico O(N) y rompe cualquier ciclo padre-hijo malformado
     void buildEvalOrder() {
         const VG_Size n = m_bones.size();
         m_eval_order.clear();
@@ -131,20 +131,26 @@ struct VG_Armature {
             for (VG_Size i = 0; i < n; ++i) {
                 if (visited[i]) continue;
                 const VG_SignedIndex p = m_bones[i].m_parent_bone;
-                if (p < 0 || static_cast<VG_Size>(p) >= n || visited[static_cast<VG_Size>(p)]) {
+                if (p == static_cast<VG_SignedIndex>(i)) {
+                    m_bones[i].m_parent_bone = -1;
+                }
+                const VG_SignedIndex safe_p = m_bones[i].m_parent_bone;
+                if (safe_p < 0 || static_cast<VG_Size>(safe_p) >= n || visited[static_cast<VG_Size>(safe_p)]) {
                     visited[i] = 1;
                     m_eval_order.push_back(static_cast<VG_Index>(i));
                     progress = true;
                 }
             }
             if (!progress) {
+                // Ciclo detectado: romperlo en el primer hueso sin visitar para evitar explosión exponencial
                 for (VG_Size i = 0; i < n; ++i) {
                     if (!visited[i]) {
+                        m_bones[i].m_parent_bone = -1;
                         visited[i] = 1;
                         m_eval_order.push_back(static_cast<VG_Index>(i));
+                        break;
                     }
                 }
-                break;
             }
         }
     }
@@ -164,20 +170,24 @@ struct VG_Armature {
     ) const {
         const VG_Size n = m_bones.size();
         if (local_pose.size() < n) return;
-        out_global.resize(n, VG_Mat4(1.0f));
+        if (out_global.size() != n) {
+            out_global.resize(n, VG_Mat4(1.0f));
+        }
         if (m_eval_order.size() == n) {
             for (VG_Index idx : m_eval_order) {
+                if (idx >= n) continue;
                 const VG_SignedIndex p = m_bones[idx].m_parent_bone;
-                if (p >= 0 && static_cast<VG_Size>(p) < n) {
+                if (p >= 0 && static_cast<VG_Size>(p) < n && static_cast<VG_Index>(p) != idx) {
                     out_global[idx] = out_global[static_cast<VG_Size>(p)] * local_pose[idx];
                 } else {
                     out_global[idx] = local_pose[idx];
                 }
             }
         } else {
+            std::fill(out_global.begin(), out_global.end(), VG_Mat4(1.0f));
             for (VG_Size i = 0; i < n; ++i) {
                 const VG_SignedIndex p = m_bones[i].m_parent_bone;
-                if (p >= 0 && static_cast<VG_Size>(p) < n) {
+                if (p >= 0 && static_cast<VG_Size>(p) < i) {
                     out_global[i] = out_global[static_cast<VG_Size>(p)] * local_pose[i];
                 } else {
                     out_global[i] = local_pose[i];
@@ -193,7 +203,9 @@ struct VG_Armature {
     ) const {
         const VG_Size n = m_bones.size();
         if (global_pose.size() < n) return;
-        out_skin.resize(n, VG_Mat4(1.0f));
+        if (out_skin.size() != n) {
+            out_skin.resize(n, VG_Mat4(1.0f));
+        }
         for (VG_Size i = 0; i < n; ++i) {
             out_skin[i] = global_pose[i] * m_bones[i].m_inverse_bind_matrix;
         }
@@ -222,6 +234,7 @@ struct VG_GlbAsset {
 };
 
 // Recalcula normales suaves de vértice si el archivo no incluía el atributo NORMAL
+// (umbral invariante a escala pequeña en mm/cm).
 inline void vg_computeSmoothNormals(VG_SkinnedMesh& mesh) {
     const VG_Size vcount = mesh.m_positions.size();
     mesh.m_normals.assign(vcount, VG_Vec3(0.0f));
@@ -238,12 +251,13 @@ inline void vg_computeSmoothNormals(VG_SkinnedMesh& mesh) {
         mesh.m_normals[i2] += fn;
     }
     for (VG_Vec3& n : mesh.m_normals) {
-        const VG_Real len = glm::length(n);
-        n = (len > 1e-6f) ? (n / len) : VG_Vec3(0.0f, 1.0f, 0.0f);
+        const VG_Real len_sq = glm::dot(n, n);
+        n = (len_sq > 1e-24f) ? (n / std::sqrt(len_sq)) : VG_Vec3(0.0f, 1.0f, 0.0f);
     }
 }
 
-// Linear Blend Skinning (LBS) en CPU. Sin asignaciones dinámicas si los buffers de salida ya están dimensionados.
+// Linear Blend Skinning (LBS) en CPU usando matriz inversa-transpuesta para normales exactas bajo escala no uniforme.
+// Sin asignaciones dinámicas si los buffers de salida ya están dimensionados.
 inline void vg_skinMeshCpu(
     const VG_SkinnedMesh& mesh,
     const std::vector<VG_Mat4>& skin_matrices,
@@ -251,10 +265,14 @@ inline void vg_skinMeshCpu(
     std::vector<VG_Vec3>& out_normals
 ) {
     const VG_Size vcount = mesh.m_positions.size();
-    out_positions.resize(vcount);
+    if (out_positions.size() != vcount) {
+        out_positions.resize(vcount);
+    }
     const bool do_normals = mesh.hasNormals();
     if (do_normals) {
-        out_normals.resize(vcount);
+        if (out_normals.size() != vcount) {
+            out_normals.resize(vcount);
+        }
     } else {
         out_normals.clear();
     }
@@ -274,18 +292,18 @@ inline void vg_skinMeshCpu(
         const VG_Vec4 p4(mesh.m_positions[i], 1.0f);
 
         VG_Vec3 pos(0.0f);
-        VG_Vec3 nrm(0.0f);
+        glm::mat3 lin(0.0f);
         VG_Real w_sum = 0.0f;
 
         const VG_Index ji[4] = { j.x, j.y, j.z, j.w };
         const VG_Real wi[4] = { w.x, w.y, w.z, w.w };
 
         for (int k = 0; k < 4; ++k) {
-            if (wi[k] <= 0.0f || ji[k] >= mcount) continue;
+            if (!(wi[k] > 0.0f) || ji[k] >= mcount) continue;
             const VG_Mat4& m = skin_matrices[ji[k]];
             pos += wi[k] * VG_Vec3(m * p4);
             if (do_normals) {
-                nrm += wi[k] * (glm::mat3(m) * mesh.m_normals[i]);
+                lin += wi[k] * glm::mat3(m);
             }
             w_sum += wi[k];
         }
@@ -293,8 +311,16 @@ inline void vg_skinMeshCpu(
         if (w_sum > 1e-6f) {
             out_positions[i] = pos / w_sum;
             if (do_normals) {
-                const VG_Real nlen = glm::length(nrm);
-                out_normals[i] = (nlen > 1e-6f) ? (nrm / nlen) : mesh.m_normals[i];
+                const VG_Real det = glm::determinant(lin);
+                if (std::isfinite(det) && std::abs(det) > 1e-8f) {
+                    const VG_Vec3 tn = glm::transpose(glm::inverse(lin)) * mesh.m_normals[i];
+                    const VG_Real nlen_sq = glm::dot(tn, tn);
+                    out_normals[i] = (std::isfinite(nlen_sq) && nlen_sq > 1e-12f)
+                        ? (tn / std::sqrt(nlen_sq))
+                        : mesh.m_normals[i];
+                } else {
+                    out_normals[i] = mesh.m_normals[i];
+                }
             }
         } else {
             out_positions[i] = mesh.m_positions[i];
