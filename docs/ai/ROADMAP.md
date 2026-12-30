@@ -81,7 +81,7 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/level-bvh-backgrounds`: entidades de nivel/escenario estático con colisión acelerada por BVH de triángulos (para niveles grandes desde Blender) y fondos de entorno (*skybox* / HDRI).
 
 ## Hito 16: Iluminación Profunda en Tiempo Real (PBR + Sombras + Cámaras)
-- [ ] `feat/pbr-lighting-shadows`: módulo de render PBR desacoplado (`src/renderer/`) con shaders GLSL (albedo, normal map, metallic/roughness), iluminación direccional/puntual con *Shadow Mapping*, luz ambiental IBL/HDRI y post-procesado (tone mapping ACES, SSAO/bloom).
+- [x] `feat/pbr-lighting-shadows`: módulo de render PBR desacoplado (`src/renderer/`) con shaders GLSL (albedo, normal map, metallic/roughness), iluminación direccional/puntual con *Shadow Mapping*, luz ambiental IBL/HDRI y post-procesado (tone mapping ACES, SSAO/bloom).
 - [ ] `feat/cinematic-cameras`: cámaras animables en el *Timeline* y captura directa de secuencias/frames en alta calidad desde `vg_editor`.
 
 ## Hito 17: Biomecánica XPBD (Esqueleto Articulado, Ligamentos y Musculatura)

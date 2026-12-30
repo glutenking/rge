@@ -11,6 +11,7 @@
 
 #include "debug_renderer/vg_capture_recorder.hpp"
 #include "debug_renderer/vg_debug_renderer.hpp"
+#include "renderer/vg_pbr_renderer.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -516,6 +517,25 @@ int main(int argc, char** argv) {
     vg::VG_Vec3 grabbed_rigid_prev_pos{0.0f};
     vg::VG_Vec3 grabbed_rigid_vel{0.0f};
 
+    // Renderizador PBR en tiempo real + Shadow Mapping (Hito 16.1)
+    vg::VG_PbrRenderer pbr_renderer;
+    pbr_renderer.init(2048);
+    vg::VG_PbrRenderSettings pbr_cfg;
+    vg::VG_PbrAssetGpu rig_preview_gpu;
+    vg::VG_PbrAssetGpu static_level_gpu;
+    float sun_azimuth_deg = 42.0f;
+    float sun_elevation_deg = 52.0f;
+
+    auto updateSunFromAngles = [&](vg::VG_EnvironmentSettings& env) {
+        const float az = glm::radians(sun_azimuth_deg);
+        const float el = glm::radians(sun_elevation_deg);
+        env.m_sun_dir = glm::normalize(vg::VG_Vec3(
+            std::cos(el) * std::cos(az),
+            std::sin(el),
+            std::cos(el) * std::sin(az)
+        ));
+    };
+
     // Previsualización de assets Blender (.glb con Armature + PBR)
     struct GlbRigPreviewState {
         bool m_active = false;
@@ -531,18 +551,19 @@ int main(int argc, char** argv) {
         std::vector<vg::VG_Vec3> m_skinned_pos;
         std::vector<vg::VG_Vec3> m_skinned_nrm;
 
-        void load(const std::string& path) {
+        void load(const std::string& path, vg::VG_PbrAssetGpu& gpu) {
             if (vg::vg_loadGlbAsset(path, m_asset)) {
                 m_active = true;
                 m_selected_bone = m_asset.hasArmature() ? 0 : -1;
                 m_bone_rot_z_deg = 0.0f;
                 m_bone_rot_x_deg = 0.0f;
                 m_asset.m_armature.fillRestLocalPose(m_local_pose);
-                updateSkinning();
+                gpu.uploadFromAsset(m_asset, true);
+                updateSkinning(gpu);
             }
         }
 
-        void updateSkinning() {
+        void updateSkinning(vg::VG_PbrAssetGpu& gpu) {
             if (!m_active) return;
             if (m_asset.hasArmature()) {
                 m_asset.m_armature.fillRestLocalPose(m_local_pose);
@@ -555,6 +576,7 @@ int main(int argc, char** argv) {
                 m_asset.m_armature.computeGlobalTransforms(m_local_pose, m_global_pose);
                 m_asset.m_armature.computeSkinMatrices(m_global_pose, m_skin_mats);
                 vg::vg_skinMeshCpu(m_asset.m_mesh, m_skin_mats, m_skinned_pos, m_skinned_nrm);
+                gpu.updateDynamicVertices(m_skinned_pos, m_skinned_nrm);
             } else {
                 m_skinned_pos = m_asset.m_mesh.m_positions;
                 m_skinned_nrm = m_asset.m_mesh.m_normals;
@@ -576,12 +598,16 @@ int main(int argc, char** argv) {
             static_level_bvh.build(static_level_asset.m_mesh.m_positions, static_level_asset.m_mesh.m_indices);
             static_level_active = !static_level_bvh.empty();
             solver.m_static_level_bvh = static_level_active ? &static_level_bvh : nullptr;
+            if (static_level_active) {
+                static_level_gpu.uploadFromAsset(static_level_asset, false);
+            }
         }
     };
     auto unloadStaticLevel = [&]() {
         static_level_active = false;
         static_level_bvh.clear();
         static_level_asset.clear();
+        static_level_gpu.unload();
         solver.m_static_level_bvh = nullptr;
     };
 
@@ -715,28 +741,78 @@ int main(int argc, char** argv) {
 
         // Renderizar escena 3D dentro del RenderTexture del Viewport
         scene.updateFlexbodies(particles);
+        const bool use_pbr = pbr_cfg.m_enabled && pbr_renderer.isInitialized();
+        if (use_pbr && pbr_cfg.m_shadows_enabled) {
+            const vg::VG_Vec3 shadow_focus{camera.target.x, 0.0f, camera.target.z};
+            pbr_renderer.beginShadowPass(env_settings, pbr_cfg, shadow_focus);
+            if (static_level_active) {
+                pbr_renderer.drawAssetGpu(static_level_gpu, static_level_asset, vg::VG_Vec3(0.0f), true);
+            }
+            pbr_renderer.drawRigidBodies(rigid_bodies, true);
+            if (rig_preview.m_active) {
+                pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_preview.m_offset, true);
+            }
+            pbr_renderer.endShadowPass();
+        }
+
         BeginTextureMode(viewport_rt);
         ClearBackground({24, 26, 32, 255});
         BeginMode3D(camera);
         vg::vg_drawEnvironmentSkyDome(env_settings, camera);
-        if (static_level_active) {
-            vg::vg_drawStaticLevel(static_level_asset, env_settings, show_bvh_bounds, &static_level_bvh);
+        if (use_pbr) {
+            pbr_renderer.beginMainPass(camera, env_settings, pbr_cfg);
+            if (static_level_active) {
+                pbr_renderer.drawAssetGpu(static_level_gpu, static_level_asset, vg::VG_Vec3(0.0f), false);
+            } else {
+                pbr_renderer.drawGroundPlane(solver.m_ground_y_m);
+            }
+            pbr_renderer.drawRigidBodies(rigid_bodies, false);
+            if (rig_preview.m_active) {
+                pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_preview.m_offset, false);
+            }
+            if (static_level_active && show_bvh_bounds) {
+                for (const vg::VG_BvhNode& node : static_level_bvh.m_nodes) {
+                    if (!node.isLeaf()) continue;
+                    const vg::VG_Vec3 c = 0.5f * (node.m_min + node.m_max);
+                    const vg::VG_Vec3 s = node.m_max - node.m_min;
+                    DrawCubeWiresV(vg::vg_toRaylib(c), vg::vg_toRaylib(s), Color{60, 220, 140, 140});
+                }
+            }
+            if (rig_preview.m_active && rig_preview.m_show_bones &&
+                !rig_preview.m_asset.m_armature.empty() &&
+                rig_preview.m_global_pose.size() == rig_preview.m_asset.m_armature.boneCount()) {
+                for (vg::VG_Size i = 0; i < rig_preview.m_asset.m_armature.boneCount(); ++i) {
+                    const vg::VG_Bone& bone = rig_preview.m_asset.m_armature.m_bones[i];
+                    const vg::VG_Vec3 head = vg::VG_Vec3(rig_preview.m_global_pose[i][3]) + rig_preview.m_offset;
+                    const bool is_sel = (static_cast<vg::VG_SignedIndex>(i) == rig_preview.m_selected_bone);
+                    DrawSphere(vg::vg_toRaylib(head), is_sel ? 0.042f : 0.028f, is_sel ? YELLOW : Color{40, 235, 255, 255});
+                    if (bone.m_parent_bone >= 0 && static_cast<vg::VG_Size>(bone.m_parent_bone) < rig_preview.m_global_pose.size()) {
+                        const vg::VG_Vec3 phead = vg::VG_Vec3(rig_preview.m_global_pose[static_cast<vg::VG_Size>(bone.m_parent_bone)][3]) + rig_preview.m_offset;
+                        DrawLine3D(vg::vg_toRaylib(phead), vg::vg_toRaylib(head), is_sel ? YELLOW : Color{255, 195, 60, 255});
+                    }
+                }
+            }
+            vg::vg_drawGridAndAxes(12, 1.0f);
+        } else {
+            if (static_level_active) {
+                vg::vg_drawStaticLevel(static_level_asset, env_settings, show_bvh_bounds, &static_level_bvh);
+            }
+            vg::vg_drawGridAndAxes(12, 1.0f);
+            vg::vg_drawRigidBodies(rigid_bodies, solid_shading);
+            if (rig_preview.m_active) {
+                vg::vg_drawGlbAssetPreview(
+                    rig_preview.m_asset,
+                    rig_preview.m_skinned_pos,
+                    rig_preview.m_skinned_nrm,
+                    rig_preview.m_global_pose,
+                    rig_preview.m_offset,
+                    rig_preview.m_show_bones,
+                    rig_preview.m_selected_bone
+                );
+            }
         }
-        vg::vg_drawGridAndAxes(12, 1.0f);
-        vg::vg_drawRigidBodies(rigid_bodies, solid_shading);
         if (show_flexbodies) {
             vg::vg_drawFlexbodies(scene.m_flexbodies);
-        }
-        if (rig_preview.m_active) {
-            vg::vg_drawGlbAssetPreview(
-                rig_preview.m_asset,
-                rig_preview.m_skinned_pos,
-                rig_preview.m_skinned_nrm,
-                rig_preview.m_global_pose,
-                rig_preview.m_offset,
-                rig_preview.m_show_bones,
-                rig_preview.m_selected_bone
-            );
         }
         const vg::VG_Entity* sel_draw = scene.findEntity(scene.m_selected_id);
         const bool skel_edit_active =
@@ -1396,16 +1472,43 @@ int main(int argc, char** argv) {
                 }
                 ImGui::Text("step(): %.3f ms", solver.m_last_step_ms);
             }
-            if (ImGui::CollapsingHeader("Environment & Static Level")) {
+            if (ImGui::CollapsingHeader("Environment & PBR Lighting")) {
+                ImGui::Checkbox("PBR Cook-Torrance + ACES", &pbr_cfg.m_enabled);
+                ImGui::Checkbox("Soft Shadows (2048 PCF)", &pbr_cfg.m_shadows_enabled);
                 ImGui::Checkbox("Draw Sky Dome", &env_settings.m_draw_sky_dome);
-                if (ImGui::SmallButton("Daylight")) env_settings = vg::vg_envDaylight();
+                if (ImGui::SmallButton("Daylight")) {
+                    env_settings = vg::vg_envDaylight();
+                    sun_azimuth_deg = 42.0f;
+                    sun_elevation_deg = 52.0f;
+                }
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Sunset")) env_settings = vg::vg_envSunset();
+                if (ImGui::SmallButton("Sunset")) {
+                    env_settings = vg::vg_envSunset();
+                    sun_azimuth_deg = 32.0f;
+                    sun_elevation_deg = 16.0f;
+                }
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Night")) env_settings = vg::vg_envNightStudio();
+                if (ImGui::SmallButton("Night")) {
+                    env_settings = vg::vg_envNightStudio();
+                    sun_azimuth_deg = 132.0f;
+                    sun_elevation_deg = 58.0f;
+                }
+                bool sun_moved = false;
+                sun_moved |= ImGui::SliderFloat("Sun Azimuth", &sun_azimuth_deg, -180.0f, 180.0f, "%.0f deg");
+                sun_moved |= ImGui::SliderFloat("Sun Elevation", &sun_elevation_deg, 6.0f, 85.0f, "%.0f deg");
+                if (sun_moved) {
+                    updateSunFromAngles(env_settings);
+                }
+                ImGui::SliderFloat("Sun Intensity", &env_settings.m_sun_intensity, 0.2f, 2.5f, "%.2f");
+                ImGui::SliderFloat("Exposure (ACES)", &pbr_cfg.m_exposure, 0.4f, 2.4f, "%.2f");
+                ImGui::SliderFloat("Ambient Sky IBL", &pbr_cfg.m_ambient_strength, 0.05f, 1.5f, "%.2f");
                 ImGui::ColorEdit3("Sky Zenith", &env_settings.m_sky_zenith_rgb.x);
                 ImGui::ColorEdit3("Sky Horizon", &env_settings.m_sky_horizon_rgb.x);
-                ImGui::SliderFloat("Sun Intensity", &env_settings.m_sun_intensity, 0.2f, 2.0f, "%.2f");
+                ImGui::Checkbox("Warm Fill Point Light", &pbr_cfg.m_point_light_enabled);
+                if (pbr_cfg.m_point_light_enabled) {
+                    ImGui::DragFloat3("Point Light Pos", &pbr_cfg.m_point_light_pos.x, 0.1f);
+                    ImGui::SliderFloat("Point Intensity", &pbr_cfg.m_point_light_intensity, 0.0f, 40.0f, "%.1f");
+                }
                 ImGui::Separator();
                 if (static_level_active) {
                     ImGui::TextWrapped("Level: %s", static_level_asset.m_source_path.c_str());
@@ -1448,7 +1551,7 @@ int main(int argc, char** argv) {
                                 rig_preview.m_selected_bone = static_cast<vg::VG_SignedIndex>(b);
                                 rig_preview.m_bone_rot_z_deg = 0.0f;
                                 rig_preview.m_bone_rot_x_deg = 0.0f;
-                                rig_preview.updateSkinning();
+                                rig_preview.updateSkinning(rig_preview_gpu);
                             }
                         }
                         ImGui::EndListBox();
@@ -1459,12 +1562,12 @@ int main(int argc, char** argv) {
                     ImGui::TextDisabled("Bone Rot X (deg)");
                     pose_changed |= ImGui::SliderFloat("##BoneRotX", &rig_preview.m_bone_rot_x_deg, -135.0f, 135.0f);
                     if (pose_changed) {
-                        rig_preview.updateSkinning();
+                        rig_preview.updateSkinning(rig_preview_gpu);
                     }
                     if (ImGui::Button("Reset Pose")) {
                         rig_preview.m_bone_rot_z_deg = 0.0f;
                         rig_preview.m_bone_rot_x_deg = 0.0f;
-                        rig_preview.updateSkinning();
+                        rig_preview.updateSkinning(rig_preview_gpu);
                     }
                     ImGui::SameLine();
                 }
@@ -1554,7 +1657,7 @@ int main(int argc, char** argv) {
                         if (ext == ".glb") {
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Rig")) {
-                                rig_preview.load(rel);
+                                rig_preview.load(rel, rig_preview_gpu);
                             }
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Level")) {
@@ -2274,6 +2377,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    static_level_gpu.unload();
+    rig_preview_gpu.unload();
+    pbr_renderer.shutdown();
     UnloadRenderTexture(viewport_rt);
     rlImGuiShutdown();
     CloseWindow();
