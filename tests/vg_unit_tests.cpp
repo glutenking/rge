@@ -1227,6 +1227,9 @@ void testAnatomicalHumanFullRig() {
 
     const bool ok =
         built &&
+        asset.m_mesh.m_submeshes.size() == 4 &&
+        asset.m_materials.size() == 4 &&
+        asset.m_mesh.m_positions.size() > 5000 &&
         bodies.size() == 17 &&
         biomech.m_joints.size() == 16 &&
         biomech.m_ligaments.size() == 32 &&
