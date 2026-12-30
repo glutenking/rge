@@ -851,6 +851,9 @@ int main(int argc, char** argv) {
                     vg::vg_stepRigidBodiesWithConstraints(
                         rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1,
                         [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                            if (active_ragdoll.m_active && biomech_binding.m_active) {
+                                active_ragdoll.solvePoseMotorsXPBD(rb, biomech_binding, h);
+                            }
                             if (!biomech_system.empty()) {
                                 biomech_system.solve(rb, h);
                             }
@@ -1295,6 +1298,9 @@ int main(int argc, char** argv) {
                     vg::vg_stepRigidBodiesWithConstraints(
                         rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1,
                         [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                            if (active_ragdoll.m_active && biomech_binding.m_active) {
+                                active_ragdoll.solvePoseMotorsXPBD(rb, biomech_binding, h);
+                            }
                             if (!biomech_system.empty()) {
                                 biomech_system.solve(rb, h);
                             }
