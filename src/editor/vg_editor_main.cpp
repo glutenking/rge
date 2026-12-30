@@ -1,4 +1,5 @@
 #include "vg/vg_animation_clip.hpp"
+#include "vg/vg_camera_track.hpp"
 #include "vg/vg_gltf_loader.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
@@ -611,6 +612,29 @@ int main(int argc, char** argv) {
         solver.m_static_level_bvh = nullptr;
     };
 
+    // Pista de cámara cinematográfica y exportador de secuencias PNG HQ (Hito 16.2)
+    vg::VG_CameraTrack cam_track;
+    bool cam_track_playing = false;
+    bool cam_track_loop = true;
+    bool show_cam_track = true;
+    float cam_track_time_sec = 0.0f;
+    float cam_new_kf_time_sec = 0.0f;
+    float cam_new_kf_roll_deg = 0.0f;
+    bool seq_exporting = false;
+    int seq_export_fps_idx = 0;
+    int seq_export_fps = 30;
+    int seq_export_frame = 0;
+    int seq_export_total = 0;
+    std::string seq_export_dir;
+    std::string cam_status_msg;
+
+    auto applyCameraSample = [&](const vg::VG_CameraSample& s) {
+        camera.position = vg::vg_toRaylib(s.m_position);
+        camera.target = vg::vg_toRaylib(s.m_target);
+        camera.up = vg::vg_toRaylib(s.m_up);
+        camera.fovy = s.m_fov_deg;
+    };
+
     auto resetGrab = [&]() {
         grabbed_part_idx = -1;
         grabbed_rigid_idx = -1;
@@ -741,6 +765,38 @@ int main(int argc, char** argv) {
 
         // Renderizar escena 3D dentro del RenderTexture del Viewport
         scene.updateFlexbodies(particles);
+        if (seq_exporting) {
+            const float t_eval = cam_track.startTimeSec() +
+                static_cast<float>(seq_export_frame) / static_cast<float>(std::max(1, seq_export_fps));
+            cam_track_time_sec = t_eval;
+            vg::VG_CameraSample sample{};
+            if (cam_track.evaluate(t_eval, sample)) {
+                applyCameraSample(sample);
+            }
+            if (anim_clip.frameCount() > 0) {
+                const vg::VG_Size fidx = std::min<vg::VG_Size>(
+                    anim_clip.frameCount() - 1,
+                    static_cast<vg::VG_Size>(std::max(0.0f, t_eval * 60.0f))
+                );
+                anim_clip.applyFrame(fidx, scene, particles, rigid_bodies);
+                scene.updateFlexbodies(particles);
+            }
+        } else if (cam_track_playing && !cam_track.empty()) {
+            cam_track_time_sec += frame_dt_sec;
+            if (cam_track_time_sec > cam_track.endTimeSec()) {
+                if (cam_track_loop && cam_track.durationSec() > 1e-4f) {
+                    cam_track_time_sec = cam_track.startTimeSec();
+                } else {
+                    cam_track_time_sec = cam_track.endTimeSec();
+                    cam_track_playing = false;
+                }
+            }
+            vg::VG_CameraSample sample{};
+            if (cam_track.evaluate(cam_track_time_sec, sample)) {
+                applyCameraSample(sample);
+            }
+        }
+
         const bool use_pbr = pbr_cfg.m_enabled && pbr_renderer.isInitialized();
         if (use_pbr && pbr_cfg.m_shadows_enabled) {
             const vg::VG_Vec3 shadow_focus{camera.target.x, 0.0f, camera.target.z};
@@ -792,12 +848,22 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            vg::vg_drawGridAndAxes(12, 1.0f);
+            if (!seq_exporting) {
+                vg::vg_drawGridAndAxes(12, 1.0f);
+                if (show_cam_track && !cam_track.empty()) {
+                    vg::vg_drawCameraTrackPath(cam_track);
+                }
+            }
         } else {
             if (static_level_active) {
                 vg::vg_drawStaticLevel(static_level_asset, env_settings, show_bvh_bounds, &static_level_bvh);
             }
-            vg::vg_drawGridAndAxes(12, 1.0f);
+            if (!seq_exporting) {
+                vg::vg_drawGridAndAxes(12, 1.0f);
+                if (show_cam_track && !cam_track.empty()) {
+                    vg::vg_drawCameraTrackPath(cam_track);
+                }
+            }
             vg::vg_drawRigidBodies(rigid_bodies, solid_shading);
             if (rig_preview.m_active) {
                 vg::vg_drawGlbAssetPreview(
@@ -900,6 +966,20 @@ int main(int argc, char** argv) {
         }
         EndMode3D();
         EndTextureMode();
+
+        if (seq_exporting) {
+            Image shot = LoadImageFromTexture(viewport_rt.texture);
+            ImageFlipVertical(&shot);
+            char frame_file[256];
+            std::snprintf(frame_file, sizeof(frame_file), "%s/frame_%04d.png", seq_export_dir.c_str(), seq_export_frame);
+            ExportImage(shot, frame_file);
+            UnloadImage(shot);
+            ++seq_export_frame;
+            if (seq_export_frame >= seq_export_total) {
+                seq_exporting = false;
+                cam_status_msg = "Secuencia HQ exportada (" + std::to_string(seq_export_total) + " frames) en " + seq_export_dir;
+            }
+        }
 
         BeginDrawing();
         ClearBackground({18, 20, 24, 255});
@@ -1801,6 +1881,124 @@ int main(int argc, char** argv) {
                 }
             } else {
                 ImGui::TextDisabled("Pulsa 'Rec Keyframes' para grabar la simulacion en RAM.");
+            }
+
+            ImGui::Separator();
+            ImGui::Text("Cinematic Camera (%zu keyframes | %.2fs)", cam_track.keyframeCount(), cam_track.durationSec());
+            ImGui::SetNextItemWidth(75.0f);
+            ImGui::DragFloat("KF Time (s)", &cam_new_kf_time_sec, 0.1f, 0.0f, 120.0f, "%.1fs");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(65.0f);
+            ImGui::DragFloat("Roll", &cam_new_kf_roll_deg, 0.5f, -45.0f, 45.0f, "%.0f deg");
+            ImGui::SameLine();
+            if (ImGui::Button("+ Cam Keyframe")) {
+                vg::VG_CameraKeyframe kf{};
+                kf.m_time_sec = std::max(0.0f, cam_new_kf_time_sec);
+                kf.m_position = {camera.position.x, camera.position.y, camera.position.z};
+                kf.m_target = {camera.target.x, camera.target.y, camera.target.z};
+                kf.m_fov_deg = camera.fovy;
+                kf.m_roll_deg = cam_new_kf_roll_deg;
+                cam_track.addKeyframe(kf);
+                cam_new_kf_time_sec += 2.0f;
+                cam_status_msg = "Keyframe anadido en t=" + std::to_string(kf.m_time_sec).substr(0, 4) + "s";
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(cam_track_playing ? "Stop Cam" : "Play Cam")) {
+                if (!cam_track.empty()) {
+                    cam_track_playing = !cam_track_playing;
+                    if (cam_track_playing && cam_track_time_sec >= cam_track.endTimeSec()) {
+                        cam_track_time_sec = cam_track.startTimeSec();
+                    }
+                }
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Loop", &cam_track_loop);
+            ImGui::SameLine();
+            ImGui::Checkbox("Show Path", &show_cam_track);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Save Cam")) {
+                std::filesystem::create_directories("assets");
+                if (vg::vg_saveCameraTrackJson("assets/camera_track.json", cam_track)) {
+                    cam_status_msg = "Guardado: assets/camera_track.json";
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Load Cam")) {
+                if (vg::vg_loadCameraTrackJson("assets/camera_track.json", cam_track)) {
+                    cam_track_time_sec = cam_track.startTimeSec();
+                    cam_status_msg = "Cargado: assets/camera_track.json";
+                }
+            }
+
+            if (!cam_track.empty()) {
+                if (cam_track.durationSec() > 1e-4f) {
+                    if (ImGui::SliderFloat("Cam Time", &cam_track_time_sec, cam_track.startTimeSec(), cam_track.endTimeSec(), "%.2fs")) {
+                        cam_track_playing = false;
+                        vg::VG_CameraSample s{};
+                        if (cam_track.evaluate(cam_track_time_sec, s)) {
+                            applyCameraSample(s);
+                        }
+                    }
+                }
+                for (vg::VG_Size ki = 0; ki < cam_track.m_keyframes.size(); ++ki) {
+                    ImGui::PushID(static_cast<int>(ki) + 7000);
+                    char klabel[48];
+                    std::snprintf(klabel, sizeof(klabel), "KF%zu (%.1fs)", ki, cam_track.m_keyframes[ki].m_time_sec);
+                    if (ImGui::SmallButton(klabel)) {
+                        cam_track_playing = false;
+                        cam_track_time_sec = cam_track.m_keyframes[ki].m_time_sec;
+                        vg::VG_CameraSample s{};
+                        if (cam_track.evaluate(cam_track_time_sec, s)) {
+                            applyCameraSample(s);
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("x")) {
+                        cam_track.removeKeyframe(ki);
+                        ImGui::PopID();
+                        break;
+                    }
+                    if (ki + 1 < cam_track.m_keyframes.size()) {
+                        ImGui::SameLine();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::SetNextItemWidth(70.0f);
+                ImGui::Combo("Seq FPS", &seq_export_fps_idx, "30\0" "60\0");
+                const int target_fps = (seq_export_fps_idx == 1) ? 60 : 30;
+                ImGui::SameLine();
+                if (!seq_exporting) {
+                    if (ImGui::Button("Export HQ PNG Sequence")) {
+                        namespace fs = std::filesystem;
+                        fs::create_directories("exports");
+                        char dir_buf[128];
+                        for (int idx = 1; idx < 10000; ++idx) {
+                            std::snprintf(dir_buf, sizeof(dir_buf), "exports/cinematic_%03d", idx);
+                            if (!fs::exists(dir_buf)) break;
+                        }
+                        fs::create_directories(dir_buf);
+                        seq_export_dir = dir_buf;
+                        seq_export_fps = target_fps;
+                        seq_export_frame = 0;
+                        const float dur = std::max(cam_track.durationSec(), (anim_clip.frameCount() > 0) ? (static_cast<float>(anim_clip.frameCount()) / 60.0f) : 2.0f);
+                        seq_export_total = std::max(1, static_cast<int>(std::ceil(dur * static_cast<float>(target_fps))));
+                        seq_exporting = true;
+                        cam_track_playing = false;
+                        is_playing = false;
+                        anim_playing_back = false;
+                    }
+                } else {
+                    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Exportando %d/%d...", seq_export_frame, seq_export_total);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Cancel")) {
+                        seq_exporting = false;
+                        cam_status_msg = "Exportacion cancelada";
+                    }
+                }
+                if (!cam_status_msg.empty()) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "%s", cam_status_msg.c_str());
+                }
             }
         }
         ImGui::End();

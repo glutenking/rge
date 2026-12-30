@@ -80,9 +80,9 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/blender-glb-rig-pbr`: extender el cargador `.glb` puro C++20 en `vg_engine` para leer normales (`NORMAL`), UVs (`TEXCOORD_0`), materiales/texturas PBR embebidas y esqueleto de Blender (`skins`, `nodes`/huesos, `inverseBindMatrices`, `JOINTS_0`, `WEIGHTS_0`).
 - [x] `feat/level-bvh-backgrounds`: entidades de nivel/escenario estático con colisión acelerada por BVH de triángulos (para niveles grandes desde Blender) y fondos de entorno (*skybox* / HDRI).
 
-## Hito 16: Iluminación Profunda en Tiempo Real (PBR + Sombras + Cámaras)
+## Hito 16: Iluminación Profunda en Tiempo Real (PBR + Sombras + Cámaras) (Completado)
 - [x] `feat/pbr-lighting-shadows`: módulo de render PBR desacoplado (`src/renderer/`) con shaders GLSL (albedo, normal map, metallic/roughness), iluminación direccional/puntual con *Shadow Mapping*, luz ambiental IBL/HDRI y post-procesado (tone mapping ACES, SSAO/bloom).
-- [ ] `feat/cinematic-cameras`: cámaras animables en el *Timeline* y captura directa de secuencias/frames en alta calidad desde `vg_editor`.
+- [x] `feat/cinematic-cameras`: cámaras animables en el *Timeline* y captura directa de secuencias/frames en alta calidad desde `vg_editor`.
 
 ## Hito 17: Biomecánica XPBD (Esqueleto Articulado, Ligamentos y Musculatura)
 - [ ] `feat/articulated-joints-ligaments`: restricciones articulares XPBD (`VG_JointConstraint`) entre cuerpos rígidos con límites anatómicos (bisagra, cono esférico) y ligamentos de tensión con límite de distensión/rotura.

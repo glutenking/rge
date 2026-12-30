@@ -1,3 +1,4 @@
+#include "vg/vg_camera_track.hpp"
 #include "vg/vg_entity.hpp"
 #include "vg/vg_flexbody.hpp"
 #include "vg/vg_gltf_loader.hpp"
@@ -881,6 +882,43 @@ void testStaticLevelBvhParticleAndRigidCollision() {
     check(ok, "static_level_bvh_particle_and_rigid_collision", "(particle or rigid box fell through elevated BVH platform)");
 }
 
+void testCameraTrackSplineAndRoundtrip() {
+    vg::VG_CameraTrack track;
+    track.addKeyframe({0.0f, { 8.0f, 3.0f,  0.0f}, {0.0f, 1.0f, 0.0f}, 45.0f,  0.0f});
+    track.addKeyframe({2.0f, { 0.0f, 4.0f,  8.0f}, {0.0f, 1.2f, 0.0f}, 38.0f,  5.0f});
+    track.addKeyframe({4.0f, {-8.0f, 3.0f,  0.0f}, {0.0f, 1.0f, 0.0f}, 50.0f, -5.0f});
+    track.addKeyframe({6.0f, { 0.0f, 2.5f, -8.0f}, {0.0f, 1.0f, 0.0f}, 45.0f,  0.0f});
+
+    vg::VG_CameraSample s0{}, s_mid{}, s_end{};
+    const bool e0 = track.evaluate(0.0f, s0);
+    const bool em = track.evaluate(3.0f, s_mid);
+    const bool ee = track.evaluate(6.0f, s_end);
+
+    const bool endpoints_ok =
+        e0 && em && ee &&
+        glm::length(s0.m_position - vg::VG_Vec3(8.0f, 3.0f, 0.0f)) < 1e-4f &&
+        glm::length(s_end.m_position - vg::VG_Vec3(0.0f, 2.5f, -8.0f)) < 1e-4f &&
+        std::abs(s_mid.m_fov_deg - 44.0f) < 0.5f &&
+        std::abs(glm::length(s_mid.m_up) - 1.0f) < 1e-4f;
+
+    const std::string tmp_path = "build/test_cam_track.json";
+    const bool saved = vg::vg_saveCameraTrackJson(tmp_path, track);
+    vg::VG_CameraTrack loaded;
+    const bool loaded_ok = saved && vg::vg_loadCameraTrackJson(tmp_path, loaded);
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+
+    vg::VG_CameraSample s_mid2{};
+    const bool em2 = loaded_ok && loaded.evaluate(3.0f, s_mid2);
+    const bool roundtrip_ok =
+        em2 &&
+        loaded.keyframeCount() == 4 &&
+        glm::length(s_mid2.m_position - s_mid.m_position) < 1e-2f &&
+        std::abs(s_mid2.m_fov_deg - s_mid.m_fov_deg) < 1e-2f;
+
+    check(endpoints_ok && roundtrip_ok, "camera_track_spline_and_roundtrip", "(spline evaluation or JSON roundtrip failed)");
+}
+
 } // namespace
 
 int main() {
@@ -907,9 +945,10 @@ int main() {
     testGlbCpuSkinningDeformsMesh();
     testTriangleBvhRaycastAndSphereQuery();
     testStaticLevelBvhParticleAndRigidCollision();
+    testCameraTrackSplineAndRoundtrip();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (22/22)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (23/23)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
