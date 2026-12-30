@@ -1,3 +1,4 @@
+#include "vg/vg_active_ragdoll.hpp"
 #include "vg/vg_biomechanics.hpp"
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_entity.hpp"
@@ -1298,6 +1299,121 @@ void testAnatomicalRagdollSettlesWithoutSliding() {
     check(ok, "anatomical_ragdoll_settles_without_sliding", "(ragdoll kept sliding indefinitely on ground)");
 }
 
+void testActiveRagdollStandsUpright() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "active_ragdoll_stands_upright", "(could not load anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    const bool init_ok = ctrl.init(bodies, binding);
+    ctrl.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+
+    const vg::VG_Real sub_dt = vg::VG_DEFAULT_FIXED_DT_SEC / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    for (int f = 0; f < 120; ++f) {
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, sub_dt);
+            vg::vg_stepRigidBodiesWithConstraints(
+                bodies, {0.0f, -9.81f, 0.0f}, 0.0f, sub_dt, 1,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                    biomech.solve(rb, h);
+                }
+            );
+        }
+    }
+
+    const vg::VG_Real pelvis_y = bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)]].y;
+    const vg::VG_Real head_y = bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_head_bone)]].y;
+    const vg::VG_Real chest_up_y = (bodies.m_orientations[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_chest_bone)]] * vg::VG_Vec3(0.0f, 1.0f, 0.0f)).y;
+
+    vg::VG_Real max_sep = 0.0f;
+    for (const vg::VG_JointConstraint& j : biomech.m_joints) {
+        const vg::VG_Vec3 pa = bodies.m_positions[j.m_body_a] + bodies.m_orientations[j.m_body_a] * j.m_local_anchor_a;
+        const vg::VG_Vec3 pb = bodies.m_positions[j.m_body_b] + bodies.m_orientations[j.m_body_b] * j.m_local_anchor_b;
+        max_sep = std::max(max_sep, glm::length(pa - pb));
+    }
+
+    const bool ok =
+        init_ok &&
+        std::isfinite(pelvis_y) &&
+        pelvis_y > 0.78f &&
+        head_y > 1.42f &&
+        chest_up_y > 0.82f &&
+        max_sep < 0.045f;
+    if (!ok) {
+        std::printf("  [diag] pelvis_y=%.3f head_y=%.3f chest_up=%.3f sep=%.4f bal=%.2f\n",
+            pelvis_y, head_y, chest_up_y, max_sep, ctrl.m_balance_health);
+    }
+    check(ok, "active_ragdoll_stands_upright", "(active ragdoll collapsed or separated joints)");
+}
+
+void testActiveRagdollWalksAndTimelineImpulse() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "active_ragdoll_walks_and_timeline_impulse", "(could not load anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    ctrl.init(bodies, binding);
+    ctrl.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+    ctrl.m_walk_speed_mps = 1.25f;
+
+    vg::VG_TimelineEventTrack track;
+    track.addEvent({0.0f, vg::VG_TimelineEventType::RagdollBehavior, vg::VG_Vec3(0.0f), vg::VG_RagdollBehavior::WalkCycle, 0});
+    track.addEvent({1.5f, vg::VG_TimelineEventType::RagdollChestImpulse, vg::VG_Vec3(4.5f, 0.2f, 0.0f), vg::VG_RagdollBehavior::ImpactBrace, 0});
+
+    vg::VG_Vec3 gravity{0.0f, -9.81f, 0.0f};
+    const vg::VG_Real sub_dt = vg::VG_DEFAULT_FIXED_DT_SEC / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    vg::VG_Real sim_t = 0.0f;
+
+    auto stepN = [&](int frames) {
+        for (int f = 0; f < frames; ++f) {
+            track.evaluate(sim_t, bodies, binding, ctrl, gravity);
+            for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+                ctrl.step(bodies, biomech, binding, 0.0f, nullptr, sub_dt);
+                vg::vg_stepRigidBodiesWithConstraints(
+                    bodies, gravity, 0.0f, sub_dt, 1,
+                    [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                        biomech.solve(rb, h);
+                    }
+                );
+            }
+            sim_t += vg::VG_DEFAULT_FIXED_DT_SEC;
+        }
+    };
+
+    stepN(90); // 1.5 s caminando
+    const vg::VG_Vec3 pelvis_walk = bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)]];
+
+    stepN(30); // +0.5 s tras el impacto programado en t=1.5 s
+    const vg::VG_Vec3 pelvis_hit = bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)]];
+
+    const bool events_fired = (track.m_events[0].m_fired != 0) && (track.m_events[1].m_fired != 0);
+    const bool walked_ok = (pelvis_walk.z > 0.45f) && (pelvis_walk.y > 0.72f);
+    const bool reacted_ok = std::isfinite(pelvis_hit.x) && ((pelvis_hit.x - pelvis_walk.x) > 0.12f);
+
+    const bool ok = events_fired && walked_ok && reacted_ok;
+    if (!ok) {
+        std::printf("  [diag] fired=%d walk=(%.3f, %.3f, %.3f) hit=(%.3f, %.3f, %.3f)\n",
+            events_fired ? 1 : 0, pelvis_walk.x, pelvis_walk.y, pelvis_walk.z, pelvis_hit.x, pelvis_hit.y, pelvis_hit.z);
+    }
+    check(ok, "active_ragdoll_walks_and_timeline_impulse", "(walk progression or scheduled timeline impulse failed)");
+}
+
 } // namespace
 
 int main() {
@@ -1331,9 +1447,11 @@ int main() {
     testFleshLayerInertiaAndGroundCompression();
     testAnatomicalHumanFullRig();
     testAnatomicalRagdollSettlesWithoutSliding();
+    testActiveRagdollStandsUpright();
+    testActiveRagdollWalksAndTimelineImpulse();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (29/29)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (31/31)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

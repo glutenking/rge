@@ -54,11 +54,11 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/timeline-playback`: controles Play / Pause / Step / Reset de simulación y línea de tiempo (*Timeline*) con grabación de keyframes físicos en RAM.
 - [x] `feat/animation-export`: exportación/importación de las trayectorias/deformaciones simuladas a formato **`.jton`** (JSON interno) y CSV para Clysm.
 
-## Hito 10: Usabilidad del Editor y Coreografía de Animaciones
+## Hito 10: Usabilidad del Editor y Coreografía de Animaciones (Completado)
 - [x] `feat/editor-gizmos`: integrar `ImGuizmo` sobre el `Viewport` 3D para trasladar, rotar y escalar entidades seleccionadas con el ratón (atajos `W`/`E`/`R`).
 - [x] `feat/play-mode-snapshot`: guardar automáticamente un snapshot del estado inicial de la escena al pulsar `Play` y restaurarlo al pulsar `Stop`/`Reset` para iterar simulaciones sin recolocar entidades.
 - [x] `feat/editor-solid-shading`: añadir renderizado sólido con iluminación direccional básica (*flat shading*) a los cuerpos rígidos para mejorar la percepción de profundidad y rotación.
-- [ ] `feat/timeline-impulses`: permitir programar eventos de fuerza/impulso (y cambios de gravedad) en frames concretos del `Timeline` para coreografiar animaciones reproducibles para Clysm.
+- [x] `feat/timeline-impulses`: permitir programar eventos de fuerza/impulso (y cambios de gravedad) en frames concretos del `Timeline` para coreografiar animaciones reproducibles para Clysm.
 
 ## Hito 11: Vigas estilo BeamNG (Plasticidad y Rotura)
 - [x] `feat/beam-plasticity-break`: deformación plástica permanente (*yield*) y fractura/rotura (*break*) en `VG_DistanceConstraint`, preset `vg_materialCrashMetal()`, constructor `addBeamFrame()`, mapa de calor de abolladuras y escena *Crash Test* en `vg_editor`.
@@ -89,5 +89,5 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/active-muscles-flesh`: fibras musculares contráctiles ($L_0(a)$ gobernado por activación $a(t) \in [0, 1]$) que generan torque real sobre los huesos + capa de tejido blando/carne acoplada al esqueleto y músculos.
 
 ## Hito 18: Movimiento Real (*Active Ragdoll* estilo Euphoria) y Exportación
-- [ ] `feat/active-ragdoll-control`: controladores físicos de postura/equilibrio/marcha guiados por poses o eventos del *Timeline* (`feat/timeline-impulses`), con reacción orgánica a impactos y al terreno.
+- [x] `feat/active-ragdoll-control`: controladores físicos de postura/equilibrio/marcha guiados por poses o eventos del *Timeline* (`feat/timeline-impulses`), con reacción orgánica a impactos y al terreno.
 - [ ] `feat/animation-pipeline-export`: exportación de animaciones biomecánicas (esqueleto + deformación de malla / secuencias renderizadas) listas para integrar en el juego.
