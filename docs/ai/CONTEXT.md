@@ -3,9 +3,9 @@
 > **Propósito de este archivo:** Referencia ultra-compacta para asistentes de IA (Antigravity). Leer antes de generar código para mantener coherencia arquitectónica y minimizar el consumo de tokens.
 
 ## Visión
-Motor de videojuegos en **C++20** con enfoque **physics-first**: físicas de interacción con el entorno hiperrealistas e independientes de la calidad gráfica. Prioridad absoluta al rendimiento en CPU/PC modestos mediante **Diseño Orientado a Datos (DOD)** y **XPBD**.
+Motor de videojuegos en **C++20** con enfoque **physics-first** inspirado en arquitecturas tipo **RAGE (Rockstar) + Euphoria**: físicas e interacciones biomecánicas hiperrealistas (esqueleto, ligamentos, musculatura activa, tejidos blandos y entornos) combinadas con un renderizador PBR en tiempo real desacoplado del núcleo físico. Prioridad absoluta al rendimiento en CPU/PC modestos mediante **Diseño Orientado a Datos (DOD)** y **XPBD**.
 
-**Uso práctico actual:** herramienta de simulación, ajuste de materiales y creación/exportación de animaciones físicas para el juego **Clysm**.
+**Uso práctico actual:** estudio de diseño de niveles/escenas, simulación biomecánica, iluminación profunda y generación/exportación de animaciones hiperrealistas para el juego **Clysm**, evolucionando de forma incremental hacia un motor completo capaz de correr videojuegos como base.
 
 ## Stack Tecnológico
 - **Lenguaje:** C++20 (sin excepciones ni RTTI en el núcleo físico).

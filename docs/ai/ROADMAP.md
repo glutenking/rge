@@ -72,6 +72,22 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/tri-collision-broadphase`: acelerar `solveVertexTriangleCollisions` con `VG_SpatialHashGrid`, paralelismo y fricción tangencial.
 - [x] `feat/node-grabber`: agarrar, arrastrar y anclar nodos individuales de esqueletos durante `[PLAY]` en `vg_editor`.
 
-## Hito 14: Assets Modernos (glTF/GLB) y Vehículos Conducibles
+## Hito 14: Assets Modernos (glTF/GLB) y Vehículos Conducibles (Completado)
 - [x] `feat/gltf-glb-loader`: importador puro C++20 de mallas `.glb` (glTF 2.0 binario) y dispatcher unificado `vg_loadMesh` en `vg_engine` + panel *Assets* en `vg_editor`.
 - [x] `feat/vehicle-drive-ramps`: tracción/ruedas conducibles (`WASD` / flechas en `[PLAY]`) y rampas/obstáculos para pruebas de choque interactivas.
+
+## Hito 15: Pipeline Blender Completo (`.glb` PBR + Armature) y Escenarios
+- [ ] `feat/blender-glb-rig-pbr`: extender el cargador `.glb` puro C++20 en `vg_engine` para leer normales (`NORMAL`), UVs (`TEXCOORD_0`), materiales/texturas PBR embebidas y esqueleto de Blender (`skins`, `nodes`/huesos, `inverseBindMatrices`, `JOINTS_0`, `WEIGHTS_0`).
+- [ ] `feat/level-bvh-backgrounds`: entidades de nivel/escenario estático con colisión acelerada por BVH de triángulos (para niveles grandes desde Blender) y fondos de entorno (*skybox* / HDRI).
+
+## Hito 16: Iluminación Profunda en Tiempo Real (PBR + Sombras + Cámaras)
+- [ ] `feat/pbr-lighting-shadows`: módulo de render PBR desacoplado (`src/renderer/`) con shaders GLSL (albedo, normal map, metallic/roughness), iluminación direccional/puntual con *Shadow Mapping*, luz ambiental IBL/HDRI y post-procesado (tone mapping ACES, SSAO/bloom).
+- [ ] `feat/cinematic-cameras`: cámaras animables en el *Timeline* y captura directa de secuencias/frames en alta calidad desde `vg_editor`.
+
+## Hito 17: Biomecánica XPBD (Esqueleto Articulado, Ligamentos y Musculatura)
+- [ ] `feat/articulated-joints-ligaments`: restricciones articulares XPBD (`VG_JointConstraint`) entre cuerpos rígidos con límites anatómicos (bisagra, cono esférico) y ligamentos de tensión con límite de distensión/rotura.
+- [ ] `feat/active-muscles-flesh`: fibras musculares contráctiles ($L_0(a)$ gobernado por activación $a(t) \in [0, 1]$) que generan torque real sobre los huesos + capa de tejido blando/carne acoplada al esqueleto y músculos.
+
+## Hito 18: Movimiento Real (*Active Ragdoll* estilo Euphoria) y Exportación
+- [ ] `feat/active-ragdoll-control`: controladores físicos de postura/equilibrio/marcha guiados por poses o eventos del *Timeline* (`feat/timeline-impulses`), con reacción orgánica a impactos y al terreno.
+- [ ] `feat/animation-pipeline-export`: exportación de animaciones biomecánicas (esqueleto + deformación de malla / secuencias renderizadas) listas para integrar en el juego.
