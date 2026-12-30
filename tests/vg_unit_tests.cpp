@@ -1053,15 +1053,126 @@ void testHumanoidArmatureRagdollStabilityAndSkinning() {
         bodies.size() == 12 &&
         biomech.m_joints.size() == 11 &&
         biomech.m_ligaments.size() == 22 &&
+        biomech.m_muscles.size() == 22 &&
         max_init_err < 1e-3f &&
         all_finite &&
         max_joint_sep < 0.04f &&
         pelvis_y > 0.02f && pelvis_y < 1.25f;
     if (!ok) {
-        std::printf("  [diag] built=%d init_err=%.5f finite=%d max_sep=%.4f pelvis_y=%.3f\n",
-            built ? 1 : 0, max_init_err, all_finite ? 1 : 0, max_joint_sep, pelvis_y);
+        std::printf("  [diag] built=%d muscles=%zu init_err=%.5f finite=%d max_sep=%.4f pelvis_y=%.3f\n",
+            built ? 1 : 0, biomech.m_muscles.size(), max_init_err, all_finite ? 1 : 0, max_joint_sep, pelvis_y);
     }
     check(ok, "humanoid_armature_ragdoll_stability", "(ragdoll NaN, exploded joints, or skinning mismatch)");
+}
+
+void testActiveMuscleContractsAndGeneratesTorque() {
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(4);
+    // Húmero fijo vertical + antebrazo colgando hacia abajo (en reposo en y=2.15)
+    const vg::VG_Index upper = bodies.addBox({0.0f, 2.75f, 0.0f}, {0.06f, 0.25f, 0.06f}, 0.0f);
+    const vg::VG_Index forearm = bodies.addBox({0.0f, 2.25f, 0.0f}, {0.05f, 0.25f, 0.05f}, 1.8f);
+    bodies.m_no_collide_group[upper] = 2;
+    bodies.m_no_collide_group[forearm] = 2;
+
+    vg::VG_BiomechSystem biomech;
+    vg::VG_JointConstraint elbow{};
+    elbow.m_body_a = upper;
+    elbow.m_body_b = forearm;
+    elbow.m_type = vg::VG_JointType::Hinge;
+    elbow.m_local_anchor_a = {0.0f, -0.25f, 0.0f};
+    elbow.m_local_anchor_b = {0.0f,  0.25f, 0.0f};
+    elbow.m_local_axis_a = {0.0f, -1.0f, 0.0f};
+    elbow.m_local_axis_b = {0.0f, -1.0f, 0.0f};
+    // Regla de la mano derecha: flexión hacia +Z desde (0,-1,0) rota alrededor de -X
+    elbow.m_local_ortho_a = {-1.0f, 0.0f, 0.0f};
+    elbow.m_local_ortho_b = {-1.0f, 0.0f, 0.0f};
+    elbow.m_hinge_min_rad = -0.05f;
+    elbow.m_hinge_max_rad = 2.35f;
+    biomech.m_joints.push_back(elbow);
+
+    // Bíceps anterior (z = +0.07) que al contraerse flexiona el codo y eleva el antebrazo contra la gravedad
+    vg::VG_MuscleFiberConstraint biceps{};
+    biceps.m_name = "Biceps_Test";
+    biceps.m_body_a = upper;
+    biceps.m_body_b = forearm;
+    biceps.m_local_origin_a = {0.0f, -0.05f, 0.07f};
+    biceps.m_local_insert_b = {0.0f,  0.10f, 0.07f};
+    biceps.m_rest_length_m = 0.35f;
+    biceps.m_max_contraction = 0.50f;
+    biceps.m_activation = 1.0f;
+    biceps.m_peak_compliance = 0.00012f;
+    biomech.m_muscles.push_back(biceps);
+
+    const vg::VG_Real initial_tip_y = 2.0f;
+    for (int f = 0; f < 60; ++f) {
+        vg::vg_stepRigidBodiesWithConstraints(
+            bodies, {0.0f, -9.81f, 0.0f}, 0.0f,
+            vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS,
+            [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                biomech.solve(rb, h);
+            }
+        );
+    }
+
+    const vg::VG_Vec3 tip_w = bodies.m_positions[forearm] + bodies.m_orientations[forearm] * vg::VG_Vec3(0.0f, -0.25f, 0.0f);
+    const vg::VG_Vec3 pa = bodies.m_positions[upper] + bodies.m_orientations[upper] * elbow.m_local_anchor_a;
+    const vg::VG_Vec3 pb = bodies.m_positions[forearm] + bodies.m_orientations[forearm] * elbow.m_local_anchor_b;
+    const vg::VG_Real pivot_err = glm::length(pa - pb);
+    const vg::VG_Real lifted_m = tip_w.y - initial_tip_y;
+
+    const bool ok =
+        std::isfinite(tip_w.y) &&
+        pivot_err < 0.025f &&
+        lifted_m > 0.12f &&
+        tip_w.z > 0.15f &&
+        biomech.m_muscles[0].m_current_tension > 0.1f;
+    if (!ok) {
+        std::printf("  [diag] tip=(%.3f, %.3f, %.3f) lifted=%.3f pivot_err=%.4f tension=%.3f\n",
+            tip_w.x, tip_w.y, tip_w.z, lifted_m, pivot_err, biomech.m_muscles[0].m_current_tension);
+    }
+    check(ok, "active_muscle_contracts_and_generates_torque", "(muscle failed to lift forearm against gravity)");
+}
+
+void testFleshLayerInertiaAndGroundCompression() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/humanoid_rig.glb", asset)) {
+        check(false, "flesh_layer_inertia_and_ground_compression", "(could not load humanoid_rig.glb)");
+        return;
+    }
+
+    vg::VG_FleshLayer flesh;
+    flesh.initFromMesh(asset.m_mesh, asset.m_armature, asset.m_mesh.m_positions);
+
+    // 1. Verificar compresión contra el suelo al presionar el personaje 2.5 cm bajo y = 0
+    std::vector<vg::VG_Vec3> lowered = asset.m_mesh.m_positions;
+    for (vg::VG_Vec3& v : lowered) v.y -= 0.025f;
+
+    std::vector<vg::VG_Vec3> out_pos;
+    for (int f = 0; f < 30; ++f) {
+        flesh.step(lowered, asset.m_mesh.m_normals, vg::VG_DEFAULT_FIXED_DT_SEC, 0.0f, nullptr, 0.8f, out_pos);
+    }
+
+    bool all_finite = true;
+    vg::VG_Real min_y = 1e9f;
+    vg::VG_Real max_dev = 0.0f;
+    for (vg::VG_Size i = 0; i < out_pos.size(); ++i) {
+        const vg::VG_Vec3& p = out_pos[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) all_finite = false;
+        min_y = std::min(min_y, p.y);
+        if (lowered[i].y > 0.2f) {
+            max_dev = std::max(max_dev, glm::length(p - lowered[i]));
+        }
+    }
+
+    const bool ok =
+        all_finite &&
+        out_pos.size() == asset.m_mesh.m_positions.size() &&
+        min_y >= 0.0f && // Comprimido limpiamente sobre el plano y = 0
+        max_dev > 0.002f && max_dev < 0.06f; // Abultamiento muscular visible y acotado
+    if (!ok) {
+        std::printf("  [diag] finite=%d min_y=%.4f max_dev=%.4f\n", all_finite ? 1 : 0, min_y, max_dev);
+    }
+    check(ok, "flesh_layer_inertia_and_ground_compression", "(flesh NaN, no bulge, or failed ground compression)");
 }
 
 } // namespace
@@ -1093,9 +1204,11 @@ int main() {
     testCameraTrackSplineAndRoundtrip();
     testJointPivotAndLigamentTension();
     testHumanoidArmatureRagdollStabilityAndSkinning();
+    testActiveMuscleContractsAndGeneratesTorque();
+    testFleshLayerInertiaAndGroundCompression();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (25/25)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (27/27)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

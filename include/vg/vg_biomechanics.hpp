@@ -2,6 +2,7 @@
 
 #include "vg/vg_asset_types.hpp"
 #include "vg/vg_rigid_body.hpp"
+#include "vg/vg_triangle_bvh.hpp"
 #include "vg/vg_types.hpp"
 
 #include <algorithm>
@@ -59,6 +60,22 @@ struct VG_LigamentConstraint {
     VG_Real m_tear_strain = 0.85f;         // Deformación relativa máxima antes de rotura (0 = irrompible)
     VG_Real m_current_strain = 0.0f;       // Para mapa de calor visual en el editor
     uint8_t m_torn = 0;
+};
+
+// Fibra muscular contráctil activa (XPBD):
+// Al activar a(t) in [0, 1], su longitud objetivo se acorta L_target = L0 * (1 - max_contraction * a),
+// generando tracción y torque real sobre los dos huesos unidos.
+struct VG_MuscleFiberConstraint {
+    std::string m_name;
+    VG_Index m_body_a = 0;
+    VG_Index m_body_b = 0;
+    VG_Vec3 m_local_origin_a{0.0f};
+    VG_Vec3 m_local_insert_b{0.0f};
+    VG_Real m_rest_length_m = 0.25f;
+    VG_Real m_max_contraction = 0.40f;     // Acortamiento fisiológico máximo (~40%)
+    VG_Real m_activation = 0.0f;           // Señal neural a(t) en [0, 1]
+    VG_Real m_peak_compliance = 0.00018f;  // Compliance XPBD a activación máxima (a = 1)
+    VG_Real m_current_tension = 0.0f;      // Lectura normalizada [0, 1+] para mapa de calor
 };
 
 namespace detail {
@@ -169,19 +186,54 @@ inline std::string toLowerCopy(const std::string& s) {
 
 } // namespace detail
 
-// Sistema biomecánico XPBD: articulaciones anatómicas + ligamentos de tensión.
+// Sistema biomecánico XPBD: articulaciones anatómicas + ligamentos de tensión + músculos activos.
 // Cero asignaciones dinámicas dentro de solve().
 struct VG_BiomechSystem {
     std::vector<VG_JointConstraint> m_joints;
     std::vector<VG_LigamentConstraint> m_ligaments;
+    std::vector<VG_MuscleFiberConstraint> m_muscles;
 
     void clear() {
         m_joints.clear();
         m_ligaments.clear();
+        m_muscles.clear();
     }
 
     bool empty() const {
-        return m_joints.empty() && m_ligaments.empty();
+        return m_joints.empty() && m_ligaments.empty() && m_muscles.empty();
+    }
+
+    void relaxAllMuscles() {
+        for (VG_MuscleFiberConstraint& m : m_muscles) {
+            m.m_activation = 0.0f;
+            m.m_current_tension = 0.0f;
+        }
+    }
+
+    void setAllMuscleActivation(VG_Real activation) {
+        const VG_Real a = std::clamp(activation, 0.0f, 1.0f);
+        for (VG_MuscleFiberConstraint& m : m_muscles) {
+            m.m_activation = a;
+        }
+    }
+
+    void setMuscleActivationByKeyword(const std::string& keyword, VG_Real activation) {
+        const std::string kw = detail::toLowerCopy(keyword);
+        const VG_Real a = std::clamp(activation, 0.0f, 1.0f);
+        for (VG_MuscleFiberConstraint& m : m_muscles) {
+            if (detail::toLowerCopy(m.m_name).find(kw) != std::string::npos) {
+                m.m_activation = a;
+            }
+        }
+    }
+
+    VG_Real averageMuscleActivation() const {
+        if (m_muscles.empty()) return 0.0f;
+        VG_Real sum = 0.0f;
+        for (const VG_MuscleFiberConstraint& m : m_muscles) {
+            sum += m.m_activation;
+        }
+        return sum / static_cast<VG_Real>(m_muscles.size());
     }
 
     void solve(VG_RigidBodySystem& bodies, VG_Real h_sec) {
@@ -344,6 +396,175 @@ struct VG_BiomechSystem {
                 lig.m_local_anchor_a, lig.m_local_anchor_b,
                 diff / dist, stretch, lig.m_compliance, h_sec
             );
+        }
+
+        // 3. Resolver fibras musculares contráctiles activas (generan fuerza y torque reales)
+        for (VG_MuscleFiberConstraint& mus : m_muscles) {
+            if (mus.m_body_a >= bcount || mus.m_body_b >= bcount) continue;
+            const VG_Real act = std::clamp(mus.m_activation, 0.0f, 1.0f);
+            if (act <= 0.001f) {
+                mus.m_current_tension = 0.0f;
+                continue;
+            }
+
+            if (act > 0.05f) {
+                if (bodies.m_inv_masses[mus.m_body_a] > 0.0f) bodies.wakeBody(mus.m_body_a);
+                if (bodies.m_inv_masses[mus.m_body_b] > 0.0f) bodies.wakeBody(mus.m_body_b);
+            }
+
+            const VG_Vec3 p_a = bodies.m_positions[mus.m_body_a] + (bodies.m_orientations[mus.m_body_a] * mus.m_local_origin_a);
+            const VG_Vec3 p_b = bodies.m_positions[mus.m_body_b] + (bodies.m_orientations[mus.m_body_b] * mus.m_local_insert_b);
+            const VG_Vec3 diff = p_a - p_b;
+            const VG_Real dist = glm::length(diff);
+            const VG_Real target_len = mus.m_rest_length_m * (1.0f - std::clamp(mus.m_max_contraction, 0.0f, 0.65f) * act);
+
+            if (dist <= target_len || dist <= 1e-6f) {
+                mus.m_current_tension = act * 0.25f;
+                continue;
+            }
+
+            const VG_Real error = dist - target_len;
+            mus.m_current_tension = std::clamp(act * (0.4f + error / std::max(mus.m_rest_length_m * 0.25f, 1e-4f)), 0.0f, 1.5f);
+
+            // A menor activación, mayor compliance (músculo más blando); a activación 1.0, máxima rigidez contráctil
+            const VG_Real eff_compliance = mus.m_peak_compliance / std::max(act, 0.02f);
+            detail::applyRigidPosImpulseXPBD(
+                bodies, mus.m_body_a, mus.m_body_b,
+                mus.m_local_origin_a, mus.m_local_insert_b,
+                diff / dist, error, eff_compliance, h_sec
+            );
+        }
+    }
+};
+
+// Capa de tejido blando / carne acoplada a la malla skinned (arquitectura SoA, cero asignaciones en step()).
+// Simula inercia muscular, abultamiento por contracción y compresión realista contra el suelo o nivel BVH.
+struct VG_FleshLayer {
+    bool m_enabled = true;
+    VG_Real m_stiffness = 220.0f;         // Rigidez de retorno hacia la malla skinned (1/s^2)
+    VG_Real m_damping = 14.0f;            // Amortiguamiento viscoelástico del tejido (1/s)
+    VG_Real m_max_displacement_m = 0.032f;// Límite anatómico para evitar deformaciones irreales
+    VG_Real m_bulge_amplitude_m = 0.012f; // Abultamiento muscular máximo al contraer
+
+    std::vector<VG_Vec3> m_positions;
+    std::vector<VG_Vec3> m_velocities;
+    std::vector<VG_Real> m_softness;      // [0 = rígido (cráneo/articulación), 1 = tejido blando móvil]
+
+    void clear() {
+        m_positions.clear();
+        m_velocities.clear();
+        m_softness.clear();
+    }
+
+    bool empty() const { return m_positions.empty(); }
+
+    void initFromMesh(const VG_SkinnedMesh& mesh, const VG_Armature& armature, const std::vector<VG_Vec3>& initial_world_pos) {
+        const VG_Size vcount = initial_world_pos.size();
+        m_positions = initial_world_pos;
+        m_velocities.assign(vcount, VG_Vec3(0.0f));
+        m_softness.assign(vcount, 0.35f);
+
+        if (!mesh.hasSkinning() || armature.empty()) return;
+
+        for (VG_Size i = 0; i < vcount && i < mesh.m_joint_indices.size(); ++i) {
+            const VG_Index primary_bone = mesh.m_joint_indices[i].x;
+            if (primary_bone >= armature.boneCount()) continue;
+            const std::string bname = detail::toLowerCopy(armature.m_bones[primary_bone].m_name);
+            if (bname.find("head") != std::string::npos) {
+                m_softness[i] = 0.08f; // Cráneo casi rígido
+            } else if (bname.find("chest") != std::string::npos || bname.find("spine") != std::string::npos ||
+                       bname.find("thigh") != std::string::npos || bname.find("pelvis") != std::string::npos) {
+                m_softness[i] = 0.72f; // Masas musculares grandes (pectorales, abdomen, cuádriceps, glúteos)
+            } else if (bname.find("upper") != std::string::npos) {
+                m_softness[i] = 0.58f; // Bíceps / tríceps
+            } else {
+                m_softness[i] = 0.30f; // Antebrazos / espinillas
+            }
+        }
+    }
+
+    // Avanza la simulación de tejido blando un paso dt_sec sin asignaciones dinámicas.
+    void step(
+        const std::vector<VG_Vec3>& skinned_positions,
+        const std::vector<VG_Vec3>& skinned_normals,
+        VG_Real dt_sec,
+        VG_Real ground_y_m,
+        const VG_TriangleBvh* static_bvh,
+        VG_Real avg_muscle_activation,
+        std::vector<VG_Vec3>& out_positions
+    ) {
+        const VG_Size n = skinned_positions.size();
+        if (n == 0) return;
+
+        if (!m_enabled || m_positions.size() != n) {
+            out_positions = skinned_positions;
+            return;
+        }
+
+        const VG_Real dt = std::clamp(dt_sec, 1e-4f, 0.033f);
+        const bool has_nrm = (skinned_normals.size() == n);
+        const VG_Real bulge = std::clamp(avg_muscle_activation, 0.0f, 1.0f) * m_bulge_amplitude_m;
+        const VG_Real max_disp = std::max(0.004f, m_max_displacement_m);
+        const VG_Real max_disp_sq = max_disp * max_disp;
+        const VG_Real damp_factor = std::exp(-m_damping * dt);
+        constexpr VG_Real flesh_margin_m = 0.006f;
+
+        out_positions.resize(n);
+        for (VG_Size i = 0; i < n; ++i) {
+            const VG_Real soft = m_softness[i];
+            VG_Vec3 target = skinned_positions[i];
+            if (has_nrm && bulge > 1e-5f) {
+                target += skinned_normals[i] * (bulge * soft);
+            }
+
+            if (soft <= 0.01f) {
+                m_positions[i] = target;
+                m_velocities[i] = VG_Vec3(0.0f);
+                out_positions[i] = target;
+                continue;
+            }
+
+            // Integración semi-implícita muelle-amortiguador hacia la pose skinned + abultamiento muscular
+            const VG_Vec3 disp_to_target = target - m_positions[i];
+            const VG_Real eff_stiff = m_stiffness / std::max(0.25f, soft);
+            m_velocities[i] += disp_to_target * (eff_stiff * dt);
+            m_velocities[i] *= damp_factor;
+            m_positions[i] += m_velocities[i] * dt;
+
+            // Limitar desplazamiento máximo respecto al hueso (evita desgarros visuales)
+            VG_Vec3 offset = m_positions[i] - target;
+            const VG_Real off_sq = glm::dot(offset, offset);
+            const VG_Real local_max = max_disp * soft;
+            if (off_sq > local_max * local_max && off_sq > 1e-10f) {
+                offset *= (local_max / std::sqrt(off_sq));
+                m_positions[i] = target + offset;
+                m_velocities[i] *= 0.5f;
+            }
+
+            // Compresión contra plano de suelo (y = ground_y_m)
+            if (m_positions[i].y < ground_y_m + flesh_margin_m) {
+                m_positions[i].y = ground_y_m + flesh_margin_m;
+                if (m_velocities[i].y < 0.0f) m_velocities[i].y = 0.0f;
+            }
+
+            // Compresión contra nivel estático BVH si existe
+            if (static_bvh != nullptr && !static_bvh->empty()) {
+                static_bvh->querySphere(m_positions[i], 0.02f, [&](VG_Index, const VG_BvhTriangle& tri) {
+                    const VG_Vec3 closest = vg_closestPointOnTriangle(m_positions[i], tri.m_a, tri.m_b, tri.m_c);
+                    const VG_Vec3 diff = m_positions[i] - closest;
+                    const VG_Real d2 = glm::dot(diff, diff);
+                    if (d2 < flesh_margin_m * flesh_margin_m) {
+                        const VG_Real d = std::sqrt(std::max(d2, 1e-10f));
+                        const VG_Vec3 nrm = (d > 1e-5f) ? (diff / d) : tri.m_normal;
+                        if (glm::dot(nrm, tri.m_normal) >= 0.0f) {
+                            m_positions[i] += tri.m_normal * (flesh_margin_m - d);
+                        }
+                    }
+                });
+            }
+
+            (void)max_disp_sq;
+            out_positions[i] = m_positions[i];
         }
     }
 };
@@ -597,6 +818,61 @@ inline bool vg_buildBiomechRigFromArmature(
             lig.m_compliance = 0.00008f;
             lig.m_tear_strain = 1.25f;
             biomech.m_ligaments.push_back(lig);
+        }
+
+        // Par de músculos agonista / antagonista con brazo de palanca anatómico a través de la articulación
+        auto addMusclePair = [&](
+            const std::string& flex_name,
+            const std::string& ext_name,
+            const VG_Vec3& lever_dir_w,
+            VG_Real lever_arm_m,
+            VG_Real span_a_m,
+            VG_Real span_b_m,
+            VG_Real peak_comp
+        ) {
+            const VG_Vec3 lever = glm::normalize(lever_dir_w);
+            const VG_Vec3 a_flex = pivot_w - shared_axis_w * span_a_m + lever * lever_arm_m;
+            const VG_Vec3 b_flex = pivot_w + shared_axis_w * span_b_m + lever * lever_arm_m;
+            VG_MuscleFiberConstraint m_flex{};
+            m_flex.m_name = flex_name;
+            m_flex.m_body_a = body_a;
+            m_flex.m_body_b = body_b;
+            m_flex.m_local_origin_a = qa_inv * (a_flex - bodies.m_positions[body_a]);
+            m_flex.m_local_insert_b = qb_inv * (b_flex - bodies.m_positions[body_b]);
+            m_flex.m_rest_length_m = glm::length(b_flex - a_flex);
+            m_flex.m_max_contraction = 0.42f;
+            m_flex.m_peak_compliance = peak_comp;
+            biomech.m_muscles.push_back(m_flex);
+
+            const VG_Vec3 a_ext = pivot_w - shared_axis_w * span_a_m - lever * lever_arm_m;
+            const VG_Vec3 b_ext = pivot_w + shared_axis_w * span_b_m - lever * lever_arm_m;
+            VG_MuscleFiberConstraint m_ext{};
+            m_ext.m_name = ext_name;
+            m_ext.m_body_a = body_a;
+            m_ext.m_body_b = body_b;
+            m_ext.m_local_origin_a = qa_inv * (a_ext - bodies.m_positions[body_a]);
+            m_ext.m_local_insert_b = qb_inv * (b_ext - bodies.m_positions[body_b]);
+            m_ext.m_rest_length_m = glm::length(b_ext - a_ext);
+            m_ext.m_max_contraction = 0.40f;
+            m_ext.m_peak_compliance = peak_comp;
+            biomech.m_muscles.push_back(m_ext);
+        };
+
+        const std::string side_tag = (lname.find("_l") != std::string::npos) ? "_L"
+                                   : (lname.find("_r") != std::string::npos) ? "_R" : "";
+        if (lname.find("forearm") != std::string::npos || lname.find("elbow") != std::string::npos) {
+            addMusclePair("Biceps" + side_tag, "Triceps" + side_tag, VG_Vec3(0.0f, 0.0f, 1.0f), 0.055f, 0.14f, 0.11f, 0.00018f);
+        } else if (lname.find("upperarm") != std::string::npos) {
+            addMusclePair("Deltoid" + side_tag, "Latissimus" + side_tag, VG_Vec3(0.0f, 1.0f, 0.0f), 0.075f, 0.10f, 0.13f, 0.00022f);
+        } else if (lname.find("shin") != std::string::npos || lname.find("knee") != std::string::npos) {
+            addMusclePair("Hamstring" + side_tag, "Quadriceps" + side_tag, VG_Vec3(0.0f, 0.0f, -1.0f), 0.068f, 0.18f, 0.15f, 0.00014f);
+        } else if (lname.find("thigh") != std::string::npos) {
+            addMusclePair("HipFlexor" + side_tag, "Gluteus" + side_tag, VG_Vec3(0.0f, 0.0f, 1.0f), 0.085f, 0.11f, 0.16f, 0.00014f);
+        } else if (lname.find("spine") != std::string::npos || lname.find("chest") != std::string::npos) {
+            addMusclePair("Abdominals_" + armature.m_bones[i].m_name, "Erector_" + armature.m_bones[i].m_name,
+                VG_Vec3(0.0f, 0.0f, 1.0f), 0.095f, 0.10f, 0.11f, 0.00012f);
+        } else if (lname.find("head") != std::string::npos) {
+            addMusclePair("NeckFlexor", "Trapezius", VG_Vec3(0.0f, 0.0f, 1.0f), 0.065f, 0.09f, 0.08f, 0.00020f);
         }
     }
 

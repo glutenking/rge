@@ -525,6 +525,24 @@ inline void vg_drawBiomechOverlay(
         }
         DrawLine3D(vg_toRaylib(pa), vg_toRaylib(pb), col);
     }
+    for (const VG_MuscleFiberConstraint& mus : biomech.m_muscles) {
+        if (mus.m_body_a >= bcount || mus.m_body_b >= bcount) continue;
+        const VG_Vec3 pa = bodies.m_positions[mus.m_body_a] + (bodies.m_orientations[mus.m_body_a] * mus.m_local_origin_a);
+        const VG_Vec3 pb = bodies.m_positions[mus.m_body_b] + (bodies.m_orientations[mus.m_body_b] * mus.m_local_insert_b);
+        const float act = std::clamp(mus.m_activation, 0.0f, 1.0f);
+        const float tens = std::clamp(mus.m_current_tension, 0.0f, 1.0f);
+        const float heat = std::max(act, tens);
+        const Color mcol{
+            static_cast<unsigned char>(std::clamp(135.0f + 120.0f * heat, 0.0f, 255.0f)),
+            static_cast<unsigned char>(std::clamp(40.0f + 125.0f * tens, 0.0f, 255.0f)),
+            static_cast<unsigned char>(std::clamp(58.0f - 28.0f * heat, 0.0f, 255.0f)),
+            static_cast<unsigned char>(act > 0.02f ? 255 : 165)
+        };
+        DrawLine3D(vg_toRaylib(pa), vg_toRaylib(pb), mcol);
+        if (act > 0.05f) {
+            DrawSphere(vg_toRaylib(0.5f * (pa + pb)), 0.014f + 0.010f * act, mcol);
+        }
+    }
 }
 
 } // namespace vg

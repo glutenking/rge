@@ -84,9 +84,9 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/pbr-lighting-shadows`: módulo de render PBR desacoplado (`src/renderer/`) con shaders GLSL (albedo, normal map, metallic/roughness), iluminación direccional/puntual con *Shadow Mapping*, luz ambiental IBL/HDRI y post-procesado (tone mapping ACES, SSAO/bloom).
 - [x] `feat/cinematic-cameras`: cámaras animables en el *Timeline* y captura directa de secuencias/frames en alta calidad desde `vg_editor`.
 
-## Hito 17: Biomecánica XPBD (Esqueleto Articulado, Ligamentos y Musculatura)
+## Hito 17: Biomecánica XPBD (Esqueleto Articulado, Ligamentos y Musculatura) (Completado)
 - [x] `feat/articulated-joints-ligaments`: restricciones articulares XPBD (`VG_JointConstraint`) entre cuerpos rígidos con límites anatómicos (bisagra, cono esférico) y ligamentos de tensión con límite de distensión/rotura.
-- [ ] `feat/active-muscles-flesh`: fibras musculares contráctiles ($L_0(a)$ gobernado por activación $a(t) \in [0, 1]$) que generan torque real sobre los huesos + capa de tejido blando/carne acoplada al esqueleto y músculos.
+- [x] `feat/active-muscles-flesh`: fibras musculares contráctiles ($L_0(a)$ gobernado por activación $a(t) \in [0, 1]$) que generan torque real sobre los huesos + capa de tejido blando/carne acoplada al esqueleto y músculos.
 
 ## Hito 18: Movimiento Real (*Active Ragdoll* estilo Euphoria) y Exportación
 - [ ] `feat/active-ragdoll-control`: controladores físicos de postura/equilibrio/marcha guiados por poses o eventos del *Timeline* (`feat/timeline-impulses`), con reacción orgánica a impactos y al terreno.
