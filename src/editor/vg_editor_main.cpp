@@ -16,12 +16,14 @@
 #include <imgui_internal.h>
 #include <ImGuizmo.h>
 #include <raylib.h>
+#include <rlgl.h>
 #include <rlImGui.h>
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 
@@ -88,6 +90,65 @@ void buildCrashTestScene(
         {11.5f, 0.0f, 0.0f}
     );
     scene.m_selected_id = chassis_id;
+}
+
+std::string resolveAssetPath(const std::string& path) {
+    namespace fs = std::filesystem;
+    if (fs::exists(path)) return path;
+    const std::string up1 = "../" + path;
+    if (fs::exists(up1)) return up1;
+    const std::string up2 = "../../" + path;
+    if (fs::exists(up2)) return up2;
+    return path;
+}
+
+void ensureProjectWorkingDir() {
+    namespace fs = std::filesystem;
+    if (fs::exists("assets") && fs::is_directory("assets")) {
+        return;
+    }
+    if (fs::exists("../assets") && fs::is_directory("../assets")) {
+        fs::current_path("..");
+        return;
+    }
+    if (fs::exists("../../assets") && fs::is_directory("../../assets")) {
+        fs::current_path("../..");
+        return;
+    }
+}
+
+void buildFlexbodyCrashScene(
+    vg::VG_Scene& scene,
+    vg::VG_ParticleSystem& particles,
+    vg::VG_XpbdSolver& solver,
+    vg::VG_RigidBodySystem& rigid_bodies
+) {
+    const std::string skel_path = resolveAssetPath("assets/crash_car.vgskel");
+    vg::VG_Skeleton car_skel;
+    if (!vg::vg_loadSkeletonJson(skel_path, car_skel)) {
+        std::fprintf(stderr, "[vg_editor] WARN: no se pudo cargar %s; usando buildCrashTestScene.\n", skel_path.c_str());
+        buildCrashTestScene(scene, particles, solver, rigid_bodies);
+        return;
+    }
+
+    scene.clear(particles, solver, rigid_bodies);
+    scene.addRigidBox(
+        rigid_bodies,
+        "Concrete Wall",
+        {2.40f, 1.00f, 0.0f},
+        {0.45f, 1.00f, 1.40f},
+        vg::vg_materialStatic()
+    );
+    const vg::VG_Index car_id = scene.addSkeleton(
+        particles,
+        solver,
+        car_skel,
+        {-2.20f, 0.12f, 0.0f},
+        1.0f,
+        {21.0f, 0.0f, 0.0f},
+        skel_path
+    );
+    scene.m_selected_id = car_id;
 }
 
 void setupDefaultDockLayout(ImGuiID dockspace_id) {
@@ -224,7 +285,16 @@ bool raycastViewportEntities(
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    ensureProjectWorkingDir();
+
+    bool verify_flexbody = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--verify-flexbody") == 0) {
+            verify_flexbody = true;
+        }
+    }
+
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
     InitWindow(1600, 900, "motorvg Editor — Clysm Physics Studio");
     SetTargetFPS(120);
@@ -259,7 +329,16 @@ int main() {
     int32_t anim_cursor = 0;
     vg::VG_Real anim_time_sec = 0.0f;
     std::string export_status_msg;
-    buildInitialEditorScene(scene, particles, solver, rigid_bodies);
+    if (verify_flexbody) {
+        buildFlexbodyCrashScene(scene, particles, solver, rigid_bodies);
+        camera.target = {0.2f, 0.7f, 0.0f};
+        cam_yaw_rad = 0.25f;
+        cam_pitch_rad = 0.28f;
+        cam_distance_m = 8.4f;
+    } else {
+        buildInitialEditorScene(scene, particles, solver, rigid_bodies);
+    }
+    int32_t verify_frame = 0;
 
     int32_t vp_width = 960;
     int32_t vp_height = 540;
@@ -290,6 +369,8 @@ int main() {
 
     bool dock_initialized = false;
     bool solid_shading = true;
+    bool show_flexbodies = true;
+    bool show_beams_nodes = !verify_flexbody;
     vg::VG_Real launch_speed_mps = 12.0f;
     ImGuizmo::OPERATION gizmo_op = ImGuizmo::TRANSLATE;
     vg::VG_Real accumulator_sec = 0.0f;
@@ -405,14 +486,22 @@ int main() {
         };
 
         // Renderizar escena 3D dentro del RenderTexture del Viewport
+        scene.updateFlexbodies(particles);
         BeginTextureMode(viewport_rt);
         ClearBackground({24, 26, 32, 255});
         BeginMode3D(camera);
         vg::vg_drawGridAndAxes(12, 1.0f);
         vg::vg_drawRigidBodies(rigid_bodies, solid_shading);
-        vg::vg_drawSurfaceTriangles(particles, solver);
-        vg::vg_drawDistanceConstraints(particles, solver);
-        vg::vg_drawParticles(particles, solver, false);
+        if (show_flexbodies) {
+            vg::vg_drawFlexbodies(scene.m_flexbodies);
+        }
+        if (show_beams_nodes) {
+            if (!show_flexbodies || scene.m_flexbodies.empty()) {
+                vg::vg_drawSurfaceTriangles(particles, solver);
+            }
+            vg::vg_drawDistanceConstraints(particles, solver);
+            vg::vg_drawParticles(particles, solver, false);
+        }
 
         // Resaltar entidad seleccionada de forma discreta (caja wireframe ajustada en lugar de esfera gigante)
         if (const vg::VG_Entity* sel = scene.findEntity(scene.m_selected_id)) {
@@ -482,6 +571,14 @@ int main() {
                     is_playing = false;
                     has_play_snapshot = false;
                     buildCrashTestScene(scene, particles, solver, rigid_bodies);
+                    physics_steps = 0;
+                }
+                if (ImGui::MenuItem("Load Flexbody Crash Test (Car)")) {
+                    resetGrab();
+                    is_playing = false;
+                    has_play_snapshot = false;
+                    show_beams_nodes = false;
+                    buildFlexbodyCrashScene(scene, particles, solver, rigid_bodies);
                     physics_steps = 0;
                 }
                 if (ImGui::MenuItem("Reset Scene")) {
@@ -814,6 +911,27 @@ int main() {
                             }
                         }
                         ImGui::TextWrapped("Beams: %u intact / %u broken  |  Max Dent: %.1f%%", intact, broken, max_dent * 100.0f);
+                        if (ImGui::Button("Save .vgskel")) {
+                            std::filesystem::create_directories("assets");
+                            std::string slug = sel->m_name;
+                            for (char& ch : slug) {
+                                if (ch == ' ') ch = '_';
+                                else if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                            }
+                            if (slug.empty()) slug = "skeleton";
+                            const vg::VG_Skeleton exported = vg::vg_extractSkeletonFromEntity(
+                                sel->m_name,
+                                sel->m_mesh_path,
+                                particles,
+                                solver,
+                                sel->m_particle_begin,
+                                sel->m_particle_count,
+                                sel->m_dist_begin,
+                                sel->m_dist_count,
+                                sel->m_body_id
+                            );
+                            vg::vg_saveSkeletonJson("assets/" + slug + ".vgskel", exported);
+                        }
                     }
                     ImGui::TextDisabled("Restitution");
                     changed |= ImGui::SliderFloat("##Restitution", &m.m_restitution, 0.0f, 1.0f);
@@ -865,6 +983,8 @@ int main() {
                 ImGui::DragFloat("##ParticleRadius", &solver.m_particle_radius_m, 0.005f, 0.02f, 0.30f);
                 ImGui::Checkbox("Sphere Collisions", &solver.m_enable_sphere_collisions);
                 ImGui::Checkbox("Solid Flat Shading", &solid_shading);
+                ImGui::Checkbox("Show Flexbodies", &show_flexbodies);
+                ImGui::Checkbox("Show Beams / Nodes", &show_beams_nodes);
                 ImGui::Text("step(): %.3f ms", solver.m_last_step_ms);
             }
             ImGui::PopItemWidth();
@@ -919,6 +1039,31 @@ int main() {
                                 solver.buildDistanceColorGroups(particles.size());
                                 scene.m_entities.push_back(e);
                                 scene.m_selected_id = e.m_id;
+                            }
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Flexbody")) {
+                            vg::VG_ObjMesh mesh;
+                            if (vg::vg_loadObj(rel, mesh)) {
+                                vg::VG_Skeleton skel = vg::vg_generateSkeletonFromObj(
+                                    mesh, 3, 2, 2, vg::vg_materialCrashMetal(), fname, rel
+                                );
+                                const vg::VG_Index new_id = scene.addSkeleton(
+                                    particles, solver, skel, {0.0f, 1.5f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), ""
+                                );
+                                scene.m_selected_id = new_id;
+                            }
+                        }
+                    } else if (ext == ".vgskel") {
+                        ImGui::Text("[SKEL] %s", fname.c_str());
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Spawn")) {
+                            vg::VG_Skeleton skel;
+                            if (vg::vg_loadSkeletonJson(rel, skel)) {
+                                const vg::VG_Index new_id = scene.addSkeleton(
+                                    particles, solver, skel, {0.0f, 1.2f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), rel
+                                );
+                                scene.m_selected_id = new_id;
                             }
                         }
                     } else if (ext == ".json") {
@@ -1199,85 +1344,88 @@ int main() {
                         scene.m_selected_id = vg::VG_INVALID_ENTITY_ID;
                     }
 
-                    // Intentar agarrar caja rígida pickable
-                    vg::VG_Real best_t = 1e30f;
-                    vg::VG_SignedIndex best_rigid = -1;
-                    for (const vg::VG_Entity& e : scene.m_entities) {
-                        if (!e.m_descriptor.hasFlag(vg::VG_BODY_FLAG_PICKABLE) ||
-                            e.m_rigid_index < 0 ||
-                            static_cast<vg::VG_Size>(e.m_rigid_index) >= rigid_bodies.size()) {
-                            continue;
-                        }
-                        const vg::VG_Size r_idx = static_cast<vg::VG_Size>(e.m_rigid_index);
-                        if (rigid_bodies.m_inv_masses[r_idx] <= 0.0f) {
-                            continue;
-                        }
-                        const vg::VG_Quat q_inv = glm::conjugate(rigid_bodies.m_orientations[r_idx]);
-                        const vg::VG_Vec3 lo = q_inv * (ray_origin - rigid_bodies.m_positions[r_idx]);
-                        const vg::VG_Vec3 ld = q_inv * ray_dir;
-                        const vg::VG_Vec3 he = rigid_bodies.m_half_extents[r_idx];
-                        vg::VG_Real t_min = 0.0f;
-                        vg::VG_Real t_max = best_t;
-                        bool hit = true;
-                        for (int axis = 0; axis < 3; ++axis) {
-                            if (std::abs(ld[axis]) < 1e-6f) {
-                                if (lo[axis] < -he[axis] || lo[axis] > he[axis]) { hit = false; break; }
-                            } else {
-                                const vg::VG_Real inv_d = 1.0f / ld[axis];
-                                vg::VG_Real t1 = (-he[axis] - lo[axis]) * inv_d;
-                                vg::VG_Real t2 = ( he[axis] - lo[axis]) * inv_d;
-                                if (t1 > t2) std::swap(t1, t2);
-                                t_min = std::max(t_min, t1);
-                                t_max = std::min(t_max, t2);
-                                if (t_min > t_max) { hit = false; break; }
+                    // Solo agarrar/arrastrar cuerpos o vértices durante [PLAY]; en [EDIT] el clic selecciona y usa el Gizmo
+                    if (is_playing) {
+                        // Intentar agarrar caja rígida pickable
+                        vg::VG_Real best_t = 1e30f;
+                        vg::VG_SignedIndex best_rigid = -1;
+                        for (const vg::VG_Entity& e : scene.m_entities) {
+                            if (!e.m_descriptor.hasFlag(vg::VG_BODY_FLAG_PICKABLE) ||
+                                e.m_rigid_index < 0 ||
+                                static_cast<vg::VG_Size>(e.m_rigid_index) >= rigid_bodies.size()) {
+                                continue;
+                            }
+                            const vg::VG_Size r_idx = static_cast<vg::VG_Size>(e.m_rigid_index);
+                            if (rigid_bodies.m_inv_masses[r_idx] <= 0.0f) {
+                                continue;
+                            }
+                            const vg::VG_Quat q_inv = glm::conjugate(rigid_bodies.m_orientations[r_idx]);
+                            const vg::VG_Vec3 lo = q_inv * (ray_origin - rigid_bodies.m_positions[r_idx]);
+                            const vg::VG_Vec3 ld = q_inv * ray_dir;
+                            const vg::VG_Vec3 he = rigid_bodies.m_half_extents[r_idx];
+                            vg::VG_Real t_min = 0.0f;
+                            vg::VG_Real t_max = best_t;
+                            bool hit = true;
+                            for (int axis = 0; axis < 3; ++axis) {
+                                if (std::abs(ld[axis]) < 1e-6f) {
+                                    if (lo[axis] < -he[axis] || lo[axis] > he[axis]) { hit = false; break; }
+                                } else {
+                                    const vg::VG_Real inv_d = 1.0f / ld[axis];
+                                    vg::VG_Real t1 = (-he[axis] - lo[axis]) * inv_d;
+                                    vg::VG_Real t2 = ( he[axis] - lo[axis]) * inv_d;
+                                    if (t1 > t2) std::swap(t1, t2);
+                                    t_min = std::max(t_min, t1);
+                                    t_max = std::min(t_max, t2);
+                                    if (t_min > t_max) { hit = false; break; }
+                                }
+                            }
+                            if (hit && t_min < best_t) {
+                                best_t = t_min;
+                                best_rigid = e.m_rigid_index;
+                                scene.m_selected_id = e.m_id;
                             }
                         }
-                        if (hit && t_min < best_t) {
-                            best_t = t_min;
-                            best_rigid = e.m_rigid_index;
-                            scene.m_selected_id = e.m_id;
-                        }
-                    }
 
-                    if (best_rigid >= 0) {
-                        const vg::VG_Size idx = static_cast<vg::VG_Size>(best_rigid);
-                        const vg::VG_Vec3 hit_pt = ray_origin + ray_dir * best_t;
-                        rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(idx));
-                        grabbed_rigid_idx = best_rigid;
-                        grabbed_rigid_inv_mass = rigid_bodies.m_inv_masses[idx];
-                        grabbed_rigid_inv_inertia = rigid_bodies.m_inv_inertias[idx];
-                        grabbed_rigid_depth_m = best_t;
-                        grabbed_rigid_offset = rigid_bodies.m_positions[idx] - hit_pt;
-                        grabbed_rigid_prev_pos = rigid_bodies.m_positions[idx];
-                        grabbed_rigid_vel = vg::VG_Vec3(0.0f);
-                        rigid_bodies.m_inv_masses[idx] = 0.0f;
-                        rigid_bodies.m_inv_inertias[idx] = vg::VG_Vec3(0.0f);
-                        rigid_bodies.m_linear_velocities[idx] = vg::VG_Vec3(0.0f);
-                        rigid_bodies.m_angular_velocities[idx] = vg::VG_Vec3(0.0f);
-                    } else {
-                        // Intentar agarrar vértice/partícula de soft-body
-                        vg::VG_Real best_dist = 0.28f;
-                        vg::VG_SignedIndex best_p = -1;
-                        vg::VG_Real best_depth = 0.0f;
-                        for (vg::VG_Size i = 0; i < particles.size(); ++i) {
-                            if (particles.m_inv_masses[i] <= 0.0f) continue;
-                            const vg::VG_Vec3 to_p = particles.m_positions[i] - ray_origin;
-                            const vg::VG_Real t = glm::dot(to_p, ray_dir);
-                            if (t < 0.0f) continue;
-                            const vg::VG_Real d = glm::length(particles.m_positions[i] - (ray_origin + ray_dir * t));
-                            if (d < best_dist) {
-                                best_dist = d;
-                                best_p = static_cast<vg::VG_SignedIndex>(i);
-                                best_depth = t;
+                        if (best_rigid >= 0) {
+                            const vg::VG_Size idx = static_cast<vg::VG_Size>(best_rigid);
+                            const vg::VG_Vec3 hit_pt = ray_origin + ray_dir * best_t;
+                            rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(idx));
+                            grabbed_rigid_idx = best_rigid;
+                            grabbed_rigid_inv_mass = rigid_bodies.m_inv_masses[idx];
+                            grabbed_rigid_inv_inertia = rigid_bodies.m_inv_inertias[idx];
+                            grabbed_rigid_depth_m = best_t;
+                            grabbed_rigid_offset = rigid_bodies.m_positions[idx] - hit_pt;
+                            grabbed_rigid_prev_pos = rigid_bodies.m_positions[idx];
+                            grabbed_rigid_vel = vg::VG_Vec3(0.0f);
+                            rigid_bodies.m_inv_masses[idx] = 0.0f;
+                            rigid_bodies.m_inv_inertias[idx] = vg::VG_Vec3(0.0f);
+                            rigid_bodies.m_linear_velocities[idx] = vg::VG_Vec3(0.0f);
+                            rigid_bodies.m_angular_velocities[idx] = vg::VG_Vec3(0.0f);
+                        } else {
+                            // Intentar agarrar vértice/partícula de soft-body
+                            vg::VG_Real best_dist = 0.28f;
+                            vg::VG_SignedIndex best_p = -1;
+                            vg::VG_Real best_depth = 0.0f;
+                            for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+                                if (particles.m_inv_masses[i] <= 0.0f) continue;
+                                const vg::VG_Vec3 to_p = particles.m_positions[i] - ray_origin;
+                                const vg::VG_Real t = glm::dot(to_p, ray_dir);
+                                if (t < 0.0f) continue;
+                                const vg::VG_Real d = glm::length(particles.m_positions[i] - (ray_origin + ray_dir * t));
+                                if (d < best_dist) {
+                                    best_dist = d;
+                                    best_p = static_cast<vg::VG_SignedIndex>(i);
+                                    best_depth = t;
+                                }
                             }
-                        }
-                        if (best_p >= 0) {
-                            const vg::VG_Size p_idx = static_cast<vg::VG_Size>(best_p);
-                            grabbed_part_idx = best_p;
-                            grabbed_part_inv_mass = particles.m_inv_masses[p_idx];
-                            grabbed_part_depth_m = best_depth;
-                            grabbed_part_prev_pos = particles.m_positions[p_idx];
-                            particles.m_inv_masses[p_idx] = 0.0f;
+                            if (best_p >= 0) {
+                                const vg::VG_Size p_idx = static_cast<vg::VG_Size>(best_p);
+                                grabbed_part_idx = best_p;
+                                grabbed_part_inv_mass = particles.m_inv_masses[p_idx];
+                                grabbed_part_depth_m = best_depth;
+                                grabbed_part_prev_pos = particles.m_positions[p_idx];
+                                particles.m_inv_masses[p_idx] = 0.0f;
+                            }
                         }
                     }
                 }
@@ -1370,6 +1518,54 @@ int main() {
         }
         capture_recorder.updateAndCaptureFrame(frame_dt_sec);
         EndDrawing();
+
+        if (verify_flexbody) {
+            ++verify_frame;
+            if (verify_frame == 3) {
+                std::filesystem::create_directories("captures");
+                rlDrawRenderBatchActive();
+                Image img = LoadImageFromScreen();
+                ExportImage(img, "captures/verify_flexbody_start.png");
+                UnloadImage(img);
+
+                const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
+                for (int step_i = 0; step_i < 35; ++step_i) {
+                    for (vg::VG_Index s = 0; s < substeps; ++s) {
+                        solver.step(particles, sub_dt, 1);
+                        vg::vg_stepRigidBodies(rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1);
+                        vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
+                    }
+                    ++physics_steps;
+                }
+            } else if (verify_frame == 6) {
+                std::filesystem::create_directories("captures");
+                rlDrawRenderBatchActive();
+                Image img = LoadImageFromScreen();
+                ExportImage(img, "captures/verify_flexbody_impact.png");
+                UnloadImage(img);
+
+                vg::VG_Size total_verts = 0;
+                vg::VG_Size total_tris = 0;
+                for (const vg::VG_FlexbodyMesh& fb : scene.m_flexbodies) {
+                    total_verts += fb.m_deformed_vertices.size();
+                    total_tris += fb.m_indices.size() / 3;
+                }
+                vg::VG_Index broken_beams = 0;
+                vg::VG_Real max_dent = 0.0f;
+                for (const vg::VG_DistanceConstraint& dc : solver.m_distance_constraints) {
+                    if (dc.m_broken != 0) {
+                        ++broken_beams;
+                    } else if (dc.m_initial_rest_length_m > 1e-6f) {
+                        const vg::VG_Real d = std::abs(dc.m_rest_length_m - dc.m_initial_rest_length_m) / dc.m_initial_rest_length_m;
+                        max_dent = std::max(max_dent, d);
+                    }
+                }
+                std::printf("flexbodies=%zu verts=%zu tris=%zu broken_beams=%u max_dent=%.1f%%\n",
+                    scene.m_flexbodies.size(), total_verts, total_tris, broken_beams, max_dent * 100.0f);
+                std::fflush(stdout);
+                break;
+            }
+        }
     }
 
     UnloadRenderTexture(viewport_rt);

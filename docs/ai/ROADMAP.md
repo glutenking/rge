@@ -64,8 +64,8 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/beam-plasticity-break`: deformación plástica permanente (*yield*) y fractura/rotura (*break*) en `VG_DistanceConstraint`, preset `vg_materialCrashMetal()`, constructor `addBeamFrame()`, mapa de calor de abolladuras y escena *Crash Test* en `vg_editor`.
 
 ## Hito 12: Esqueletos y Assets (Flexbodies)
-- [ ] `feat/skeleton-format`: formato `.vgskel` (JSON estilo JBeam ligero) con nodos, vigas por grupos y triángulos de colisión.
-- [ ] `feat/flexbody-skinning`: importar assets `.obj`/`.gltf` como malla visual vinculada a un esqueleto Node-Beam (*cage skinning*).
+- [x] `feat/skeleton-format`: formato `.vgskel` (JSON estilo JBeam ligero) con nodos, vigas por grupos y triángulos de colisión.
+- [x] `feat/flexbody-skinning`: importar assets `.obj`/`.gltf` como malla visual vinculada a un esqueleto Node-Beam (*cage skinning*).
 - [ ] `feat/skeleton-editor`: herramienta visual en `vg_editor` para crear, conectar, editar y borrar nodos/vigas en el viewport.
 
 ## Hito 13: Colisiones e Interacciones BeamNG

@@ -1,12 +1,16 @@
 #include "vg/vg_entity.hpp"
+#include "vg/vg_flexbody.hpp"
+#include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
+#include "vg/vg_skeleton.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 
 namespace {
 
@@ -254,6 +258,127 @@ void testCrashFrameImpact() {
     check(ok, "crash_frame_impact", "(NaN, wall tunneling, or no permanent dent)");
 }
 
+vg::VG_ObjMesh makeUnitCubeObj() {
+    vg::VG_ObjMesh mesh;
+    mesh.m_vertices = {
+        {-0.5f, -0.5f, -0.5f}, { 0.5f, -0.5f, -0.5f},
+        { 0.5f,  0.5f, -0.5f}, {-0.5f,  0.5f, -0.5f},
+        {-0.5f, -0.5f,  0.5f}, { 0.5f, -0.5f,  0.5f},
+        { 0.5f,  0.5f,  0.5f}, {-0.5f,  0.5f,  0.5f}
+    };
+    mesh.m_indices = {
+        0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2,
+        0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5
+    };
+    return mesh;
+}
+
+void testSkeletonSaveLoadRoundtrip() {
+    const vg::VG_ObjMesh cube = makeUnitCubeObj();
+    const vg::VG_Skeleton src = vg::vg_generateSkeletonFromObj(
+        cube, 2, 2, 2, vg::vg_materialCrashMetal(), "UnitSkel", "assets/cube.obj"
+    );
+
+    const std::string tmp_path = "assets/_tmp_unit_test.vgskel";
+    std::filesystem::create_directories("assets");
+    const bool saved = vg::vg_saveSkeletonJson(tmp_path, src);
+
+    vg::VG_Skeleton loaded;
+    const bool read_ok = saved && vg::vg_loadSkeletonJson(tmp_path, loaded);
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+
+    bool ok = read_ok &&
+        loaded.m_name == "UnitSkel" &&
+        loaded.m_visual_mesh_path == "assets/cube.obj" &&
+        loaded.m_nodes.size() == src.m_nodes.size() &&
+        loaded.m_beams.size() == src.m_beams.size() &&
+        loaded.m_triangles.size() == src.m_triangles.size();
+    if (ok && !loaded.m_beams.empty()) {
+        ok = std::abs(loaded.m_beams[0].m_yield_strain - src.m_beams[0].m_yield_strain) < 1e-4f &&
+             std::abs(loaded.m_beams[0].m_break_strain - src.m_beams[0].m_break_strain) < 1e-4f;
+    }
+    check(ok, "skeleton_save_load_roundtrip", "(mismatch after JSON roundtrip)");
+}
+
+void testFlexbodyRigidTransformExact() {
+    const vg::VG_ObjMesh cube = makeUnitCubeObj();
+    const vg::VG_Skeleton skel = vg::vg_generateSkeletonFromObj(
+        cube, 2, 2, 2, vg::vg_materialCrashMetal(), "RigTest"
+    );
+
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    vg::VG_XpbdSolver solver;
+    solver.initBroadphase(32);
+    scene.addSkeleton(particles, solver, skel, vg::VG_Vec3(0.0f));
+
+    vg::VG_FlexbodyMesh fb;
+    fb.bindToNodes(cube, vg::VG_Vec3(0.0f), 1.0f, particles, 0, static_cast<vg::VG_Index>(particles.size()));
+
+    const vg::VG_Vec3 tr{1.5f, 2.0f, -0.5f};
+    const vg::VG_Quat rot = glm::angleAxis(glm::radians(90.0f), vg::VG_Vec3(0.0f, 1.0f, 0.0f));
+    for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+        particles.m_positions[i] = rot * particles.m_positions[i] + tr;
+    }
+
+    fb.updateDeformedVertices(particles);
+
+    vg::VG_Real max_err = 0.0f;
+    for (vg::VG_Size i = 0; i < fb.m_rest_vertices.size(); ++i) {
+        const vg::VG_Vec3 expected = rot * fb.m_rest_vertices[i] + tr;
+        max_err = std::max(max_err, glm::length(fb.m_deformed_vertices[i] - expected));
+    }
+    check(max_err < 1e-4f, "flexbody_rigid_transform_exact", "(affine skinning drift on rigid transform)");
+}
+
+void testFlexbodyFollowsPlasticDent() {
+    vg::VG_Skeleton skel;
+    vg::VG_ObjMesh visual_mesh;
+    if (!vg::vg_loadSkeletonJson("assets/crash_car.vgskel", skel) ||
+        !vg::vg_loadObj("assets/sedan_body.obj", visual_mesh)) {
+        visual_mesh = makeUnitCubeObj();
+        skel = vg::vg_generateSkeletonFromObj(visual_mesh, 3, 2, 2, vg::vg_materialCrashMetal(), "Fallback");
+    }
+
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    vg::VG_XpbdSolver solver;
+    solver.initBroadphase(64);
+    const vg::VG_Index ent_id = scene.addSkeleton(particles, solver, skel, vg::VG_Vec3(0.0f));
+    const vg::VG_Entity* ent = scene.findEntity(ent_id);
+
+    vg::VG_FlexbodyMesh fb;
+    fb.bindToNodes(visual_mesh, vg::VG_Vec3(0.0f), 1.0f, particles, ent->m_particle_begin, ent->m_particle_count);
+
+    vg::VG_Real rest_max_x = -1e30f;
+    for (const vg::VG_Vec3& v : fb.m_rest_vertices) {
+        rest_max_x = std::max(rest_max_x, v.x);
+    }
+
+    // Comprimir los nodos delanteros un 30% en X
+    for (vg::VG_Index i = 0; i < ent->m_particle_count; ++i) {
+        vg::VG_Vec3& p = particles.m_positions[ent->m_particle_begin + i];
+        if (p.x > 0.0f) {
+            p.x *= 0.70f;
+        }
+    }
+    fb.updateDeformedVertices(particles);
+
+    bool no_nan = true;
+    vg::VG_Real def_max_x = -1e30f;
+    for (const vg::VG_Vec3& v : fb.m_deformed_vertices) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+            no_nan = false;
+        }
+        def_max_x = std::max(def_max_x, v.x);
+    }
+
+    const bool ok = no_nan && ((rest_max_x - def_max_x) > 0.15f);
+    check(ok, "flexbody_follows_plastic_dent", "(visual mesh did not compress with front nodes)");
+}
+
 } // namespace
 
 int main() {
@@ -266,9 +391,12 @@ int main() {
     testBeamPlasticityPermanentDent();
     testBeamFractureOnOverload();
     testCrashFrameImpact();
+    testSkeletonSaveLoadRoundtrip();
+    testFlexbodyRigidTransformExact();
+    testFlexbodyFollowsPlasticDent();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (8/8)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (11/11)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

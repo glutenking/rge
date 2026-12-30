@@ -843,6 +843,7 @@ inline void vg_solveRigidParticleCollisions(
             VG_Vec3 local_n(0.0f, 1.0f, 0.0f);
             VG_Real penetration = 0.0f;
             VG_Vec3 local_contact = clamped;
+            bool born_inside = false;
 
             if (dist_sq > 1e-10f) {
                 if (dist_sq >= particle_radius_m * particle_radius_m) {
@@ -852,22 +853,50 @@ inline void vg_solveRigidParticleCollisions(
                 local_n = diff_local / dist;
                 penetration = particle_radius_m - dist;
             } else {
-                // La partícula está dentro de la OBB: expulsar por la cara más cercana
-                const VG_Real dx = he.x - std::abs(local_p.x);
-                const VG_Real dy = he.y - std::abs(local_p.y);
-                const VG_Real dz = he.z - std::abs(local_p.z);
-                if (dx <= dy && dx <= dz) {
-                    local_n = VG_Vec3(local_p.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f);
-                    local_contact.x = local_n.x * he.x;
-                    penetration = dx + particle_radius_m;
-                } else if (dy <= dz) {
-                    local_n = VG_Vec3(0.0f, local_p.y >= 0.0f ? 1.0f : -1.0f, 0.0f);
-                    local_contact.y = local_n.y * he.y;
-                    penetration = dy + particle_radius_m;
+                // La partícula está dentro de la OBB: comprobar desde qué cara entró usando prev_positions
+                const VG_Vec3 prev_local = q_inv * (particles.m_prev_positions[p_idx] - b_pos);
+                const VG_Vec3 prev_clamped = glm::clamp(prev_local, -he, he);
+                const VG_Vec3 prev_diff = prev_local - prev_clamped;
+                const VG_Real prev_dist_sq = glm::dot(prev_diff, prev_diff);
+
+                if (prev_dist_sq > 1e-10f) {
+                    // Entró desde fuera: expulsar por la cara de entrada para evitar enganche en la cara trasera
+                    const VG_Vec3 entry_dir = prev_diff / std::sqrt(prev_dist_sq);
+                    const VG_Real ax = std::abs(entry_dir.x);
+                    const VG_Real ay = std::abs(entry_dir.y);
+                    const VG_Real az = std::abs(entry_dir.z);
+                    if (ax >= ay && ax >= az) {
+                        local_n = VG_Vec3(entry_dir.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f);
+                        local_contact.x = local_n.x * he.x;
+                        penetration = (he.x - local_n.x * local_p.x) + particle_radius_m;
+                    } else if (ay >= az) {
+                        local_n = VG_Vec3(0.0f, entry_dir.y >= 0.0f ? 1.0f : -1.0f, 0.0f);
+                        local_contact.y = local_n.y * he.y;
+                        penetration = (he.y - local_n.y * local_p.y) + particle_radius_m;
+                    } else {
+                        local_n = VG_Vec3(0.0f, 0.0f, entry_dir.z >= 0.0f ? 1.0f : -1.0f);
+                        local_contact.z = local_n.z * he.z;
+                        penetration = (he.z - local_n.z * local_p.z) + particle_radius_m;
+                    }
                 } else {
-                    local_n = VG_Vec3(0.0f, 0.0f, local_p.z >= 0.0f ? 1.0f : -1.0f);
-                    local_contact.z = local_n.z * he.z;
-                    penetration = dz + particle_radius_m;
+                    // Nació o fue arrastrada dentro del muro en [EDIT]: expulsar por la cara más cercana con split-impulse
+                    born_inside = true;
+                    const VG_Real dx = he.x - std::abs(local_p.x);
+                    const VG_Real dy = he.y - std::abs(local_p.y);
+                    const VG_Real dz = he.z - std::abs(local_p.z);
+                    if (dx <= dy && dx <= dz) {
+                        local_n = VG_Vec3(local_p.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f);
+                        local_contact.x = local_n.x * he.x;
+                        penetration = dx + particle_radius_m;
+                    } else if (dy <= dz) {
+                        local_n = VG_Vec3(0.0f, local_p.y >= 0.0f ? 1.0f : -1.0f, 0.0f);
+                        local_contact.y = local_n.y * he.y;
+                        penetration = dy + particle_radius_m;
+                    } else {
+                        local_n = VG_Vec3(0.0f, 0.0f, local_p.z >= 0.0f ? 1.0f : -1.0f);
+                        local_contact.z = local_n.z * he.z;
+                        penetration = dz + particle_radius_m;
+                    }
                 }
             }
 
@@ -891,13 +920,23 @@ inline void vg_solveRigidParticleCollisions(
             const VG_Real eff_relax = (w_p <= 0.0f || w_b <= 0.0f) ? 1.0f : relaxation;
             const VG_Real lambda = (penetration * eff_relax) / w_sum;
             if (w_p > 0.0f) {
-                particles.m_positions[p_idx] += (w_p * lambda) * world_n;
+                const VG_Vec3 dp_p = (w_p * lambda) * world_n;
+                particles.m_positions[p_idx] += dp_p;
+                if (born_inside) {
+                    // Evitar inyectar velocidades explosivas cuando un vértice fue colocado dentro del muro
+                    particles.m_prev_positions[p_idx] += dp_p;
+                }
                 // Amortiguar componente de velocidad hacia el interior y frenar levemente la tangencial (roce metal-muro)
                 const VG_Real vn = glm::dot(particles.m_velocities[p_idx], world_n);
                 if (vn < 0.0f) {
                     const VG_Vec3 v_normal = vn * world_n;
                     const VG_Vec3 v_tang = particles.m_velocities[p_idx] - v_normal;
-                    particles.m_velocities[p_idx] = v_tang * 0.85f - 0.15f * v_normal;
+                    if (w_b <= 0.0f) {
+                        // Impacto inelástico contra muro/obstáculo estático para absorber energía en abolladuras
+                        particles.m_velocities[p_idx] = v_tang * 0.75f;
+                    } else {
+                        particles.m_velocities[p_idx] = v_tang * 0.85f - 0.15f * v_normal;
+                    }
                 }
             }
             if (active_b) {
