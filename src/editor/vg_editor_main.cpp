@@ -151,6 +151,46 @@ void buildFlexbodyCrashScene(
     scene.m_selected_id = car_id;
 }
 
+void buildCarVsCarCrashScene(
+    vg::VG_Scene& scene,
+    vg::VG_ParticleSystem& particles,
+    vg::VG_XpbdSolver& solver,
+    vg::VG_RigidBodySystem& rigid_bodies
+) {
+    const std::string skel_path = resolveAssetPath("assets/crash_car.vgskel");
+    vg::VG_Skeleton car_skel;
+    if (!vg::vg_loadSkeletonJson(skel_path, car_skel)) {
+        buildCrashTestScene(scene, particles, solver, rigid_bodies);
+        return;
+    }
+
+    scene.clear(particles, solver, rigid_bodies);
+    vg::VG_Skeleton skel_a = car_skel;
+    skel_a.m_name = "Crash Car A";
+    vg::VG_Skeleton skel_b = car_skel;
+    skel_b.m_name = "Crash Car B";
+
+    const vg::VG_Index id_a = scene.addSkeleton(
+        particles,
+        solver,
+        skel_a,
+        {-2.50f, 0.12f, -0.22f},
+        1.0f,
+        {20.0f, 0.0f, 0.0f},
+        skel_path
+    );
+    scene.addSkeleton(
+        particles,
+        solver,
+        skel_b,
+        {1.20f, 0.12f, 0.22f},
+        1.0f,
+        {-3.0f, 0.0f, 0.0f},
+        skel_path
+    );
+    scene.m_selected_id = id_a;
+}
+
 void setupDefaultDockLayout(ImGuiID dockspace_id) {
     ImGui::DockBuilderRemoveNode(dockspace_id);
     ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
@@ -289,9 +329,12 @@ int main(int argc, char** argv) {
     ensureProjectWorkingDir();
 
     bool verify_flexbody = false;
+    bool verify_car_vs_car = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--verify-flexbody") == 0) {
             verify_flexbody = true;
+        } else if (std::strcmp(argv[i], "--verify-car-vs-car") == 0) {
+            verify_car_vs_car = true;
         }
     }
 
@@ -335,6 +378,12 @@ int main(int argc, char** argv) {
         cam_yaw_rad = 0.25f;
         cam_pitch_rad = 0.28f;
         cam_distance_m = 8.4f;
+    } else if (verify_car_vs_car) {
+        buildCarVsCarCrashScene(scene, particles, solver, rigid_bodies);
+        camera.target = {0.0f, 0.7f, 0.0f};
+        cam_yaw_rad = 0.28f;
+        cam_pitch_rad = 0.30f;
+        cam_distance_m = 9.5f;
     } else {
         buildInitialEditorScene(scene, particles, solver, rigid_bodies);
     }
@@ -370,7 +419,7 @@ int main(int argc, char** argv) {
     bool dock_initialized = false;
     bool solid_shading = true;
     bool show_flexbodies = true;
-    bool show_beams_nodes = !verify_flexbody;
+    bool show_beams_nodes = !(verify_flexbody || verify_car_vs_car);
     bool skeleton_edit_mode = false;
     int32_t skel_tool = 0; // 0=Select/Move, 1=Add Node, 2=Connect, 3=Delete Beam
     vg::VG_SignedIndex selected_node_idx = -1;
@@ -388,6 +437,22 @@ int main(int argc, char** argv) {
     vg::VG_Real grabbed_part_inv_mass = 0.0f;
     vg::VG_Real grabbed_part_depth_m = 0.0f;
     vg::VG_Vec3 grabbed_part_prev_pos{0.0f};
+    vg::VG_Vec3 grab_target_pos{0.0f};
+    vg::VG_Real node_grab_stiffness = 0.35f;
+    struct PinnedNode {
+        vg::VG_Index m_idx = 0;
+        vg::VG_Real m_orig_inv_mass = 1.0f;
+    };
+    std::vector<PinnedNode> pinned_nodes;
+
+    auto unpinAllNodes = [&]() {
+        for (const PinnedNode& pn : pinned_nodes) {
+            if (pn.m_idx < particles.size()) {
+                particles.m_inv_masses[pn.m_idx] = pn.m_orig_inv_mass;
+            }
+        }
+        pinned_nodes.clear();
+    };
 
     vg::VG_SignedIndex grabbed_rigid_idx = -1;
     vg::VG_Real grabbed_rigid_inv_mass = 0.0f;
@@ -407,6 +472,7 @@ int main(int argc, char** argv) {
             return;
         }
         resetGrab();
+        pinned_nodes.clear();
         scene = snap_scene;
         particles = snap_particles;
         rigid_bodies = snap_rigids;
@@ -575,7 +641,17 @@ int main(int argc, char** argv) {
         }
         if (grabbed_part_idx >= 0 && static_cast<vg::VG_Size>(grabbed_part_idx) < particles.size()) {
             const Vector3 gp = vg::vg_toRaylib(particles.m_positions[static_cast<vg::VG_Size>(grabbed_part_idx)]);
+            const Vector3 tp = vg::vg_toRaylib(grab_target_pos);
+            DrawLine3D(gp, tp, ORANGE);
+            DrawSphere(tp, solver.m_particle_radius_m * 0.7f, YELLOW);
             DrawSphereWires(gp, solver.m_particle_radius_m * 1.5f, 8, 8, ORANGE);
+        }
+        for (const PinnedNode& pn : pinned_nodes) {
+            if (pn.m_idx < particles.size()) {
+                const Vector3 pp = vg::vg_toRaylib(particles.m_positions[pn.m_idx]);
+                const float s = solver.m_particle_radius_m * 1.7f;
+                DrawCube(pp, s, s, s, Color{240, 60, 220, 255});
+            }
         }
         EndMode3D();
         EndTextureMode();
@@ -608,10 +684,20 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::MenuItem("Load Flexbody Crash Test (Car)")) {
                     resetGrab();
+                    pinned_nodes.clear();
                     is_playing = false;
                     has_play_snapshot = false;
                     show_beams_nodes = false;
                     buildFlexbodyCrashScene(scene, particles, solver, rigid_bodies);
+                    physics_steps = 0;
+                }
+                if (ImGui::MenuItem("Load Car vs Car Crash (BeamNG)")) {
+                    resetGrab();
+                    pinned_nodes.clear();
+                    is_playing = false;
+                    has_play_snapshot = false;
+                    show_beams_nodes = false;
+                    buildCarVsCarCrashScene(scene, particles, solver, rigid_bodies);
                     physics_steps = 0;
                 }
                 if (ImGui::MenuItem("Reset Scene")) {
@@ -1091,6 +1177,15 @@ int main(int argc, char** argv) {
                 ImGui::Checkbox("Solid Flat Shading", &solid_shading);
                 ImGui::Checkbox("Show Flexbodies", &show_flexbodies);
                 ImGui::Checkbox("Show Beams / Nodes", &show_beams_nodes);
+                ImGui::TextDisabled("Node Grab Strength (Play, [P] pin)");
+                ImGui::SliderFloat("##NodeGrabStr", &node_grab_stiffness, 0.05f, 1.0f, "%.2f");
+                if (!pinned_nodes.empty()) {
+                    char unpin_label[64];
+                    std::snprintf(unpin_label, sizeof(unpin_label), "Unpin All (%zu)", pinned_nodes.size());
+                    if (ImGui::Button(unpin_label)) {
+                        unpinAllNodes();
+                    }
+                }
                 ImGui::Text("step(): %.3f ms", solver.m_last_step_ms);
             }
             ImGui::PopItemWidth();
@@ -1666,7 +1761,7 @@ int main(int argc, char** argv) {
                                 grabbed_part_inv_mass = particles.m_inv_masses[p_idx];
                                 grabbed_part_depth_m = best_depth;
                                 grabbed_part_prev_pos = particles.m_positions[p_idx];
-                                particles.m_inv_masses[p_idx] = 0.0f;
+                                grab_target_pos = particles.m_positions[p_idx];
                             }
                         }
                     }
@@ -1707,24 +1802,28 @@ int main(int argc, char** argv) {
                     grabbed_rigid_idx = -1;
                 }
 
-                // 3. Arrastrar partícula/vértice soft-body
+                // 3. Node Grabber estilo BeamNG (muelle amortiguado + [P] o clic central para anclar)
                 if (grabbed_part_idx >= 0 && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
                     const vg::VG_Size idx = static_cast<vg::VG_Size>(grabbed_part_idx);
-                    vg::VG_Vec3 target_pos = ray_origin + ray_dir * grabbed_part_depth_m;
-                    if (target_pos.y < solver.m_ground_y_m + solver.m_particle_radius_m) {
-                        target_pos.y = solver.m_ground_y_m + solver.m_particle_radius_m;
+                    grab_target_pos = ray_origin + ray_dir * grabbed_part_depth_m;
+                    if (grab_target_pos.y < solver.m_ground_y_m + solver.m_particle_radius_m) {
+                        grab_target_pos.y = solver.m_ground_y_m + solver.m_particle_radius_m;
                     }
-                    grabbed_part_prev_pos = particles.m_positions[idx];
-                    particles.m_positions[idx] = target_pos;
-                    particles.m_prev_positions[idx] = target_pos;
+                    const vg::VG_Vec3 pull = grab_target_pos - particles.m_positions[idx];
+                    particles.m_velocities[idx] = particles.m_velocities[idx] * 0.85f + pull * (node_grab_stiffness * 35.0f);
+                    const vg::VG_Real spd = glm::length(particles.m_velocities[idx]);
+                    if (spd > 28.0f) {
+                        particles.m_velocities[idx] *= (28.0f / spd);
+                    }
+                    if (!io.WantTextInput && (IsKeyPressed(KEY_P) || IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE))) {
+                        pinned_nodes.push_back(PinnedNode{static_cast<vg::VG_Index>(idx), grabbed_part_inv_mass});
+                        particles.m_inv_masses[idx] = 0.0f;
+                        particles.m_velocities[idx] = vg::VG_Vec3(0.0f);
+                        grabbed_part_idx = -1;
+                    }
                 }
 
                 if (grabbed_part_idx >= 0 && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
-                    const vg::VG_Size idx = static_cast<vg::VG_Size>(grabbed_part_idx);
-                    particles.m_inv_masses[idx] = grabbed_part_inv_mass;
-                    if (frame_dt_sec > 1e-5f) {
-                        particles.m_velocities[idx] = (particles.m_positions[idx] - grabbed_part_prev_pos) / frame_dt_sec;
-                    }
                     grabbed_part_idx = -1;
                 }
 
@@ -1804,6 +1903,65 @@ int main(int argc, char** argv) {
                 }
                 std::printf("flexbodies=%zu verts=%zu tris=%zu broken_beams=%u max_dent=%.1f%%\n",
                     scene.m_flexbodies.size(), total_verts, total_tris, broken_beams, max_dent * 100.0f);
+                std::fflush(stdout);
+                break;
+            }
+        } else if (verify_car_vs_car) {
+            ++verify_frame;
+            if (verify_frame == 3) {
+                // Reproducir session_016: arrastrar Car A de un lado a otro atravesando Car B en [PLAY]
+                const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
+                for (int step_i = 0; step_i < 60; ++step_i) {
+                    if (!scene.m_entities.empty()) {
+                        const vg::VG_Entity& ea = scene.m_entities[0];
+                        const vg::VG_Real dx = (step_i < 20) ? 0.28f : ((step_i < 40) ? -0.32f : 0.24f);
+                        for (vg::VG_Index i = 0; i < ea.m_particle_count; ++i) {
+                            const vg::VG_Size pi = ea.m_particle_begin + i;
+                            particles.m_positions[pi].x += dx;
+                            particles.m_prev_positions[pi].x += dx;
+                            particles.m_velocities[pi] = vg::VG_Vec3(0.0f);
+                        }
+                    }
+                    for (vg::VG_Index s = 0; s < substeps; ++s) {
+                        solver.step(particles, sub_dt, 1);
+                        vg::vg_stepRigidBodies(rigid_bodies, solver.m_gravity, solver.m_ground_y_m, sub_dt, 1);
+                        vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
+                    }
+                    ++physics_steps;
+                }
+            } else if (verify_frame == 6) {
+                std::filesystem::create_directories("captures");
+                rlDrawRenderBatchActive();
+                Image img = LoadImageFromScreen();
+                ExportImage(img, "captures/verify_car_vs_car.png");
+                UnloadImage(img);
+
+                vg::VG_Real max_visible_tri_edge = 0.0f;
+                vg::VG_Size torn_tris = 0;
+                for (const vg::VG_FlexbodyMesh& fb : scene.m_flexbodies) {
+                    for (vg::VG_Size i = 0; i + 2 < fb.m_indices.size(); i += 3) {
+                        if (fb.isTriangleTorn(i)) {
+                            ++torn_tris;
+                            continue;
+                        }
+                        const vg::VG_Vec3& p0 = fb.m_deformed_vertices[fb.m_indices[i]];
+                        const vg::VG_Vec3& p1 = fb.m_deformed_vertices[fb.m_indices[i + 1]];
+                        const vg::VG_Vec3& p2 = fb.m_deformed_vertices[fb.m_indices[i + 2]];
+                        max_visible_tri_edge = std::max(max_visible_tri_edge, glm::length(p1 - p0));
+                        max_visible_tri_edge = std::max(max_visible_tri_edge, glm::length(p2 - p1));
+                        max_visible_tri_edge = std::max(max_visible_tri_edge, glm::length(p0 - p2));
+                    }
+                }
+                vg::VG_Index broken_beams = 0;
+                vg::VG_Real max_dent = 0.0f;
+                for (const vg::VG_DistanceConstraint& dc : solver.m_distance_constraints) {
+                    if (dc.m_broken != 0) ++broken_beams;
+                    else if (dc.m_initial_rest_length_m > 1e-6f) {
+                        max_dent = std::max(max_dent, std::abs(dc.m_rest_length_m - dc.m_initial_rest_length_m) / dc.m_initial_rest_length_m);
+                    }
+                }
+                std::printf("max_visible_tri_edge=%.3f torn_tris=%zu broken_beams=%u max_dent=%.1f%%\n",
+                    max_visible_tri_edge, torn_tris, broken_beams, max_dent * 100.0f);
                 std::fflush(stdout);
                 break;
             }

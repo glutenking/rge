@@ -85,7 +85,7 @@ inline void vg_drawFlexbodies(
             const VG_Index i0 = idx[i];
             const VG_Index i1 = idx[i + 1];
             const VG_Index i2 = idx[i + 2];
-            if (i0 >= v_count || i1 >= v_count || i2 >= v_count) {
+            if (i0 >= v_count || i1 >= v_count || i2 >= v_count || fb.isTriangleTorn(i)) {
                 continue;
             }
 
