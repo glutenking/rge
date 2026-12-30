@@ -66,7 +66,7 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 ## Hito 12: Esqueletos y Assets (Flexbodies)
 - [x] `feat/skeleton-format`: formato `.vgskel` (JSON estilo JBeam ligero) con nodos, vigas por grupos y triángulos de colisión.
 - [x] `feat/flexbody-skinning`: importar assets `.obj`/`.gltf` como malla visual vinculada a un esqueleto Node-Beam (*cage skinning*).
-- [ ] `feat/skeleton-editor`: herramienta visual en `vg_editor` para crear, conectar, editar y borrar nodos/vigas en el viewport.
+- [x] `feat/skeleton-editor`: herramienta visual en `vg_editor` para crear, conectar, editar y borrar nodos/vigas en el viewport.
 
 ## Hito 13: Colisiones e Interacciones BeamNG
 - [ ] `feat/tri-collision-broadphase`: acelerar `solveVertexTriangleCollisions` con `VG_SpatialHashGrid`, paralelismo y fricción tangencial.
