@@ -694,6 +694,114 @@ void testVehicleDriveAcceleratesAndSteers() {
     check(ok, "vehicle_drive_accelerates_and_steers", "(vehicle failed to accelerate, steer, or produced NaN)");
 }
 
+void testGlbAssetPbrAndArmature() {
+    vg::VG_GlbAsset asset;
+    const bool loaded = vg::vg_loadGlbAsset("assets/humanoid_rig.glb", asset);
+
+    bool hierarchy_ok = false;
+    if (loaded && asset.m_armature.boneCount() == 12) {
+        // Pelvis (0) es raíz; Spine (1) cuelga de Pelvis (0); Forearm_L (5) cuelga de UpperArm_L (4)
+        hierarchy_ok =
+            asset.m_armature.m_bones[0].m_name == "Pelvis" &&
+            asset.m_armature.m_bones[0].m_parent_bone == -1 &&
+            asset.m_armature.m_bones[1].m_name == "Spine" &&
+            asset.m_armature.m_bones[1].m_parent_bone == 0 &&
+            asset.m_armature.m_bones[5].m_name == "Forearm_L" &&
+            asset.m_armature.m_bones[5].m_parent_bone == 4 &&
+            asset.m_armature.m_bones[4].m_length_m > 0.20f;
+    }
+
+    bool materials_ok = false;
+    if (loaded && asset.m_materials.size() == 2 && asset.m_images.size() == 1) {
+        const auto& m0 = asset.m_materials[0];
+        const auto& m1 = asset.m_materials[1];
+        const auto& img0 = asset.m_images[0];
+        materials_ok =
+            m0.m_name == "Suit_Mat" &&
+            m0.m_base_color_image == 0 &&
+            std::abs(m0.m_metallic_factor - 0.25f) < 0.01f &&
+            std::abs(m0.m_roughness_factor - 0.45f) < 0.01f &&
+            m1.m_name == "Skin_Mat" &&
+            m1.m_base_color_factor.r > 0.8f &&
+            img0.m_mime_type == "image/png" &&
+            img0.m_bytes.size() > 32 &&
+            img0.m_bytes[0] == 0x89 && img0.m_bytes[1] == 0x50;
+    }
+
+    const bool ok =
+        loaded &&
+        asset.m_mesh.hasNormals() &&
+        asset.m_mesh.hasUvs() &&
+        asset.m_mesh.hasSkinning() &&
+        asset.m_mesh.m_submeshes.size() == 2 &&
+        asset.m_mesh.m_positions.size() == 12 * 24 &&
+        hierarchy_ok &&
+        materials_ok;
+    if (!ok) {
+        std::printf("  [diag] loaded=%d verts=%zu bones=%zu mats=%zu imgs=%zu sub=%zu\n",
+            loaded ? 1 : 0, asset.m_mesh.m_positions.size(), asset.m_armature.boneCount(),
+            asset.m_materials.size(), asset.m_images.size(), asset.m_mesh.m_submeshes.size());
+    }
+    check(ok, "glb_asset_pbr_and_armature", "(failed to parse PBR materials, embedded PNG, or Blender armature)");
+}
+
+void testGlbCpuSkinningDeformsMesh() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/humanoid_rig.glb", asset)) {
+        check(false, "glb_cpu_skinning_deforms_mesh", "(could not load humanoid_rig.glb)");
+        return;
+    }
+
+    std::vector<vg::VG_Mat4> local_pose;
+    std::vector<vg::VG_Mat4> global_pose;
+    std::vector<vg::VG_Mat4> skin_mats;
+    std::vector<vg::VG_Vec3> skinned_pos;
+    std::vector<vg::VG_Vec3> skinned_nrm;
+
+    // 1. Pose de reposo: debe coincidir exactamente con las posiciones originales
+    asset.m_armature.fillRestLocalPose(local_pose);
+    asset.m_armature.computeGlobalTransforms(local_pose, global_pose);
+    asset.m_armature.computeSkinMatrices(global_pose, skin_mats);
+    vg::vg_skinMeshCpu(asset.m_mesh, skin_mats, skinned_pos, skinned_nrm);
+
+    vg::VG_Real max_rest_err = 0.0f;
+    for (vg::VG_Size i = 0; i < asset.m_mesh.m_positions.size(); ++i) {
+        max_rest_err = std::max(max_rest_err, glm::length(skinned_pos[i] - asset.m_mesh.m_positions[i]));
+    }
+
+    // 2. Rotar UpperArm_L (hueso 4) 90° en Z: brazo y antebrazo izquierdo deben moverse, Pelvis (0) no
+    const vg::VG_Mat4 rot_arm = glm::rotate(vg::VG_Mat4(1.0f), glm::radians(90.0f), vg::VG_Vec3(0.0f, 0.0f, 1.0f));
+    local_pose[4] = asset.m_armature.m_bones[4].m_rest_local_matrix * rot_arm;
+    asset.m_armature.computeGlobalTransforms(local_pose, global_pose);
+    asset.m_armature.computeSkinMatrices(global_pose, skin_mats);
+    vg::vg_skinMeshCpu(asset.m_mesh, skin_mats, skinned_pos, skinned_nrm);
+
+    vg::VG_Real max_pelvis_delta = 0.0f;
+    vg::VG_Real max_forearm_delta = 0.0f;
+    bool normals_unit = true;
+    for (vg::VG_Size i = 0; i < asset.m_mesh.m_positions.size(); ++i) {
+        const vg::VG_Real d = glm::length(skinned_pos[i] - asset.m_mesh.m_positions[i]);
+        const vg::VG_Index j0 = asset.m_mesh.m_joint_indices[i].x;
+        if (j0 == 0) max_pelvis_delta = std::max(max_pelvis_delta, d);
+        if (j0 == 5) max_forearm_delta = std::max(max_forearm_delta, d);
+        const vg::VG_Real nlen = glm::length(skinned_nrm[i]);
+        if (!std::isfinite(nlen) || std::abs(nlen - 1.0f) > 0.01f) {
+            normals_unit = false;
+        }
+    }
+
+    const bool ok =
+        (max_rest_err < 1e-4f) &&
+        (max_pelvis_delta < 1e-4f) &&
+        (max_forearm_delta > 0.35f) &&
+        normals_unit;
+    if (!ok) {
+        std::printf("  [diag] rest_err=%.5f pelvis_d=%.5f forearm_d=%.3f normals_ok=%d\n",
+            max_rest_err, max_pelvis_delta, max_forearm_delta, normals_unit ? 1 : 0);
+    }
+    check(ok, "glb_cpu_skinning_deforms_mesh", "(bind pose mismatch or bone rotation did not deform mesh)");
+}
+
 } // namespace
 
 int main() {
@@ -716,9 +824,11 @@ int main() {
     testOverlappingCarsNoExplosionAndBoundedFlexbody();
     testGlbLoaderRoundtrip();
     testVehicleDriveAcceleratesAndSteers();
+    testGlbAssetPbrAndArmature();
+    testGlbCpuSkinningDeformsMesh();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (18/18)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (20/20)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
