@@ -10,35 +10,37 @@ Motor de videojuegos en **C++20** con enfoque **physics-first** inspirado en arq
 ## Stack Tecnológico
 - **Lenguaje:** C++20 (sin excepciones ni RTTI en el núcleo físico).
 - **Build System:** CMake (3.20+).
-- **Física:** **XPBD** (Extended Position Based Dynamics) unificado para partículas, restricciones de distancia/volumen (soft-body) y cuerpos rígidos.
-- **Matemáticas:** `GLM` (o implementación propia SIMD-friendly en el futuro).
-- **Render / Editor:** **Raylib + Dear ImGui (docking) + rlImGui** enfocado en *Debug Rendering* (nodos, vigas, vectores de fuerza, mapas de calor de tensión) y edición visual estilo Unity.
+- **Física y Biomecánica:** **XPBD** unificado para partículas, soft-bodies, cuerpos rígidos (OBB SAT + Split-Impulse + Sleep), colisión de niveles estáticos **BVH**, articulaciones anatómicas (`Hinge`/`ConeTwist`), ligamentos, tendones, músculos contráctiles activos, tejido blando (`VG_FleshLayer`) y **Active Ragdoll** estilo Euphoria.
+- **Matemáticas:** `GLM` (alias `VG_Vec2/3/4`, `VG_Quat`, `VG_Mat4`).
+- **Render / Editor:** **Raylib + Dear ImGui (docking) + rlImGui + ImGuizmo** con módulo PBR desacoplado (`src/renderer/vg_pbr_renderer.hpp`: Cook-Torrance GGX, Normal Maps TBN, Metallic-Roughness/AO, Subsurface Scattering, 16-tap Poisson PCF Soft Shadows 2048×2048, IBL hemisférico y ACES).
 
 ## Separación de Targets (Obligatoria)
-- **`vg_engine`** *(librería estática)*: núcleo físico puro en C++20 (XPBD, cuerpos rígidos, colisiones, entidades y cargador `.obj`). **Prohibido** depender de Raylib, Dear ImGui o cualquier librería gráfica/de ventana.
-- **`vg_editor`** *(ejecutable)*: editor visual estilo Unity basado en **Raylib + Dear ImGui (docking)** con *Viewport 3D* embebido en un `RenderTexture`, *Hierarchy*, *Inspector*, *Assets* y *Timeline* para Clysm.
+- **`vg_engine`** *(librería estática)*: núcleo físico y biomecánico puro en C++20 (XPBD, cuerpos rígidos, colisiones, BVH de niveles, biomecánica, Active Ragdoll, pistas de cámara, eventos de Timeline y cargadores `.obj`/`.glb` con *Armature* y materiales PBR). **Prohibido** depender de Raylib, Dear ImGui o cualquier librería gráfica/de ventana.
+- **`vg_editor`** *(ejecutable)*: estudio visual estilo Unity/RAGE basado en **Raylib + Dear ImGui (docking)** con *Viewport 3D* PBR embebido en `RenderTexture`, *Hierarchy*, *Inspector*, *Assets*, *Timeline* cinematográfico (exportación `.jton` + secuencias PNG HQ) y showcase de Humano Anatómico 3D.
 - **`vg_sandbox`** *(ejecutable ligero)*: banco de pruebas rápido de escenas físicas (`[1]`–`[6]`).
-- **`vg_unit_tests`** *(ejecutable headless)*: suite de tests automáticos ejecutables vía `ctest`.
+- **`vg_unit_tests`** *(ejecutable headless)*: suite de tests automáticos ejecutables vía `ctest` (31 tests activos).
 
 ## Reglas Estrictas de Código
-1. **Separación de Núcleo:** El módulo `core_physics` **NO** puede depender de ninguna librería gráfica ni de ventana. Debe compilar como librería estática pura.
+1. **Separación de Núcleo:** El módulo `core_physics` / `vg_engine` **NO** puede depender de ninguna librería gráfica ni de ventana. Debe compilar como librería estática pura.
 2. **Data-Oriented Design (SoA):** Usar *Structure of Arrays* (`std::vector<Vec3> positions`, `std::vector<float> inv_masses`, etc.) en lugar de *Array of Structures* (`struct Particle { ... }`) para maximizar la caché de la CPU.
 3. **Fixed Timestep:** La física corre con un $\Delta t$ fijo y *substeps* (ej. $dt = 1/60$ s, $substeps = 8 \implies h = dt / substeps$). Prohibido acoplar física a los FPS de render.
-4. **Cero asignaciones dinámicas en el bucle:** Prohibido usar `new`, `malloc`, o `push_back` dentro de `step()`. Pre-alocar toda la memoria al inicializar o al crear cuerpos.
-5. **Nomenclatura:** `PascalCase` para tipos/structs, `camelCase` para funciones/métodos, `snake_case` para variables locales y miembros (`m_snake_case` opcional).
+4. **Cero asignaciones dinámicas en el bucle:** Prohibido usar `new`, `malloc`, o `push_back` dentro de `step()` o `solve()`. Pre-alocar toda la memoria al inicializar o al crear cuerpos.
+5. **Nomenclatura:** `VG_PascalCase` para tipos/structs, `vg_camelCase`/`camelCase` para funciones/métodos, `m_snake_case` para miembros y `snake_case` para variables locales.
 
-## Estructura de Directorios Objetivo
+## Estructura de Directorios Actual
 ```text
 motorvg/
 ├── CMakeLists.txt
 ├── AGENTS.md
+├── assets/                # Escenas, vehículos, niveles .glb y anatomical_human.glb
 ├── docs/ai/               # CONTEXT, ARCHITECTURE, ROADMAP, WORKFLOW
 ├── include/vg/            # API pública de vg_engine (puro C++20 + GLM)
 ├── src/
 │   ├── core/              # Núcleo base de vg_engine
 │   ├── physics/           # Solver XPBD, colisiones y cuerpos rígidos
-│   ├── debug_renderer/    # Renderizador ligero Raylib y captura visual
-│   ├── editor/            # vg_editor (Raylib + Dear ImGui docking)
+│   ├── renderer/          # Renderizador PBR + Normal Maps + SSS + Shadow Mapping
+│   ├── debug_renderer/    # Renderizado de depuración Raylib y captura visual
+│   ├── editor/            # vg_editor (Raylib + Dear ImGui docking + ImGuizmo)
 │   └── main.cpp           # Punto de entrada de vg_sandbox
-└── tests/                 # Tests unitarios headless (ctest)
+└── tests/                 # Tests unitarios headless (31/31 ctest)
 ```
