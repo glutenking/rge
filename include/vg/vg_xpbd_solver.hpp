@@ -47,7 +47,9 @@ public:
     VG_Real m_ground_friction = 0.002f;
     VG_Real m_particle_radius_m = 0.08f;
     VG_Real m_collision_friction = 0.005f;
+    VG_Real m_tri_friction = 0.35f;
     VG_Real m_damping = 0.9998f;
+    VG_Real m_max_speed_mps = 35.0f;
     bool m_enable_sphere_collisions = true;
 
     VG_Real m_last_step_ms = 0.0f;
@@ -63,6 +65,10 @@ public:
     // Buffers pre-alocados para colisión esfera-esfera paralela (Jacobi, sin mutexes)
     std::vector<VG_Vec3> m_collision_deltas;
     std::vector<VG_Index> m_collision_counts;
+
+    // Buffer pre-alocado para deduplicar consultas del SpatialHashGrid en colisión nodo-triángulo
+    std::vector<VG_Index> m_tri_visited_stamp;
+    VG_Index m_tri_visit_token = 0;
 
     // Graph Coloring para resolver restricciones de distancia sin condiciones de carrera
     std::vector<VG_Index> m_distance_colored_indices;

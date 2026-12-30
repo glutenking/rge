@@ -10,6 +10,8 @@ void VG_XpbdSolver::initBroadphase(VG_Size max_particles, VG_Size table_size) {
     m_spatial_grid.init(m_particle_radius_m * 2.5f, table_size, max_particles);
     m_collision_deltas.assign(max_particles, VG_Vec3(0.0f));
     m_collision_counts.assign(max_particles, 0);
+    m_tri_visited_stamp.assign(max_particles, 0);
+    m_tri_visit_token = 0;
 }
 
 void VG_XpbdSolver::reserveConstraints(VG_Size capacity) {
@@ -173,6 +175,8 @@ void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index 
         solveVolumeConstraints(particles, h_sec);
         if (m_enable_sphere_collisions) {
             solveSphereCollisions(particles);
+        } else if (!m_surface_triangles.empty()) {
+            m_spatial_grid.build(particles.m_positions);
         }
         solveVertexTriangleCollisions(particles);
         solveGroundCollisions(particles);
@@ -187,6 +191,12 @@ void VG_XpbdSolver::step(VG_ParticleSystem& particles, VG_Real dt_sec, VG_Index 
             particles.m_velocities[i] =
                 (particles.m_positions[i] - particles.m_prev_positions[i]) * inv_h;
             particles.m_velocities[i] *= m_damping;
+            if (m_max_speed_mps > 0.0f) {
+                const VG_Real spd_sq = glm::dot(particles.m_velocities[i], particles.m_velocities[i]);
+                if (spd_sq > m_max_speed_mps * m_max_speed_mps) {
+                    particles.m_velocities[i] *= (m_max_speed_mps / std::sqrt(spd_sq));
+                }
+            }
         }
     }
 
@@ -233,7 +243,8 @@ void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Re
             return;
         }
 
-        // Plasticidad: deformación permanente (abolladura) al superar el límite elástico
+        // Plasticidad asimétrica realista: compresión permite abolladuras profundas;
+        // tracción apenas elonga (+4% máx) antes de romperse, evitando que piezas/coches crezcan.
         if (c.m_yield_strain > 0.0f && strain > c.m_yield_strain) {
             const VG_Real elastic_limit = c.m_yield_strain * c.m_rest_length_m;
             const VG_Real excess = std::abs(diff_len) - elastic_limit;
@@ -241,9 +252,9 @@ void VG_XpbdSolver::solveDistanceConstraints(VG_ParticleSystem& particles, VG_Re
             const VG_Real rate = std::clamp(c.m_plasticity_rate, 0.0f, 1.0f);
             c.m_rest_length_m += sign * excess * rate;
             if (c.m_initial_rest_length_m > 1e-6f) {
-                const VG_Real max_p = std::clamp(c.m_max_plastic_strain, 0.0f, 0.85f);
-                const VG_Real min_len = std::max(0.15f, 1.0f - max_p) * c.m_initial_rest_length_m;
-                const VG_Real max_len = (1.0f + max_p) * c.m_initial_rest_length_m;
+                const VG_Real max_p = std::clamp(c.m_max_plastic_strain, 0.0f, 0.80f);
+                const VG_Real min_len = std::max(0.20f, 1.0f - max_p) * c.m_initial_rest_length_m;
+                const VG_Real max_len = 1.04f * c.m_initial_rest_length_m;
                 c.m_rest_length_m = std::clamp(c.m_rest_length_m, min_len, max_len);
             }
         }
@@ -413,7 +424,13 @@ void VG_XpbdSolver::solveSphereCollisions(VG_ParticleSystem& particles) {
         for (VG_Size i = begin; i < end; ++i) {
             const VG_Index hits = m_collision_counts[i];
             if (hits > 0) {
-                particles.m_positions[i] += m_collision_deltas[i] / static_cast<VG_Real>(hits);
+                const VG_Vec3 avg_delta = m_collision_deltas[i] / static_cast<VG_Real>(hits);
+                particles.m_positions[i] += avg_delta;
+                const VG_Real d_len = glm::length(avg_delta);
+                if (d_len > 0.012f) {
+                    const VG_Real split = ((d_len - 0.012f) / d_len) * 0.85f;
+                    particles.m_prev_positions[i] += avg_delta * split;
+                }
             }
         }
     });
@@ -425,108 +442,206 @@ void VG_XpbdSolver::solveVertexTriangleCollisions(VG_ParticleSystem& particles) 
     }
 
     const VG_Size count = particles.size();
+    if (count == 0) {
+        return;
+    }
     const VG_Real contact_dist = m_particle_radius_m;
+    const VG_Real contact_dist_sq = contact_dist * contact_dist;
 
-    for (const VG_SurfaceTriangle& tri : m_surface_triangles) {
-        const VG_Real w_a = particles.m_inv_masses[tri.m_idx_a];
-        const VG_Real w_b = particles.m_inv_masses[tri.m_idx_b];
-        const VG_Real w_c = particles.m_inv_masses[tri.m_idx_c];
+    if (m_tri_visited_stamp.size() < count) {
+        m_tri_visited_stamp.resize(count, 0);
+    }
 
-        for (VG_Size p_idx = 0; p_idx < count; ++p_idx) {
-            if (p_idx < m_particle_body_ids.size() &&
-                m_particle_body_ids[p_idx] == tri.m_body_id) {
-                continue;
-            }
-            if (p_idx == tri.m_idx_a || p_idx == tri.m_idx_b || p_idx == tri.m_idx_c) {
-                continue;
-            }
+    auto resolveTriParticle = [&](
+        const VG_SurfaceTriangle& tri,
+        VG_Size p_idx,
+        const VG_Vec3& a,
+        const VG_Vec3& b,
+        const VG_Vec3& c,
+        const VG_Vec3& mn,
+        const VG_Vec3& mx,
+        VG_Real w_a,
+        VG_Real w_b,
+        VG_Real w_c
+    ) {
+        if (p_idx < m_particle_body_ids.size() &&
+            m_particle_body_ids[p_idx] == tri.m_body_id) {
+            return;
+        }
+        if (p_idx == tri.m_idx_a || p_idx == tri.m_idx_b || p_idx == tri.m_idx_c) {
+            return;
+        }
 
-            const VG_Real w_p = particles.m_inv_masses[p_idx];
-            if (w_p <= 0.0f && w_a <= 0.0f && w_b <= 0.0f && w_c <= 0.0f) {
-                continue;
-            }
+        const VG_Real w_p = particles.m_inv_masses[p_idx];
+        if (w_p <= 0.0f && w_a <= 0.0f && w_b <= 0.0f && w_c <= 0.0f) {
+            return;
+        }
 
-            const VG_Vec3& a = particles.m_positions[tri.m_idx_a];
-            const VG_Vec3& b = particles.m_positions[tri.m_idx_b];
-            const VG_Vec3& c = particles.m_positions[tri.m_idx_c];
-            const VG_Vec3& p = particles.m_positions[p_idx];
+        const VG_Vec3& p = particles.m_positions[p_idx];
+        if (p.x < mn.x || p.x > mx.x ||
+            p.y < mn.y || p.y > mx.y ||
+            p.z < mn.z || p.z > mx.z) {
+            return;
+        }
 
-            // Punto más cercano en el triángulo ABC al punto P (con coordenadas baricéntricas)
-            const VG_Vec3 ab = b - a;
-            const VG_Vec3 ac = c - a;
-            const VG_Vec3 ap = p - a;
+        // Punto más cercano en el triángulo ABC al punto P (con coordenadas baricéntricas)
+        const VG_Vec3 ab = b - a;
+        const VG_Vec3 ac = c - a;
+        const VG_Vec3 ap = p - a;
 
-            const VG_Real d1 = glm::dot(ab, ap);
-            const VG_Real d2 = glm::dot(ac, ap);
-            VG_Real u = 0.0f;
-            VG_Real v = 0.0f;
-            VG_Real w = 0.0f;
+        const VG_Real d1 = glm::dot(ab, ap);
+        const VG_Real d2 = glm::dot(ac, ap);
+        VG_Real u = 0.0f;
+        VG_Real v = 0.0f;
+        VG_Real w = 0.0f;
 
-            if (d1 <= 0.0f && d2 <= 0.0f) {
-                u = 1.0f;
+        if (d1 <= 0.0f && d2 <= 0.0f) {
+            u = 1.0f;
+        } else {
+            const VG_Vec3 bp = p - b;
+            const VG_Real d3 = glm::dot(ab, bp);
+            const VG_Real d4 = glm::dot(ac, bp);
+            if (d3 >= 0.0f && d4 <= d3) {
+                v = 1.0f;
             } else {
-                const VG_Vec3 bp = p - b;
-                const VG_Real d3 = glm::dot(ab, bp);
-                const VG_Real d4 = glm::dot(ac, bp);
-                if (d3 >= 0.0f && d4 <= d3) {
-                    v = 1.0f;
+                const VG_Real vc = d1 * d4 - d3 * d2;
+                if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+                    v = d1 / (d1 - d3);
+                    u = 1.0f - v;
                 } else {
-                    const VG_Real vc = d1 * d4 - d3 * d2;
-                    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-                        v = d1 / (d1 - d3);
-                        u = 1.0f - v;
+                    const VG_Vec3 cp = p - c;
+                    const VG_Real d5 = glm::dot(ab, cp);
+                    const VG_Real d6 = glm::dot(ac, cp);
+                    if (d6 >= 0.0f && d5 <= d6) {
+                        w = 1.0f;
                     } else {
-                        const VG_Vec3 cp = p - c;
-                        const VG_Real d5 = glm::dot(ab, cp);
-                        const VG_Real d6 = glm::dot(ac, cp);
-                        if (d6 >= 0.0f && d5 <= d6) {
-                            w = 1.0f;
+                        const VG_Real vb = d5 * d2 - d1 * d6;
+                        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+                            w = d2 / (d2 - d6);
+                            u = 1.0f - w;
                         } else {
-                            const VG_Real vb = d5 * d2 - d1 * d6;
-                            if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-                                w = d2 / (d2 - d6);
-                                u = 1.0f - w;
+                            const VG_Real va = d3 * d6 - d5 * d4;
+                            if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+                                w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                                v = 1.0f - w;
                             } else {
-                                const VG_Real va = d3 * d6 - d5 * d4;
-                                if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-                                    w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-                                    v = 1.0f - w;
-                                } else {
-                                    const VG_Real denom = 1.0f / (va + vb + vc);
-                                    v = vb * denom;
-                                    w = vc * denom;
-                                    u = 1.0f - v - w;
-                                }
+                                const VG_Real denom = 1.0f / (va + vb + vc);
+                                v = vb * denom;
+                                w = vc * denom;
+                                u = 1.0f - v - w;
                             }
                         }
                     }
                 }
             }
+        }
 
-            const VG_Vec3 closest = u * a + v * b + w * c;
-            const VG_Vec3 diff = p - closest;
-            const VG_Real dist_sq = glm::dot(diff, diff);
-            if (dist_sq >= contact_dist * contact_dist || dist_sq <= 1e-12f) {
-                continue;
+        const VG_Vec3 closest = u * a + v * b + w * c;
+        const VG_Vec3 diff = p - closest;
+        const VG_Real dist_sq = glm::dot(diff, diff);
+        if (dist_sq >= contact_dist_sq || dist_sq <= 1e-12f) {
+            return;
+        }
+
+        const VG_Real dist = std::sqrt(dist_sq);
+        const VG_Vec3 normal = diff / dist;
+        const VG_Real penetration = contact_dist - dist;
+
+        const VG_Real w_sum =
+            w_p + (w_a * u * u) + (w_b * v * v) + (w_c * w * w);
+        if (w_sum <= 1e-8f) {
+            return;
+        }
+
+        const VG_Real scale = penetration / w_sum;
+        const VG_Vec3 corr = scale * normal;
+
+        const VG_Vec3 dp_p = w_p * corr;
+        const VG_Vec3 dp_a = -(w_a * u) * corr;
+        const VG_Vec3 dp_b = -(w_b * v) * corr;
+        const VG_Vec3 dp_c = -(w_c * w) * corr;
+        particles.m_positions[p_idx] += dp_p;
+        particles.m_positions[tri.m_idx_a] += dp_a;
+        particles.m_positions[tri.m_idx_b] += dp_b;
+        particles.m_positions[tri.m_idx_c] += dp_c;
+
+        // Split-impulse ante solapamientos profundos (ej. arrastrar un coche dentro de otro)
+        if (penetration > 0.012f) {
+            const VG_Real split = ((penetration - 0.012f) / penetration) * 0.85f;
+            particles.m_prev_positions[p_idx] += dp_p * split;
+            particles.m_prev_positions[tri.m_idx_a] += dp_a * split;
+            particles.m_prev_positions[tri.m_idx_b] += dp_b * split;
+            particles.m_prev_positions[tri.m_idx_c] += dp_c * split;
+        }
+
+        // Fricción tangencial estilo Coulomb (roce metal-metal / chasis-carrocería)
+        if (m_tri_friction > 0.0f) {
+            const VG_Vec3 prev_closest =
+                u * particles.m_prev_positions[tri.m_idx_a] +
+                v * particles.m_prev_positions[tri.m_idx_b] +
+                w * particles.m_prev_positions[tri.m_idx_c];
+            const VG_Vec3 rel_disp =
+                (p - particles.m_prev_positions[p_idx]) - (closest - prev_closest);
+            const VG_Vec3 tang_disp = rel_disp - glm::dot(rel_disp, normal) * normal;
+            const VG_Real tang_len = glm::length(tang_disp);
+            if (tang_len > 1e-7f) {
+                const VG_Real fric_mag = std::min(tang_len, m_tri_friction * penetration);
+                const VG_Vec3 fric_corr = (fric_mag / (tang_len * w_sum)) * tang_disp;
+                particles.m_positions[p_idx] -= w_p * fric_corr;
+                particles.m_positions[tri.m_idx_a] += (w_a * u) * fric_corr;
+                particles.m_positions[tri.m_idx_b] += (w_b * v) * fric_corr;
+                particles.m_positions[tri.m_idx_c] += (w_c * w) * fric_corr;
             }
+        }
+    };
 
-            const VG_Real dist = std::sqrt(dist_sq);
-            const VG_Vec3 normal = diff / dist;
-            const VG_Real penetration = contact_dist - dist;
+    for (const VG_SurfaceTriangle& tri : m_surface_triangles) {
+        const VG_Vec3 a = particles.m_positions[tri.m_idx_a];
+        const VG_Vec3 b = particles.m_positions[tri.m_idx_b];
+        const VG_Vec3 c = particles.m_positions[tri.m_idx_c];
+        const VG_Real w_a = particles.m_inv_masses[tri.m_idx_a];
+        const VG_Real w_b = particles.m_inv_masses[tri.m_idx_b];
+        const VG_Real w_c = particles.m_inv_masses[tri.m_idx_c];
 
-            const VG_Real w_sum =
-                w_p + (w_a * u * u) + (w_b * v * v) + (w_c * w * w);
-            if (w_sum <= 1e-8f) {
-                continue;
+        const VG_Vec3 mn = glm::min(a, glm::min(b, c)) - VG_Vec3(contact_dist);
+        const VG_Vec3 mx = glm::max(a, glm::max(b, c)) + VG_Vec3(contact_dist);
+
+        const VG_SignedIndex min_cx = m_spatial_grid.toCellCoord(mn.x);
+        const VG_SignedIndex min_cy = m_spatial_grid.toCellCoord(mn.y);
+        const VG_SignedIndex min_cz = m_spatial_grid.toCellCoord(mn.z);
+        const VG_SignedIndex max_cx = m_spatial_grid.toCellCoord(mx.x);
+        const VG_SignedIndex max_cy = m_spatial_grid.toCellCoord(mx.y);
+        const VG_SignedIndex max_cz = m_spatial_grid.toCellCoord(mx.z);
+
+        const int64_t sx = static_cast<int64_t>(max_cx) - static_cast<int64_t>(min_cx) + 1;
+        const int64_t sy = static_cast<int64_t>(max_cy) - static_cast<int64_t>(min_cy) + 1;
+        const int64_t sz = static_cast<int64_t>(max_cz) - static_cast<int64_t>(min_cz) + 1;
+        const bool use_grid = (sx > 0 && sy > 0 && sz > 0 && sx <= 64 && sy <= 64 && sz <= 64 && (sx * sy * sz) <= 64);
+
+        if (use_grid) {
+            ++m_tri_visit_token;
+            if (m_tri_visit_token == 0) {
+                std::fill(m_tri_visited_stamp.begin(), m_tri_visited_stamp.end(), 0);
+                m_tri_visit_token = 1;
             }
-
-            const VG_Real scale = penetration / w_sum;
-            const VG_Vec3 corr = scale * normal;
-
-            particles.m_positions[p_idx] += w_p * corr;
-            particles.m_positions[tri.m_idx_a] -= (w_a * u) * corr;
-            particles.m_positions[tri.m_idx_b] -= (w_b * v) * corr;
-            particles.m_positions[tri.m_idx_c] -= (w_c * w) * corr;
+            for (VG_SignedIndex cz = min_cz; cz <= max_cz; ++cz) {
+                for (VG_SignedIndex cy = min_cy; cy <= max_cy; ++cy) {
+                    for (VG_SignedIndex cx = min_cx; cx <= max_cx; ++cx) {
+                        m_spatial_grid.forEachInCell(cx, cy, cz, [&](VG_Index p_idx_u) {
+                            const VG_Size p_idx = static_cast<VG_Size>(p_idx_u);
+                            if (m_tri_visited_stamp[p_idx] == m_tri_visit_token) {
+                                return;
+                            }
+                            m_tri_visited_stamp[p_idx] = m_tri_visit_token;
+                            resolveTriParticle(tri, p_idx, a, b, c, mn, mx, w_a, w_b, w_c);
+                        });
+                    }
+                }
+            }
+        } else {
+            for (VG_Size p_idx = 0; p_idx < count; ++p_idx) {
+                resolveTriParticle(tri, p_idx, a, b, c, mn, mx, w_a, w_b, w_c);
+            }
         }
     }
 }

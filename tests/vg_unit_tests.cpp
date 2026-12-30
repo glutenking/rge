@@ -144,28 +144,40 @@ void testEntityDescriptorFlags() {
 
 void testBeamPlasticityPermanentDent() {
     vg::VG_ParticleSystem particles;
-    particles.reserve(4);
+    particles.reserve(8);
     vg::VG_XpbdSolver solver;
-    solver.initBroadphase(4);
-    solver.reserveConstraints(4);
+    solver.initBroadphase(8);
+    solver.reserveConstraints(8);
     solver.m_gravity = vg::VG_Vec3(0.0f);
     solver.m_enable_sphere_collisions = false;
 
+    // 1. Compresión: 1.0 m -> 0.75 m debe producir abolladura (acortamiento permanente)
     const vg::VG_Index a = particles.addParticle({0.0f, 1.0f, 0.0f}, 0.0f);
     const vg::VG_Index b = particles.addParticle({1.0f, 1.0f, 0.0f}, 1.0f);
     solver.addDistanceConstraint(particles, a, b, 0.0f, 0.05f, 0.8f, 0.55f, 0.0f);
-
-    // Estirar la viga a 1.25 m (strain = 25% > yield 5%)
-    particles.m_positions[b] = {1.25f, 1.0f, 0.0f};
+    particles.m_positions[b] = {0.75f, 1.0f, 0.0f};
     particles.m_prev_positions[b] = particles.m_positions[b];
+
+    // 2. Tracción: 1.0 m -> 1.20 m NO debe inflar ni hacer crecer la viga más allá de +4%
+    const vg::VG_Index c_idx = particles.addParticle({0.0f, 2.0f, 0.0f}, 0.0f);
+    const vg::VG_Index d_idx = particles.addParticle({1.0f, 2.0f, 0.0f}, 1.0f);
+    solver.addDistanceConstraint(particles, c_idx, d_idx, 0.0f, 0.05f, 0.8f, 0.55f, 0.0f);
+    particles.m_positions[d_idx] = {1.20f, 2.0f, 0.0f};
+    particles.m_prev_positions[d_idx] = particles.m_positions[d_idx];
 
     for (int i = 0; i < 10; ++i) {
         solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS);
     }
 
-    const vg::VG_DistanceConstraint& c = solver.m_distance_constraints[0];
-    const bool ok = (c.m_broken == 0) && (c.m_rest_length_m > 1.05f);
-    check(ok, "beam_plasticity_permanent_dent", "(rest length did not plastically deform or beam broke)");
+    const vg::VG_DistanceConstraint& comp_beam = solver.m_distance_constraints[0];
+    const vg::VG_DistanceConstraint& tens_beam = solver.m_distance_constraints[1];
+    const bool ok =
+        (comp_beam.m_broken == 0) && (comp_beam.m_rest_length_m < 0.90f) &&
+        (tens_beam.m_broken == 0) && (tens_beam.m_rest_length_m <= 1.045f);
+    if (!ok) {
+        std::printf("  [diag] comp_rest=%.4f tens_rest=%.4f\n", comp_beam.m_rest_length_m, tens_beam.m_rest_length_m);
+    }
+    check(ok, "beam_plasticity_permanent_dent", "(compression did not dent or tension grew beam)");
 }
 
 void testBeamFractureOnOverload() {
@@ -433,6 +445,163 @@ void testSkeletonEditAddRemoveNodeBeam() {
     check(ok, "skeleton_edit_add_remove_node_beam", "(SoA reindex error or NaN after editing)");
 }
 
+void testVertexTriangleBroadphaseAndFriction() {
+    vg::VG_ParticleSystem particles;
+    particles.reserve(16);
+    vg::VG_XpbdSolver solver;
+    solver.initBroadphase(16, 256);
+    solver.m_enable_sphere_collisions = false;
+    solver.m_tri_friction = 0.45f;
+
+    // Triángulo horizontal estático amplio en y = 1.0
+    const vg::VG_Index a = particles.addParticle({-2.0f, 1.0f, -2.0f}, 0.0f);
+    const vg::VG_Index b = particles.addParticle({ 4.0f, 1.0f, -2.0f}, 0.0f);
+    const vg::VG_Index c = particles.addParticle({ 1.0f, 1.0f,  4.0f}, 0.0f);
+    solver.setParticleBodyId(a, 1);
+    solver.setParticleBodyId(b, 1);
+    solver.setParticleBodyId(c, 1);
+    solver.addSurfaceTriangle(a, b, c, 1);
+
+    const vg::VG_Index p = particles.addParticle({0.5f, 1.09f, 0.2f}, 1.0f, {4.0f, -1.0f, 0.0f});
+    solver.setParticleBodyId(p, 2);
+
+    for (int i = 0; i < 30; ++i) {
+        solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS);
+    }
+
+    const bool ok = (particles.m_positions[p].y >= 0.95f) && (particles.m_velocities[p].x < 3.5f);
+    if (!ok) {
+        std::printf("  [diag] y=%.3f vx=%.3f\n", particles.m_positions[p].y, particles.m_velocities[p].x);
+    }
+    check(ok, "vertex_triangle_broadphase_and_friction", "(particle fell through or did not decelerate)");
+}
+
+void testCarVsCarCollisionNoExplosion() {
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    particles.reserve(128);
+    vg::VG_XpbdSolver solver;
+    solver.initBroadphase(128, 512);
+    solver.reserveConstraints(512);
+    solver.m_enable_sphere_collisions = false;
+
+    const vg::VG_Index id_a = scene.addBeamFrame(
+        particles, solver, "CarA", {-1.4f, 0.8f, 0.0f}, {1.8f, 0.7f, 0.9f}, 3, 2, 2,
+        vg::vg_materialCrashMetal(), {14.0f, 0.0f, 0.0f}
+    );
+    const vg::VG_Index id_b = scene.addBeamFrame(
+        particles, solver, "CarB", {1.4f, 0.8f, 0.0f}, {1.8f, 0.7f, 0.9f}, 3, 2, 2,
+        vg::vg_materialCrashMetal(), {-14.0f, 0.0f, 0.0f}
+    );
+
+    for (int i = 0; i < 60; ++i) {
+        solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS);
+    }
+
+    bool no_nan = true;
+    for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+        const vg::VG_Vec3 p = particles.m_positions[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            no_nan = false;
+        }
+    }
+
+    vg::VG_Real avg_vx_a = 0.0f;
+    vg::VG_Real avg_vx_b = 0.0f;
+    if (const vg::VG_Entity* ea = scene.findEntity(id_a)) {
+        for (vg::VG_Index i = 0; i < ea->m_particle_count; ++i) {
+            avg_vx_a += particles.m_velocities[ea->m_particle_begin + i].x;
+        }
+        avg_vx_a /= static_cast<vg::VG_Real>(ea->m_particle_count);
+    }
+    if (const vg::VG_Entity* eb = scene.findEntity(id_b)) {
+        for (vg::VG_Index i = 0; i < eb->m_particle_count; ++i) {
+            avg_vx_b += particles.m_velocities[eb->m_particle_begin + i].x;
+        }
+        avg_vx_b /= static_cast<vg::VG_Real>(eb->m_particle_count);
+    }
+
+    vg::VG_Real max_dent = 0.0f;
+    for (const vg::VG_DistanceConstraint& dc : solver.m_distance_constraints) {
+        if (dc.m_initial_rest_length_m > 1e-6f) {
+            const vg::VG_Real dent = std::abs(dc.m_rest_length_m - dc.m_initial_rest_length_m) / dc.m_initial_rest_length_m;
+            max_dent = std::max(max_dent, dent);
+        }
+    }
+
+    const bool ok = no_nan && (avg_vx_a < 10.0f) && (avg_vx_b > -10.0f) && (max_dent > 0.02f);
+    if (!ok) {
+        std::printf("  [diag] no_nan=%d avg_vx_a=%.2f avg_vx_b=%.2f max_dent=%.4f\n",
+            no_nan ? 1 : 0, avg_vx_a, avg_vx_b, max_dent);
+    }
+    check(ok, "car_vs_car_collision_no_explosion", "(NaN, no deceleration, or no dent)");
+}
+
+void testOverlappingCarsNoExplosionAndBoundedFlexbody() {
+    vg::VG_Skeleton skel;
+    if (!vg::vg_loadSkeletonJson("assets/crash_car.vgskel", skel)) {
+        const vg::VG_ObjMesh cube = makeUnitCubeObj();
+        skel = vg::vg_generateSkeletonFromObj(cube, 3, 2, 2, vg::vg_materialCrashMetal(), "Fallback");
+    }
+
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    particles.reserve(256);
+    vg::VG_XpbdSolver solver;
+    solver.initBroadphase(256, 1024);
+    solver.reserveConstraints(1024);
+    solver.m_enable_sphere_collisions = true;
+
+    scene.addSkeleton(particles, solver, skel, {0.0f, 0.12f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f));
+    // Segundo coche solapado intencionalmente 0.8 m dentro del primero
+    scene.addSkeleton(particles, solver, skel, {2.2f, 0.12f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f));
+
+    for (int i = 0; i < 60; ++i) {
+        solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, vg::VG_DEFAULT_SUBSTEPS);
+    }
+    scene.updateFlexbodies(particles);
+
+    bool no_nan = true;
+    vg::VG_Real max_speed = 0.0f;
+    for (vg::VG_Size i = 0; i < particles.size(); ++i) {
+        const vg::VG_Vec3 p = particles.m_positions[i];
+        const vg::VG_Vec3 v = particles.m_velocities[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+            !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+            no_nan = false;
+        }
+        max_speed = std::max(max_speed, glm::length(v));
+    }
+
+    // Lanzar artificialmente un nodo 20 m lejos (como tras una rotura violenta) y verificar que ningún triángulo visible se estira
+    if (particles.size() > 0) {
+        particles.m_positions[0] += vg::VG_Vec3(20.0f, 5.0f, 0.0f);
+    }
+    scene.updateFlexbodies(particles);
+
+    vg::VG_Real max_tri_edge = 0.0f;
+    for (const vg::VG_FlexbodyMesh& fb : scene.m_flexbodies) {
+        for (vg::VG_Size i = 0; i + 2 < fb.m_indices.size(); i += 3) {
+            if (fb.isTriangleTorn(i)) {
+                continue;
+            }
+            const vg::VG_Vec3& p0 = fb.m_deformed_vertices[fb.m_indices[i]];
+            const vg::VG_Vec3& p1 = fb.m_deformed_vertices[fb.m_indices[i + 1]];
+            const vg::VG_Vec3& p2 = fb.m_deformed_vertices[fb.m_indices[i + 2]];
+            max_tri_edge = std::max(max_tri_edge, glm::length(p1 - p0));
+            max_tri_edge = std::max(max_tri_edge, glm::length(p2 - p1));
+            max_tri_edge = std::max(max_tri_edge, glm::length(p0 - p2));
+        }
+    }
+
+    const bool ok = no_nan && (max_speed <= 36.0f) && (max_tri_edge < 2.0f);
+    if (!ok) {
+        std::printf("  [diag] no_nan=%d max_speed=%.2f max_tri_edge=%.3f\n",
+            no_nan ? 1 : 0, max_speed, max_tri_edge);
+    }
+    check(ok, "overlapping_cars_no_explosion_and_bounded_flexbody", "(NaN, speed explosion, or stretched flexbody)");
+}
+
 } // namespace
 
 int main() {
@@ -450,9 +619,12 @@ int main() {
     testFlexbodyFollowsPlasticDent();
     testWallEjectionPreventsTunneling();
     testSkeletonEditAddRemoveNodeBeam();
+    testVertexTriangleBroadphaseAndFriction();
+    testCarVsCarCollisionNoExplosion();
+    testOverlappingCarsNoExplosionAndBoundedFlexbody();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (13/13)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (16/16)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

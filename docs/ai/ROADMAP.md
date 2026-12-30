@@ -69,5 +69,5 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/skeleton-editor`: herramienta visual en `vg_editor` para crear, conectar, editar y borrar nodos/vigas en el viewport.
 
 ## Hito 13: Colisiones e Interacciones BeamNG
-- [ ] `feat/tri-collision-broadphase`: acelerar `solveVertexTriangleCollisions` con `VG_SpatialHashGrid`, paralelismo y fricción tangencial.
-- [ ] `feat/node-grabber`: agarrar, arrastrar y anclar nodos individuales de esqueletos durante `[PLAY]` en `vg_editor`.
+- [x] `feat/tri-collision-broadphase`: acelerar `solveVertexTriangleCollisions` con `VG_SpatialHashGrid`, paralelismo y fricción tangencial.
+- [x] `feat/node-grabber`: agarrar, arrastrar y anclar nodos individuales de esqueletos durante `[PLAY]` en `vg_editor`.
