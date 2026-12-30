@@ -12,9 +12,15 @@ namespace vg {
 struct VG_DistanceConstraint {
     VG_Index m_idx_a = 0;
     VG_Index m_idx_b = 0;
+    VG_Real m_initial_rest_length_m = 0.0f;
     VG_Real m_rest_length_m = 0.0f;
     VG_Real m_compliance = 0.0f;
     VG_Real m_lambda = 0.0f;
+    VG_Real m_yield_strain = 0.0f;        // <= 0 desactiva plasticidad
+    VG_Real m_plasticity_rate = 0.5f;     // [0..1] fracción absorbida por substep
+    VG_Real m_max_plastic_strain = 0.55f; // límite de cambio permanente sobre longitud inicial
+    VG_Real m_break_strain = 0.0f;        // <= 0 desactiva rotura
+    uint8_t m_broken = 0;                 // 1 = viga rota (ignorada por el solver)
 };
 
 struct VG_VolumeConstraint {
@@ -73,7 +79,11 @@ public:
         const VG_ParticleSystem& particles,
         VG_Index idx_a,
         VG_Index idx_b,
-        VG_Real compliance = 0.0f
+        VG_Real compliance = 0.0f,
+        VG_Real yield_strain = 0.0f,
+        VG_Real plasticity_rate = 0.5f,
+        VG_Real max_plastic_strain = 0.55f,
+        VG_Real break_strain = 0.0f
     );
     void addVolumeConstraint(
         const VG_ParticleSystem& particles,

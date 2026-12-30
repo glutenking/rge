@@ -26,6 +26,18 @@ inline Color vg_stressToColor(
     const VG_Real dist = glm::length(
         particles.m_positions[c.m_idx_a] - particles.m_positions[c.m_idx_b]
     );
+    const VG_Real plastic_strain = (c.m_initial_rest_length_m > 1e-6f)
+        ? (std::abs(c.m_rest_length_m - c.m_initial_rest_length_m) / c.m_initial_rest_length_m)
+        : 0.0f;
+    if (plastic_strain > 0.01f) {
+        // Zonas con abolladura permanente: naranja -> magenta intenso (visibles incluso en reposo)
+        const VG_Real pt = std::clamp(plastic_strain * 4.0f, 0.0f, 1.0f);
+        const unsigned char r = 255;
+        const unsigned char g = static_cast<unsigned char>(150.0f - 125.0f * pt);
+        const unsigned char b = static_cast<unsigned char>(25.0f + 175.0f * pt);
+        return Color{r, g, b, 255};
+    }
+
     const VG_Real strain = std::abs(dist - c.m_rest_length_m) / c.m_rest_length_m;
     const VG_Real t = std::clamp(strain * 12.0f, 0.0f, 1.0f);
     const unsigned char r = static_cast<unsigned char>(60.0f + 195.0f * t);
@@ -60,6 +72,9 @@ inline void vg_drawDistanceConstraints(
     const VG_XpbdSolver& solver
 ) {
     for (const VG_DistanceConstraint& c : solver.m_distance_constraints) {
+        if (c.m_broken != 0) {
+            continue;
+        }
         const Vector3 a = vg_toRaylib(particles.m_positions[c.m_idx_a]);
         const Vector3 b = vg_toRaylib(particles.m_positions[c.m_idx_b]);
         DrawLine3D(a, b, vg_stressToColor(c, particles));

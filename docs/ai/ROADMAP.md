@@ -59,3 +59,15 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/play-mode-snapshot`: guardar automáticamente un snapshot del estado inicial de la escena al pulsar `Play` y restaurarlo al pulsar `Stop`/`Reset` para iterar simulaciones sin recolocar entidades.
 - [x] `feat/editor-solid-shading`: añadir renderizado sólido con iluminación direccional básica (*flat shading*) a los cuerpos rígidos para mejorar la percepción de profundidad y rotación.
 - [ ] `feat/timeline-impulses`: permitir programar eventos de fuerza/impulso (y cambios de gravedad) en frames concretos del `Timeline` para coreografiar animaciones reproducibles para Clysm.
+
+## Hito 11: Vigas estilo BeamNG (Plasticidad y Rotura)
+- [x] `feat/beam-plasticity-break`: deformación plástica permanente (*yield*) y fractura/rotura (*break*) en `VG_DistanceConstraint`, preset `vg_materialCrashMetal()`, constructor `addBeamFrame()`, mapa de calor de abolladuras y escena *Crash Test* en `vg_editor`.
+
+## Hito 12: Esqueletos y Assets (Flexbodies)
+- [ ] `feat/skeleton-format`: formato `.vgskel` (JSON estilo JBeam ligero) con nodos, vigas por grupos y triángulos de colisión.
+- [ ] `feat/flexbody-skinning`: importar assets `.obj`/`.gltf` como malla visual vinculada a un esqueleto Node-Beam (*cage skinning*).
+- [ ] `feat/skeleton-editor`: herramienta visual en `vg_editor` para crear, conectar, editar y borrar nodos/vigas en el viewport.
+
+## Hito 13: Colisiones e Interacciones BeamNG
+- [ ] `feat/tri-collision-broadphase`: acelerar `solveVertexTriangleCollisions` con `VG_SpatialHashGrid`, paralelismo y fricción tangencial.
+- [ ] `feat/node-grabber`: agarrar, arrastrar y anclar nodos individuales de esqueletos durante `[PLAY]` en `vg_editor`.

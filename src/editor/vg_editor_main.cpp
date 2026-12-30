@@ -62,6 +62,34 @@ void buildInitialEditorScene(
     );
 }
 
+void buildCrashTestScene(
+    vg::VG_Scene& scene,
+    vg::VG_ParticleSystem& particles,
+    vg::VG_XpbdSolver& solver,
+    vg::VG_RigidBodySystem& rigid_bodies
+) {
+    scene.clear(particles, solver, rigid_bodies);
+
+    scene.addRigidBox(
+        rigid_bodies,
+        "Concrete Wall",
+        {2.30f, 1.00f, 0.0f},
+        {0.45f, 1.00f, 1.40f},
+        vg::vg_materialStatic()
+    );
+    const vg::VG_Index chassis_id = scene.addBeamFrame(
+        particles,
+        solver,
+        "Crash Chassis",
+        {-2.40f, 0.85f, 0.0f},
+        {2.40f, 0.85f, 1.15f},
+        4, 2, 2,
+        vg::vg_materialCrashMetal(),
+        {11.5f, 0.0f, 0.0f}
+    );
+    scene.m_selected_id = chassis_id;
+}
+
 void setupDefaultDockLayout(ImGuiID dockspace_id) {
     ImGui::DockBuilderRemoveNode(dockspace_id);
     ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
@@ -262,6 +290,7 @@ int main() {
 
     bool dock_initialized = false;
     bool solid_shading = true;
+    vg::VG_Real launch_speed_mps = 12.0f;
     ImGuizmo::OPERATION gizmo_op = ImGuizmo::TRANSLATE;
     vg::VG_Real accumulator_sec = 0.0f;
     const vg::VG_Real fixed_dt_sec = vg::VG_DEFAULT_FIXED_DT_SEC;
@@ -448,6 +477,13 @@ int main() {
                     physics_steps = 0;
                 }
                 ImGui::Separator();
+                if (ImGui::MenuItem("Load Crash Test (BeamNG)")) {
+                    resetGrab();
+                    is_playing = false;
+                    has_play_snapshot = false;
+                    buildCrashTestScene(scene, particles, solver, rigid_bodies);
+                    physics_steps = 0;
+                }
                 if (ImGui::MenuItem("Reset Scene")) {
                     resetGrab();
                     buildInitialEditorScene(scene, particles, solver, rigid_bodies);
@@ -586,6 +622,21 @@ int main() {
                 );
                 scene.m_selected_id = id;
             }
+            if (ImGui::Button("+ Beam Frame")) {
+                char name[64];
+                std::snprintf(name, sizeof(name), "BeamFrame_%d", spawn_counter++);
+                const vg::VG_Vec3 spawn_pos = findSpawnPosition(-0.5f, 1.2f, 0.0f, 1.6f);
+                const vg::VG_Index id = scene.addBeamFrame(
+                    particles,
+                    solver,
+                    name,
+                    spawn_pos,
+                    {1.80f, 0.70f, 0.90f},
+                    3, 2, 2,
+                    vg::vg_materialCrashMetal()
+                );
+                scene.m_selected_id = id;
+            }
             ImGui::Separator();
 
             for (const vg::VG_Entity& e : scene.m_entities) {
@@ -705,7 +756,12 @@ int main() {
                                 particles.m_frictions[p_idx] = m.m_dynamic_friction * 0.06f;
                             }
                             for (vg::VG_Index i = 0; i < sel->m_dist_count; ++i) {
-                                solver.m_distance_constraints[sel->m_dist_begin + i].m_compliance = m.m_distance_compliance;
+                                vg::VG_DistanceConstraint& dc = solver.m_distance_constraints[sel->m_dist_begin + i];
+                                dc.m_compliance = m.m_distance_compliance;
+                                dc.m_yield_strain = m.m_yield_strain;
+                                dc.m_plasticity_rate = m.m_plasticity_rate;
+                                dc.m_max_plastic_strain = m.m_max_plastic_strain;
+                                dc.m_break_strain = m.m_break_strain;
                             }
                             for (vg::VG_Index i = 0; i < sel->m_vol_count; ++i) {
                                 solver.m_volume_constraints[sel->m_vol_begin + i].m_compliance = m.m_volume_compliance;
@@ -720,6 +776,7 @@ int main() {
                     if (ImGui::Button("Wood"))   { sel->m_descriptor.m_material = vg::vg_materialWood();   applyEntityMaterial(); }
                     ImGui::SameLine();
                     if (ImGui::Button("Metal"))  { sel->m_descriptor.m_material = vg::vg_materialMetal();  applyEntityMaterial(); }
+                    if (ImGui::Button("Crash Metal")) { sel->m_descriptor.m_material = vg::vg_materialCrashMetal(); applyEntityMaterial(); }
                     if (is_rigid) {
                         ImGui::SameLine();
                         if (ImGui::Button("Static")) { sel->m_descriptor.m_material = vg::vg_materialStatic(); applyEntityMaterial(); }
@@ -734,6 +791,29 @@ int main() {
                         changed |= ImGui::DragFloat("##DistComp", &m.m_distance_compliance, 0.00005f, 0.0f, 0.02f, "%.6f");
                         ImGui::TextDisabled("Vol Compliance");
                         changed |= ImGui::DragFloat("##VolComp", &m.m_volume_compliance, 0.00001f, 0.0f, 0.01f, "%.6f");
+                        ImGui::TextDisabled("Yield Strain (0 = elastic)");
+                        changed |= ImGui::SliderFloat("##YieldStrain", &m.m_yield_strain, 0.0f, 0.30f, "%.3f");
+                        ImGui::TextDisabled("Plasticity Rate");
+                        changed |= ImGui::SliderFloat("##PlasticityRate", &m.m_plasticity_rate, 0.0f, 1.0f, "%.2f");
+                        ImGui::TextDisabled("Break Strain (0 = unbreakable)");
+                        changed |= ImGui::SliderFloat("##BreakStrain", &m.m_break_strain, 0.0f, 1.0f, "%.2f");
+
+                        vg::VG_Index intact = 0;
+                        vg::VG_Index broken = 0;
+                        vg::VG_Real max_dent = 0.0f;
+                        for (vg::VG_Index i = 0; i < sel->m_dist_count; ++i) {
+                            const vg::VG_DistanceConstraint& dc = solver.m_distance_constraints[sel->m_dist_begin + i];
+                            if (dc.m_broken != 0) {
+                                ++broken;
+                            } else {
+                                ++intact;
+                                if (dc.m_initial_rest_length_m > 1e-6f) {
+                                    const vg::VG_Real p = std::abs(dc.m_rest_length_m - dc.m_initial_rest_length_m) / dc.m_initial_rest_length_m;
+                                    max_dent = std::max(max_dent, p);
+                                }
+                            }
+                        }
+                        ImGui::TextWrapped("Beams: %u intact / %u broken  |  Max Dent: %.1f%%", intact, broken, max_dent * 100.0f);
                     }
                     ImGui::TextDisabled("Restitution");
                     changed |= ImGui::SliderFloat("##Restitution", &m.m_restitution, 0.0f, 1.0f);
@@ -744,6 +824,31 @@ int main() {
                     if (changed) {
                         applyEntityMaterial();
                     }
+                }
+
+                // --- Impulse / Launch ---
+                if (ImGui::CollapsingHeader("Impulse / Launch", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    ImGui::TextDisabled("Launch Speed (m/s)");
+                    ImGui::DragFloat("##LaunchSpeed", &launch_speed_mps, 0.25f, 0.5f, 60.0f, "%.1f");
+                    auto applyLaunch = [&](vg::VG_Real vx) {
+                        if (is_rigid) {
+                            const vg::VG_Size r_idx = static_cast<vg::VG_Size>(sel->m_rigid_index);
+                            if (rigid_bodies.m_inv_masses[r_idx] > 0.0f) {
+                                rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(r_idx));
+                                rigid_bodies.m_linear_velocities[r_idx] = vg::VG_Vec3(vx, 0.0f, 0.0f);
+                            }
+                        } else if (is_soft) {
+                            for (vg::VG_Index i = 0; i < sel->m_particle_count; ++i) {
+                                const vg::VG_Size p_idx = sel->m_particle_begin + i;
+                                if (particles.m_inv_masses[p_idx] > 0.0f) {
+                                    particles.m_velocities[p_idx] = vg::VG_Vec3(vx, 0.0f, 0.0f);
+                                }
+                            }
+                        }
+                    };
+                    if (ImGui::Button("Launch +X")) { applyLaunch(launch_speed_mps); }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Launch -X")) { applyLaunch(-launch_speed_mps); }
                 }
                 ImGui::Separator();
             } else {
@@ -1055,7 +1160,10 @@ int main() {
                                 // Recalcular rest_length y rest_volume tras escalar para no inyectar energía elástica
                                 for (vg::VG_Index i = 0; i < sel->m_dist_count; ++i) {
                                     vg::VG_DistanceConstraint& c = solver.m_distance_constraints[sel->m_dist_begin + i];
-                                    c.m_rest_length_m = glm::length(particles.m_positions[c.m_idx_a] - particles.m_positions[c.m_idx_b]);
+                                    const vg::VG_Real new_len = glm::length(particles.m_positions[c.m_idx_a] - particles.m_positions[c.m_idx_b]);
+                                    c.m_initial_rest_length_m = new_len;
+                                    c.m_rest_length_m = new_len;
+                                    c.m_broken = 0;
                                 }
                                 for (vg::VG_Index i = 0; i < sel->m_vol_count; ++i) {
                                     vg::VG_VolumeConstraint& c = solver.m_volume_constraints[sel->m_vol_begin + i];
