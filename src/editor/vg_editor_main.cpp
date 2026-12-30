@@ -1,3 +1,4 @@
+#include "vg/vg_active_ragdoll.hpp"
 #include "vg/vg_animation_clip.hpp"
 #include "vg/vg_biomechanics.hpp"
 #include "vg/vg_camera_track.hpp"
@@ -456,10 +457,16 @@ int main(int argc, char** argv) {
     vg::VG_RigidBodySystem snap_rigids;
     vg::VG_BiomechSystem biomech_system;
     vg::VG_BiomechRigBinding biomech_binding;
+    vg::VG_ActiveRagdollController active_ragdoll;
+    vg::VG_TimelineEventTrack timeline_events;
+    float timeline_sim_sec = 0.0f;
+    float new_event_time_sec = 1.5f;
     vg::VG_FleshLayer biomech_flesh;
     std::vector<vg::VG_Vec3> flesh_deformed_pos;
     vg::VG_BiomechSystem snap_biomech;
     vg::VG_BiomechRigBinding snap_biomech_binding;
+    vg::VG_ActiveRagdollController snap_active_ragdoll;
+    vg::VG_Vec3 snap_gravity{0.0f, -9.81f, 0.0f};
     vg::VG_AnatomyLayerSettings anatomy_layers;
     bool show_biomech_overlay = false;
     bool show_biomech_hitboxes = false;
@@ -476,6 +483,8 @@ int main(int argc, char** argv) {
         snap_rigids = rigid_bodies;
         snap_biomech = biomech_system;
         snap_biomech_binding = biomech_binding;
+        snap_active_ragdoll = active_ragdoll;
+        snap_gravity = solver.m_gravity;
         snap_dist = solver.m_distance_constraints;
         snap_vol = solver.m_volume_constraints;
         snap_tris = solver.m_surface_triangles;
@@ -667,7 +676,11 @@ int main(int argc, char** argv) {
             vg::vg_skinMeshCpu(rig_preview.m_asset.m_mesh, rig_preview.m_skin_mats, rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
             biomech_flesh.initFromMesh(rig_preview.m_asset.m_mesh, rig_preview.m_asset.m_armature, rig_preview.m_skinned_pos);
             rig_preview_gpu.updateDynamicVertices(rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
+            active_ragdoll.init(rigid_bodies, biomech_binding);
+            active_ragdoll.m_behavior = vg::VG_RagdollBehavior::StandBalance;
         }
+        timeline_sim_sec = 0.0f;
+        timeline_events.resetFiredFlags();
 
         // Configurar capas anatómicas en modo Écorché completo (músculos estriados + esqueleto + tendones + ligamentos)
         anatomy_layers.m_skin_mode = 0;
@@ -739,6 +752,10 @@ int main(int argc, char** argv) {
         rigid_bodies = snap_rigids;
         biomech_system = snap_biomech;
         biomech_binding = snap_biomech_binding;
+        active_ragdoll = snap_active_ragdoll;
+        solver.m_gravity = snap_gravity;
+        timeline_sim_sec = 0.0f;
+        timeline_events.resetFiredFlags();
         solver.m_distance_constraints = snap_dist;
         solver.m_volume_constraints = snap_vol;
         solver.m_surface_triangles = snap_tris;
@@ -818,10 +835,17 @@ int main(int argc, char** argv) {
                 biomech_system.setMuscleActivationByKeyword("erector", 0.65f);
             }
             while (accumulator_sec >= fixed_dt_sec) {
+                timeline_events.evaluate(timeline_sim_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
                     if (drive_mode && vehicle_drive.m_entity_id == scene.m_selected_id) {
                         vg::vg_stepVehicleDrive(vehicle_drive, particles, v_input, solver.m_ground_y_m, sub_dt);
+                    }
+                    if (active_ragdoll.m_active && biomech_binding.m_active) {
+                        active_ragdoll.step(
+                            rigid_bodies, biomech_system, biomech_binding, solver.m_ground_y_m,
+                            static_level_active ? &static_level_bvh : nullptr, sub_dt
+                        );
                     }
                     solver.step(particles, sub_dt, 1);
                     vg::vg_stepRigidBodiesWithConstraints(
@@ -838,6 +862,7 @@ int main(int argc, char** argv) {
                     vg::vg_solveRigidParticleCollisions(rigid_bodies, particles, solver.m_particle_radius_m, 0.45f);
                 }
                 accumulator_sec -= fixed_dt_sec;
+                timeline_sim_sec += fixed_dt_sec;
                 ++physics_steps;
                 if (anim_recording) {
                     anim_clip.recordFrame(anim_time_sec, physics_steps, scene, particles, rigid_bodies);
@@ -1917,17 +1942,54 @@ int main(int argc, char** argv) {
                         rig_preview.m_asset.m_armature.computeSkinMatrices(rig_preview.m_global_pose, rig_preview.m_skin_mats);
                         vg::vg_skinMeshCpu(rig_preview.m_asset.m_mesh, rig_preview.m_skin_mats, rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
                         biomech_flesh.initFromMesh(rig_preview.m_asset.m_mesh, rig_preview.m_asset.m_armature, rig_preview.m_skinned_pos);
+                        active_ragdoll.init(rigid_bodies, biomech_binding);
+                        active_ragdoll.m_behavior = vg::VG_RagdollBehavior::StandBalance;
                         has_play_snapshot = false;
                     }
                     if (biomech_binding.m_active) {
                         ImGui::SameLine();
                         if (ImGui::Button("Push Chest")) {
-                            const vg::VG_Size chest_bone = std::min<vg::VG_Size>(2, biomech_binding.m_bone_to_rigid.size() - 1);
+                            const vg::VG_Size chest_bone = (active_ragdoll.m_chest_bone >= 0)
+                                ? static_cast<vg::VG_Size>(active_ragdoll.m_chest_bone)
+                                : std::min<vg::VG_Size>(2, biomech_binding.m_bone_to_rigid.size() - 1);
                             const vg::VG_Index rb_idx = biomech_binding.m_bone_to_rigid[chest_bone];
                             if (rb_idx < rigid_bodies.size()) {
                                 rigid_bodies.wakeAll();
-                                rigid_bodies.m_linear_velocities[rb_idx] += vg::VG_Vec3(3.2f, 0.6f, 1.4f);
+                                const vg::VG_Vec3 imp(3.8f, 0.4f, 1.5f);
+                                rigid_bodies.m_linear_velocities[rb_idx] += imp;
+                                if (active_ragdoll.m_pelvis_bone >= 0 &&
+                                    static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone) < biomech_binding.m_bone_to_rigid.size()) {
+                                    const vg::VG_Index prb = biomech_binding.m_bone_to_rigid[static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone)];
+                                    if (prb < rigid_bodies.size()) {
+                                        rigid_bodies.m_linear_velocities[prb] += imp * 0.45f;
+                                    }
+                                }
+                                active_ragdoll.m_balance_health = std::max(0.10f, active_ragdoll.m_balance_health - 0.55f);
                             }
+                        }
+
+                        if (active_ragdoll.m_active) {
+                            ImGui::Separator();
+                            ImGui::TextDisabled("Active Ragdoll (Euphoria Balance & Gait)");
+                            int beh_idx = static_cast<int>(active_ragdoll.m_behavior);
+                            if (ImGui::Combo("##RagdollBehavior", &beh_idx, "Passive (Limp)\0Stand & Balance\0Walk Cycle\0Impact Brace\0")) {
+                                active_ragdoll.m_behavior = static_cast<vg::VG_RagdollBehavior>(beh_idx);
+                                if (active_ragdoll.m_behavior != vg::VG_RagdollBehavior::Passive) {
+                                    rigid_bodies.wakeAll();
+                                }
+                            }
+                            ImGui::TextDisabled("Balance Integrity");
+                            ImGui::ProgressBar(active_ragdoll.m_balance_health, ImVec2(-FLT_MIN, 0.0f));
+                            ImGui::TextDisabled("Motor Strength");
+                            ImGui::SliderFloat("##MotorStrength", &active_ragdoll.m_motor_strength, 0.0f, 2.0f, "%.2f");
+                            ImGui::TextDisabled("Walk Speed (m/s)");
+                            ImGui::SliderFloat("##WalkSpeed", &active_ragdoll.m_walk_speed_mps, 0.3f, 2.4f, "%.2f");
+                            float yaw_deg = glm::degrees(active_ragdoll.m_facing_yaw_rad);
+                            ImGui::TextDisabled("Facing Heading (deg)");
+                            if (ImGui::SliderFloat("##WalkYaw", &yaw_deg, -180.0f, 180.0f, "%.0f deg")) {
+                                active_ragdoll.m_facing_yaw_rad = glm::radians(yaw_deg);
+                            }
+                            ImGui::Checkbox("Auto Balance Recovery", &active_ragdoll.m_auto_recover);
                         }
                         if (!biomech_system.m_muscles.empty()) {
                             ImGui::TextDisabled("Active Muscle Presets");
@@ -2197,6 +2259,54 @@ int main(int argc, char** argv) {
                 }
             } else {
                 ImGui::TextDisabled("Pulsa 'Rec Keyframes' para grabar la simulacion en RAM.");
+            }
+
+            ImGui::Separator();
+            ImGui::Text("Choreography Events (t=%.2fs | %zu events)", timeline_sim_sec, timeline_events.m_events.size());
+            ImGui::SetNextItemWidth(75.0f);
+            ImGui::DragFloat("Ev Time", &new_event_time_sec, 0.1f, 0.0f, 60.0f, "%.1fs");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Walk")) {
+                timeline_events.addEvent({new_event_time_sec, vg::VG_TimelineEventType::RagdollBehavior, vg::VG_Vec3(0.0f), vg::VG_RagdollBehavior::WalkCycle, 0});
+                new_event_time_sec += 1.5f;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Shove")) {
+                timeline_events.addEvent({new_event_time_sec, vg::VG_TimelineEventType::RagdollChestImpulse, vg::VG_Vec3(4.2f, 0.3f, 1.2f), vg::VG_RagdollBehavior::ImpactBrace, 0});
+                new_event_time_sec += 1.5f;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Ragdoll")) {
+                timeline_events.addEvent({new_event_time_sec, vg::VG_TimelineEventType::RagdollBehavior, vg::VG_Vec3(0.0f), vg::VG_RagdollBehavior::Passive, 0});
+                new_event_time_sec += 1.5f;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Low-G")) {
+                timeline_events.addEvent({new_event_time_sec, vg::VG_TimelineEventType::GravityChange, vg::VG_Vec3(0.0f, -2.5f, 0.0f), vg::VG_RagdollBehavior::StandBalance, 0});
+                new_event_time_sec += 1.5f;
+            }
+            if (!timeline_events.m_events.empty()) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Clear Evs")) {
+                    timeline_events.clear();
+                }
+                for (vg::VG_Size ei = 0; ei < timeline_events.m_events.size(); ++ei) {
+                    const auto& ev = timeline_events.m_events[ei];
+                    const char* ename = (ev.m_type == vg::VG_TimelineEventType::RagdollChestImpulse) ? "Shove"
+                                      : (ev.m_type == vg::VG_TimelineEventType::GravityChange) ? "Gravity"
+                                      : (ev.m_target_behavior == vg::VG_RagdollBehavior::WalkCycle ? "Walk"
+                                        : (ev.m_target_behavior == vg::VG_RagdollBehavior::Passive ? "Limp" : "Stand"));
+                    ImGui::PushID(static_cast<int>(ei) + 8400);
+                    ImGui::Text("%s@%.1fs%s", ename, ev.m_time_sec, ev.m_fired ? "*" : "");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("x")) {
+                        timeline_events.m_events.erase(timeline_events.m_events.begin() + static_cast<std::ptrdiff_t>(ei));
+                        ImGui::PopID();
+                        break;
+                    }
+                    if (ei + 1 < timeline_events.m_events.size()) ImGui::SameLine();
+                    ImGui::PopID();
+                }
             }
 
             ImGui::Separator();
