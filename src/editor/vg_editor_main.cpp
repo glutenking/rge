@@ -669,12 +669,13 @@ int main(int argc, char** argv) {
             rig_preview_gpu.updateDynamicVertices(rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
         }
 
-        // Configurar capas anatómicas en modo Écorché + silueta X-Ray e iluminación de estudio PBR
-        anatomy_layers.m_skin_mode = 1;
+        // Configurar capas anatómicas en modo Écorché completo (músculos estriados + esqueleto + tendones + ligamentos)
+        anatomy_layers.m_skin_mode = 0;
         anatomy_layers.m_show_bones = true;
         anatomy_layers.m_show_muscles = true;
         anatomy_layers.m_show_tendons = true;
         anatomy_layers.m_show_ligaments = true;
+        anatomy_layers.m_show_physics_fibers = false;
         show_biomech_overlay = false;
         show_biomech_hitboxes = false;
         demo_muscle_wave = true;
@@ -682,9 +683,12 @@ int main(int argc, char** argv) {
 
         pbr_cfg.m_enabled = true;
         pbr_cfg.m_shadows_enabled = true;
+        pbr_cfg.m_normal_strength = 1.0f;
+        pbr_cfg.m_sss_strength = 1.0f;
+        pbr_cfg.m_rim_strength = 0.36f;
         pbr_cfg.m_point_light_enabled = true;
         pbr_cfg.m_point_light_pos = {1.8f, 2.2f, 2.4f};
-        pbr_cfg.m_point_light_intensity = 14.0f;
+        pbr_cfg.m_point_light_intensity = 15.0f;
         pbr_cfg.m_exposure = 1.15f;
 
         camera.position = {1.45f, 1.32f, 2.45f};
@@ -938,10 +942,16 @@ int main(int argc, char** argv) {
             }
             pbr_renderer.drawRigidBodies(rigid_bodies, true, skip_bone_boxes);
             if (biomech_binding.m_active) {
-                pbr_renderer.drawAnatomicalHuman(rigid_bodies, biomech_system, biomech_binding, anatomy_layers, true);
+                pbr_renderer.drawAnatomicalPhysicsExtras(
+                    rigid_bodies, biomech_system, biomech_binding, anatomy_layers,
+                    rig_preview_gpu.m_has_anatomical_layers, true
+                );
             }
-            if (rig_preview.m_active && (!biomech_binding.m_active || anatomy_layers.m_skin_mode == 2)) {
-                pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, true);
+            if (rig_preview.m_active) {
+                const vg::VG_AnatomyLayerSettings* filter = biomech_binding.m_active ? &anatomy_layers : nullptr;
+                if (rig_preview_gpu.m_has_anatomical_layers || !biomech_binding.m_active || anatomy_layers.m_skin_mode == 2) {
+                    pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, true, filter);
+                }
             }
             pbr_renderer.endShadowPass();
         }
@@ -959,17 +969,27 @@ int main(int argc, char** argv) {
             }
             pbr_renderer.drawRigidBodies(rigid_bodies, false, skip_bone_boxes);
             if (biomech_binding.m_active) {
-                pbr_renderer.drawAnatomicalHuman(rigid_bodies, biomech_system, biomech_binding, anatomy_layers, false);
+                pbr_renderer.drawAnatomicalPhysicsExtras(
+                    rigid_bodies, biomech_system, biomech_binding, anatomy_layers,
+                    rig_preview_gpu.m_has_anatomical_layers, false
+                );
             }
             if (rig_preview.m_active) {
-                if (!biomech_binding.m_active || anatomy_layers.m_skin_mode == 2) {
-                    pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, false);
-                } else if (anatomy_layers.m_skin_mode == 1) {
-                    // Silueta translúcida X-Ray sobre huesos, músculos, tendones y ligamentos 3D
+                const vg::VG_AnatomyLayerSettings* filter = biomech_binding.m_active ? &anatomy_layers : nullptr;
+                const float mus_heat = biomech_binding.m_active ? biomech_system.averageMuscleActivation() : 0.0f;
+                if (rig_preview_gpu.m_has_anatomical_layers || !biomech_binding.m_active || anatomy_layers.m_skin_mode == 2) {
+                    pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, false, filter, mus_heat);
+                }
+                if (biomech_binding.m_active && anatomy_layers.m_skin_mode == 1) {
+                    // Silueta translúcida X-Ray solo de la sub-malla de piel (submesh 0) sobre el écorché esculpido
                     const auto& m_idx = rig_preview.m_asset.m_mesh.m_indices;
                     const auto& m_pos = rig_preview.m_skinned_pos;
-                    const Color xray_col{160, 215, 245, 58};
-                    for (vg::VG_Size ti = 0; ti + 2 < m_idx.size(); ti += 3) {
+                    const vg::VG_Size skin_start = !rig_preview.m_asset.m_mesh.m_submeshes.empty()
+                        ? rig_preview.m_asset.m_mesh.m_submeshes[0].m_index_offset : 0;
+                    const vg::VG_Size skin_end = !rig_preview.m_asset.m_mesh.m_submeshes.empty()
+                        ? (skin_start + rig_preview.m_asset.m_mesh.m_submeshes[0].m_index_count) : m_idx.size();
+                    const Color xray_col{165, 220, 250, 52};
+                    for (vg::VG_Size ti = skin_start; ti + 2 < skin_end && ti + 2 < m_idx.size(); ti += 3) {
                         const vg::VG_Index i0 = m_idx[ti];
                         const vg::VG_Index i1 = m_idx[ti + 1];
                         const vg::VG_Index i2 = m_idx[ti + 2];
@@ -1758,6 +1778,9 @@ int main(int argc, char** argv) {
                 }
                 ImGui::SliderFloat("Sun Intensity", &env_settings.m_sun_intensity, 0.2f, 2.5f, "%.2f");
                 ImGui::SliderFloat("Exposure (ACES)", &pbr_cfg.m_exposure, 0.4f, 2.4f, "%.2f");
+                ImGui::SliderFloat("Normal Map Depth", &pbr_cfg.m_normal_strength, 0.0f, 2.0f, "%.2f");
+                ImGui::SliderFloat("Subsurface (SSS)", &pbr_cfg.m_sss_strength, 0.0f, 2.0f, "%.2f");
+                ImGui::SliderFloat("Studio Rim Light", &pbr_cfg.m_rim_strength, 0.0f, 1.0f, "%.2f");
                 ImGui::SliderFloat("Ambient Sky IBL", &pbr_cfg.m_ambient_strength, 0.05f, 1.5f, "%.2f");
                 ImGui::ColorEdit3("Sky Zenith", &env_settings.m_sky_zenith_rgb.x);
                 ImGui::ColorEdit3("Sky Horizon", &env_settings.m_sky_horizon_rgb.x);
@@ -1852,6 +1875,7 @@ int main(int argc, char** argv) {
                     ImGui::Checkbox("3D Volumetric Muscles", &anatomy_layers.m_show_muscles);
                     ImGui::Checkbox("3D Collagen Tendons", &anatomy_layers.m_show_tendons);
                     ImGui::Checkbox("3D Joint Ligaments", &anatomy_layers.m_show_ligaments);
+                    ImGui::Checkbox("Show XPBD Physics Fibers", &anatomy_layers.m_show_physics_fibers);
                     ImGui::Checkbox("Debug Lines Overlay", &show_biomech_overlay);
                     ImGui::Checkbox("Show Bone Hitboxes", &show_biomech_hitboxes);
                     ImGui::Checkbox("Auto Demo Flex Wave (in Play)", &demo_muscle_wave);
