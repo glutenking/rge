@@ -2333,7 +2333,48 @@ int main(int argc, char** argv) {
                         if (ext == ".glb") {
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Rig")) {
+                                resetGrab();
+                                pinned_nodes.clear();
+                                is_playing = false;
+                                has_play_snapshot = false;
+                                clearBiomechAndRigState();
+                                scene.clear(particles, solver, rigid_bodies);
+                                rig_preview.m_offset = vg::VG_Vec3(0.0f, 0.0f, 0.0f);
+                                rig_preview.m_show_bones = false;
                                 rig_preview.load(rel, rig_preview_gpu);
+                                if (rig_preview.m_active && rig_preview.m_asset.hasArmature()) {
+                                    vg::vg_buildBiomechRigFromArmature(
+                                        rig_preview.m_asset.m_armature,
+                                        rigid_bodies,
+                                        biomech_system,
+                                        biomech_binding,
+                                        vg::VG_Vec3(0.0f, 0.02f, 0.0f),
+                                        1
+                                    );
+                                    // Aplicar perfil companion de CLYSM si existe (<nombre>.json junto al .glb)
+                                    std::filesystem::path profile_p(rel);
+                                    profile_p.replace_extension(".json");
+                                    if (std::filesystem::exists(profile_p)) {
+                                        vg::vg_applyClysmCharacterProfileJson(
+                                            profile_p.generic_string(),
+                                            rig_preview.m_asset.m_armature,
+                                            biomech_binding,
+                                            biomech_system
+                                        );
+                                    }
+                                    biomech_binding.syncGlobalPoseFromRigids(rigid_bodies, rig_preview.m_global_pose);
+                                    rig_preview.m_asset.m_armature.computeSkinMatrices(rig_preview.m_global_pose, rig_preview.m_skin_mats);
+                                    vg::vg_skinMeshCpu(rig_preview.m_asset.m_mesh, rig_preview.m_skin_mats, rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
+                                    biomech_flesh.initFromMesh(rig_preview.m_asset.m_mesh, rig_preview.m_asset.m_armature, rig_preview.m_skinned_pos);
+                                    rig_preview_gpu.updateDynamicVertices(rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
+                                    active_ragdoll.init(rigid_bodies, biomech_binding);
+                                    active_ragdoll.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+                                    camera.position = {1.55f, 1.32f, 2.35f};
+                                    camera.target = {0.0f, 0.88f, 0.0f};
+                                    camera.up = {0.0f, 1.0f, 0.0f};
+                                    syncOrbitFromCamera();
+                                }
+                                physics_steps = 0;
                             }
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Level")) {
@@ -2353,12 +2394,18 @@ int main(int argc, char** argv) {
                             }
                         }
                     } else if (ext == ".json") {
-                        ImGui::Text("[SCENE] %s", fname.c_str());
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Load")) {
-                            resetGrab();
-                            vg::vg_loadSceneJson(rel, scene, particles, solver, rigid_bodies);
-                            physics_steps = 0;
+                        std::filesystem::path sibling_glb = entry.path();
+                        sibling_glb.replace_extension(".glb");
+                        if (std::filesystem::exists(sibling_glb)) {
+                            ImGui::TextDisabled("[CLYSM] %s (auto con Rig)", fname.c_str());
+                        } else {
+                            ImGui::Text("[SCENE] %s", fname.c_str());
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Load")) {
+                                resetGrab();
+                                vg::vg_loadSceneJson(rel, scene, particles, solver, rigid_bodies);
+                                physics_steps = 0;
+                            }
                         }
                     }
                     ImGui::PopID();

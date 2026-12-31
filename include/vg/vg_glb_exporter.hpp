@@ -162,6 +162,7 @@ inline bool vg_exportBiomechGlb(
         int32_t m_pos_acc = -1;
         int32_t m_nrm_acc = -1;
         int32_t m_uv_acc = -1;
+        int32_t m_col_acc = -1;
         int32_t m_tan_acc = -1;
         int32_t m_joints_acc = -1;
         int32_t m_weights_acc = -1;
@@ -182,6 +183,7 @@ inline bool vg_exportBiomechGlb(
     if (has_mesh) {
         const bool exp_nrm = mesh.hasNormals();
         const bool exp_uv = mesh.hasUvs();
+        const bool exp_col = mesh.hasColors();
         const bool exp_tan = (mesh.m_tangents.size() == vcount);
         const uint32_t max_bone_idx = has_skin ? static_cast<uint32_t>(std::min<VG_Size>(bone_count - 1u, 65535u)) : 0u;
 
@@ -284,6 +286,20 @@ inline bool vg_exportBiomechGlb(
                 }
                 const int32_t uv_bv = writer.appendBytes(uv_buf.data(), uv_buf.size() * sizeof(float), 34962u);
                 ep.m_uv_acc = writer.addAccessor(uv_bv, 5126u, pvcount, "VEC2");
+            }
+
+            // COLOR_0 (UNSIGNED_BYTE 5121 normalized VEC4)
+            if (exp_col) {
+                std::vector<uint8_t> col_buf(pvcount * 4u);
+                for (VG_Size i = 0; i < pvcount; ++i) {
+                    const VG_Vec4& c = mesh.m_colors[orig_verts[i]];
+                    col_buf[i * 4u + 0u] = static_cast<uint8_t>(std::clamp(safeFloat(c.r, 1.0f) * 255.0f + 0.5f, 0.0f, 255.0f));
+                    col_buf[i * 4u + 1u] = static_cast<uint8_t>(std::clamp(safeFloat(c.g, 1.0f) * 255.0f + 0.5f, 0.0f, 255.0f));
+                    col_buf[i * 4u + 2u] = static_cast<uint8_t>(std::clamp(safeFloat(c.b, 1.0f) * 255.0f + 0.5f, 0.0f, 255.0f));
+                    col_buf[i * 4u + 3u] = static_cast<uint8_t>(std::clamp(safeFloat(c.a, 1.0f) * 255.0f + 0.5f, 0.0f, 255.0f));
+                }
+                const int32_t col_bv = writer.appendBytes(col_buf.data(), col_buf.size(), 34962u);
+                ep.m_col_acc = writer.addAccessor(col_bv, 5121u, pvcount, "VEC4");
             }
 
             // TANGENT
@@ -612,6 +628,7 @@ inline bool vg_exportBiomechGlb(
             os << "{\"attributes\":{\"POSITION\":" << ep.m_pos_acc;
             if (ep.m_nrm_acc >= 0) os << ",\"NORMAL\":" << ep.m_nrm_acc;
             if (ep.m_uv_acc >= 0) os << ",\"TEXCOORD_0\":" << ep.m_uv_acc;
+            if (ep.m_col_acc >= 0) os << ",\"COLOR_0\":" << ep.m_col_acc;
             if (ep.m_tan_acc >= 0) os << ",\"TANGENT\":" << ep.m_tan_acc;
             if (ep.m_joints_acc >= 0) os << ",\"JOINTS_0\":" << ep.m_joints_acc;
             if (ep.m_weights_acc >= 0) os << ",\"WEIGHTS_0\":" << ep.m_weights_acc;
@@ -731,6 +748,7 @@ inline bool vg_exportBiomechGlb(
         const GlbAccessor& acc = writer.m_accessors[i];
         os << "{\"bufferView\":" << acc.m_buffer_view
            << ",\"componentType\":" << acc.m_component_type
+           << (acc.m_component_type == 5121u ? ",\"normalized\":true" : "")
            << ",\"count\":" << acc.m_count
            << ",\"type\":\"" << acc.m_type << "\"";
         if (acc.m_has_min_max) {

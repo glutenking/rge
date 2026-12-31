@@ -9,6 +9,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -798,8 +801,16 @@ inline bool vg_buildBiomechRigFromArmature(
         const bool is_hand = (lname.find("hand") != std::string::npos);
         const bool is_leg = (lname.find("thigh") != std::string::npos || lname.find("shin") != std::string::npos || lname.find("leg") != std::string::npos);
         const bool is_foot = (lname.find("foot") != std::string::npos);
+        const bool is_toe = (lname.find("toe") != std::string::npos);
+        const bool is_shoulder = (lname.find("shoulder") != std::string::npos || lname.find("clavicle") != std::string::npos);
+        const bool is_secondary =
+            (lname.find("hair") != std::string::npos ||
+             lname.find("skirt") != std::string::npos ||
+             lname.find("scarf") != std::string::npos ||
+             lname.find("cape") != std::string::npos ||
+             lname.find("tail") != std::string::npos);
         const bool is_neck = (lname.find("neck") != std::string::npos);
-        const bool is_torso = (lname.find("pelvis") != std::string::npos || lname.find("spine") != std::string::npos || lname.find("chest") != std::string::npos);
+        const bool is_torso = (lname.find("pelvis") != std::string::npos || lname.find("hips") != std::string::npos || lname.find("spine") != std::string::npos || lname.find("chest") != std::string::npos);
         const bool is_head = (lname.find("head") != std::string::npos);
 
         if (is_foot) {
@@ -853,10 +864,22 @@ inline bool vg_buildBiomechRigFromArmature(
         VG_Vec3 half_extents(radius, std::max(0.05f, seg_len * 0.48f), radius);
         VG_Vec3 center_w = head_w + tail_dir * (seg_len * 0.5f);
 
-        if (is_torso) {
+        if (is_secondary) {
+            half_extents = VG_Vec3(0.022f, std::clamp(seg_len * 0.45f, 0.03f, 0.08f), 0.022f);
+            mass_kg = 0.12f;
+            shaft_r = 0.008f;
+        } else if (is_toe) {
+            half_extents = VG_Vec3(0.038f, 0.045f, 0.022f);
+            mass_kg = 0.25f;
+            shaft_r = 0.010f;
+        } else if (is_shoulder) {
+            half_extents = VG_Vec3(0.040f, std::max(0.045f, seg_len * 0.45f), 0.040f);
+            mass_kg = 0.85f;
+            shaft_r = 0.014f;
+        } else if (is_torso) {
             half_extents = VG_Vec3(0.145f, std::max(0.075f, seg_len * 0.48f), 0.095f);
             mass_kg = (lname.find("chest") != std::string::npos) ? 14.5f : 11.0f;
-            shaft_r = (lname.find("pelvis") != std::string::npos) ? 0.032f : 0.024f;
+            shaft_r = (lname.find("pelvis") != std::string::npos || lname.find("hips") != std::string::npos) ? 0.032f : 0.024f;
         } else if (is_neck) {
             half_extents = VG_Vec3(0.048f, std::max(0.045f, seg_len * 0.48f), 0.048f);
             mass_kg = 1.6f;
@@ -932,7 +955,35 @@ inline bool vg_buildBiomechRigFromArmature(
         shared_ortho_w = glm::normalize(shared_ortho_w);
 
         const std::string lname = detail::toLowerCopy(armature.m_bones[i].m_name);
-        if (lname.find("shin") != std::string::npos || lname.find("knee") != std::string::npos) {
+        const bool is_sec_joint =
+            (lname.find("hair") != std::string::npos ||
+             lname.find("skirt") != std::string::npos ||
+             lname.find("scarf") != std::string::npos ||
+             lname.find("cape") != std::string::npos ||
+             lname.find("tail") != std::string::npos);
+        const bool is_toe_joint = (lname.find("toe") != std::string::npos);
+        const bool is_shoulder_joint = (lname.find("shoulder") != std::string::npos || lname.find("clavicle") != std::string::npos);
+        if (is_sec_joint) {
+            // Huesos secundarios (pelo, falda, bufanda): cono elástico ligero con amortiguamiento suave
+            joint.m_type = VG_JointType::ConeTwist;
+            joint.m_local_axis_a = qa_inv * shared_axis_w;
+            joint.m_local_axis_b = qb_inv * shared_axis_w;
+            joint.m_local_ortho_a = qa_inv * shared_ortho_w;
+            joint.m_local_ortho_b = qb_inv * shared_ortho_w;
+            joint.m_swing_limit_rad = 0.65f;
+            joint.m_twist_limit_rad = 0.35f;
+            joint.m_ang_compliance = 0.0020f;
+            joint.m_angular_damping = 0.12f;
+        } else if (is_toe_joint || is_shoulder_joint) {
+            joint.m_type = VG_JointType::ConeTwist;
+            joint.m_local_axis_a = qa_inv * shared_axis_w;
+            joint.m_local_axis_b = qb_inv * shared_axis_w;
+            joint.m_local_ortho_a = qa_inv * shared_ortho_w;
+            joint.m_local_ortho_b = qb_inv * shared_ortho_w;
+            joint.m_swing_limit_rad = is_shoulder_joint ? 0.28f : 0.42f;
+            joint.m_twist_limit_rad = 0.20f;
+        } else if (lname.find("shin") != std::string::npos || lname.find("knee") != std::string::npos ||
+                   lname.find("lowerleg") != std::string::npos || lname.find("lower_leg") != std::string::npos) {
             // Rodilla: bisagra en eje X (flexiona hacia atrás [0°, 130°])
             joint.m_type = VG_JointType::Hinge;
             const VG_Vec3 knee_hinge_w(1.0f, 0.0f, 0.0f);
@@ -942,14 +993,15 @@ inline bool vg_buildBiomechRigFromArmature(
             joint.m_local_ortho_b = qb_inv * knee_hinge_w;
             joint.m_hinge_min_rad = -0.05f;
             joint.m_hinge_max_rad = 2.25f;
-        } else if (lname.find("forearm") != std::string::npos || lname.find("elbow") != std::string::npos) {
+        } else if (lname.find("forearm") != std::string::npos || lname.find("elbow") != std::string::npos ||
+                   lname.find("lowerarm") != std::string::npos || lname.find("lower_arm") != std::string::npos) {
             // Codo: detectar automáticamente brazo en A-pose (cuelga en -Y -> bisagra en -X flexiona hacia +Z)
             // vs brazo en T-pose (extiende en +/-X -> bisagra en Y)
             joint.m_type = VG_JointType::Hinge;
             const bool a_pose_arm = (std::abs(shared_axis_w.y) > 0.5f);
             const VG_Vec3 elbow_hinge_w = a_pose_arm
                 ? VG_Vec3(-1.0f, 0.0f, 0.0f)
-                : VG_Vec3(0.0f, (lname.find("_l") != std::string::npos) ? 1.0f : -1.0f, 0.0f);
+                : VG_Vec3(0.0f, (lname.find("_l") != std::string::npos || lname.find("left") != std::string::npos) ? 1.0f : -1.0f, 0.0f);
             joint.m_local_axis_a = qa_inv * shared_axis_w;
             joint.m_local_axis_b = qb_inv * shared_axis_w;
             joint.m_local_ortho_a = qa_inv * elbow_hinge_w;
@@ -1002,6 +1054,11 @@ inline bool vg_buildBiomechRigFromArmature(
             joint.m_twist_limit_rad = 0.75f;
         }
         biomech.m_joints.push_back(joint);
+
+        // No añadir ligamentos colaterales pesados ni músculos a huesos secundarios (pelo, falda, bufanda, dedos)
+        if (is_sec_joint || is_toe_joint) {
+            continue;
+        }
 
         // Par de ligamentos colaterales estabilizando la cápsula articular (dimensiones anatómicas por articulación)
         const bool is_foot_joint = (lname.find("foot") != std::string::npos);
@@ -1174,6 +1231,103 @@ inline bool vg_buildBiomechRigFromArmature(
 
     out_binding.m_active = true;
     return true;
+}
+
+// Aplica los parámetros de huesos secundarios ("springs": limit, stiffness, drag) de un perfil JSON de CLYSM (ej. brisa.json).
+inline bool vg_applyClysmCharacterProfileJson(
+    const std::string& json_path,
+    const VG_Armature& armature,
+    const VG_BiomechRigBinding& binding,
+    VG_BiomechSystem& biomech
+) {
+    if (!binding.m_active || armature.empty()) return false;
+    std::ifstream in(json_path);
+    if (!in.is_open()) return false;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+
+    const size_t sp_key = text.find("\"springs\"");
+    if (sp_key == std::string::npos) return false;
+    const size_t arr_l = text.find('[', sp_key);
+    if (arr_l == std::string::npos) return false;
+
+    int depth = 0;
+    size_t arr_r = std::string::npos;
+    for (size_t i = arr_l; i < text.size(); ++i) {
+        if (text[i] == '[') ++depth;
+        else if (text[i] == ']') {
+            --depth;
+            if (depth == 0) { arr_r = i; break; }
+        }
+    }
+    if (arr_r == std::string::npos) return false;
+
+    auto extractNum = [](const std::string& obj, const char* key, VG_Real fallback) -> VG_Real {
+        const std::string pat = std::string("\"") + key + "\"";
+        size_t p = obj.find(pat);
+        if (p == std::string::npos) return fallback;
+        p = obj.find(':', p + pat.size());
+        if (p == std::string::npos) return fallback;
+        ++p;
+        while (p < obj.size() && std::isspace(static_cast<unsigned char>(obj[p]))) ++p;
+        char* endp = nullptr;
+        const float v = std::strtof(obj.c_str() + p, &endp);
+        return (endp != obj.c_str() + p && std::isfinite(v)) ? static_cast<VG_Real>(v) : fallback;
+    };
+
+    bool applied_any = false;
+    size_t i = arr_l + 1;
+    while (i < arr_r) {
+        if (text[i] != '{') { ++i; continue; }
+        int bdepth = 0;
+        size_t obj_r = i;
+        while (obj_r < arr_r) {
+            if (text[obj_r] == '{') ++bdepth;
+            else if (text[obj_r] == '}') {
+                --bdepth;
+                if (bdepth == 0) break;
+            }
+            ++obj_r;
+        }
+        const std::string obj = text.substr(i, obj_r - i + 1);
+        i = obj_r + 1;
+
+        const VG_Real stiffness = extractNum(obj, "stiffness", 60.0f);
+        const VG_Real drag = extractNum(obj, "drag", 2.0f);
+        const VG_Real limit_deg = extractNum(obj, "limit", 35.0f);
+
+        // Extraer nombres dentro de "bones": [...]
+        const size_t bk = obj.find("\"bones\"");
+        if (bk == std::string::npos) continue;
+        const size_t bl = obj.find('[', bk);
+        const size_t br = (bl != std::string::npos) ? obj.find(']', bl) : std::string::npos;
+        if (bl == std::string::npos || br == std::string::npos) continue;
+
+        size_t p = bl + 1;
+        while (p < br) {
+            const size_t q1 = obj.find('"', p);
+            if (q1 == std::string::npos || q1 >= br) break;
+            const size_t q2 = obj.find('"', q1 + 1);
+            if (q2 == std::string::npos || q2 >= br) break;
+            const std::string bname = detail::toLowerCopy(obj.substr(q1 + 1, q2 - q1 - 1));
+            p = q2 + 1;
+
+            for (VG_Size bi = 0; bi < armature.boneCount() && bi < binding.m_bone_to_rigid.size(); ++bi) {
+                if (detail::toLowerCopy(armature.m_bones[bi].m_name) != bname) continue;
+                const VG_Index rb = binding.m_bone_to_rigid[bi];
+                for (VG_JointConstraint& j : biomech.m_joints) {
+                    if (j.m_body_b == rb) {
+                        j.m_swing_limit_rad = glm::radians(std::clamp(limit_deg, 10.0f, 85.0f));
+                        j.m_ang_compliance = std::clamp(0.12f / std::max(stiffness, 10.0f), 0.0005f, 0.01f);
+                        j.m_angular_damping = std::clamp(drag * 0.055f, 0.05f, 0.35f);
+                        applied_any = true;
+                    }
+                }
+            }
+        }
+    }
+    return applied_any;
 }
 
 } // namespace vg

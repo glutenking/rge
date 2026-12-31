@@ -2750,6 +2750,85 @@ void testMotionGraphTransitionsBlendAndJsonRoundtrip() {
     check(ok, "motion_graph_transitions_blend_and_roundtrip", "(derived blend, transitions, JSON roundtrip, or physics execution failed)");
 }
 
+void testClysmBrisaImportColorsAndWalk() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/brisa.glb", asset)) {
+        check(false, "clysm_brisa_import_colors_and_walk", "(could not load assets/brisa.glb)");
+        return;
+    }
+
+    bool ok = (asset.m_armature.boneCount() == 32u) &&
+              (asset.m_mesh.m_submeshes.size() == 6u) &&
+              asset.m_mesh.hasColors() &&
+              asset.m_mesh.hasSkinning();
+
+    // Verificar que COLOR_0 contiene colores reales (no todo blanco)
+    bool has_non_white = false;
+    for (const vg::VG_Vec4& c : asset.m_mesh.m_colors) {
+        if (c.r < 0.95f || c.g < 0.95f || c.b < 0.95f) {
+            has_non_white = true;
+            break;
+        }
+    }
+    if (!has_non_white) ok = false;
+
+    vg::VG_Scene sc;
+    vg::VG_ParticleSystem pts;
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(40);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+    const bool profile_ok = vg::vg_applyClysmCharacterProfileJson("assets/brisa.json", asset.m_armature, binding, biomech);
+    if (!profile_ok) ok = false;
+
+    vg::VG_ActiveRagdollController ctrl;
+    if (!ctrl.init(bodies, binding) || ctrl.m_pelvis_bone < 0 || ctrl.m_foot_l_bone < 0 || ctrl.m_foot_r_bone < 0) {
+        ok = false;
+    }
+    ctrl.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+    ctrl.m_walk_speed_mps = 1.20f;
+
+    vg::VG_AnimationClip clip;
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    const vg::VG_Real h = dt / 8.0f;
+    for (int f = 0; f < 60; ++f) {
+        for (int s = 0; s < 8; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, h);
+            vg::vg_stepRigidBodiesWithConstraints(bodies, {0.0f, -9.81f, 0.0f}, 0.0f, h, 1,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real sub_h) {
+                    ctrl.solvePoseMotorsXPBD(rb, binding, sub_h);
+                    biomech.solve(rb, sub_h);
+                });
+        }
+        if (f % 10 == 0) {
+            clip.recordFrame(static_cast<vg::VG_Real>(f) * dt, static_cast<uint64_t>(f), sc, pts, bodies, &asset.m_armature, &binding, &biomech, &ctrl);
+        }
+    }
+
+    const vg::VG_Index rb_pelvis = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)];
+    const vg::VG_Vec3 final_p = bodies.m_positions[rb_pelvis];
+    if (!std::isfinite(final_p.y) || final_p.y < 0.65f || final_p.z < 0.40f) {
+        std::printf("  [diag] brisa walk: final_p=(%.2f, %.2f, %.2f)\n", final_p.x, final_p.y, final_p.z);
+        ok = false;
+    }
+
+    // Exportar .glb animado de Brisa y comprobar que conserva COLOR_0 y 32 huesos animados
+    const std::string tmp_glb = (std::filesystem::temp_directory_path() / "vg_test_brisa_anim.glb").string();
+    vg::VG_GlbAsset reloaded;
+    if (!vg::vg_exportBiomechGlb(tmp_glb, asset, clip) ||
+        !vg::vg_loadGlbAsset(tmp_glb, reloaded) ||
+        !reloaded.m_mesh.hasColors() ||
+        reloaded.m_armature.boneCount() != 32u ||
+        reloaded.m_animations.empty()) {
+        std::printf("  [diag] brisa GLB roundtrip failed\n");
+        ok = false;
+    }
+    std::filesystem::remove(tmp_glb);
+
+    check(ok, "clysm_brisa_import_colors_and_walk", "(brisa.glb COLOR_0, brisa.json springs, walk, or GLB export failed)");
+}
+
 } // namespace
 
 int runExportSquarePatrolDemo() {
@@ -2879,9 +2958,10 @@ int main(int argc, char** argv) {
     testGlbExportEdgeCases();
     testStanceFootNoSliding();
     testMotionGraphTransitionsBlendAndJsonRoundtrip();
+    testClysmBrisaImportColorsAndWalk();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (43/43)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (44/44)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
