@@ -2872,6 +2872,87 @@ void testSceneRemoveEntityReindexesCleanly() {
     check(ok, "scene_remove_entity_reindexes_cleanly", "(rigid/soft deletion or SoA reindexing failed)");
 }
 
+void testBasicAnimPresetsAndPoseCapture() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/brisa.glb", asset)) {
+        check(false, "basic_anim_presets_and_pose_capture", "(could not load assets/brisa.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(40);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+    vg::vg_applyClysmCharacterProfileJson("assets/brisa.json", asset.m_armature, binding, biomech);
+
+    vg::VG_ActiveRagdollController ctrl;
+    ctrl.init(bodies, binding);
+
+    // 1. Verificar que los nuevos presets básicos (Wave, Sit, Lie Down, Jump, Crouch Idle, Cheer) se crean y ejecutan estables
+    bool ok = true;
+    const int basic_presets[] = {5, 9, 10, 11, 12, 13};
+    vg::VG_Vec3 gravity{0.0f, -9.81f, 0.0f};
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    const vg::VG_Real h = dt / 8.0f;
+
+    vg::VG_MotionGraph g_roundtrip;
+    for (int p : basic_presets) {
+        vg::VG_MotionState st = vg::vg_makeMotionPreset(p);
+        g_roundtrip.addState(st);
+        ctrl.m_behavior = st.m_behavior;
+        ctrl.m_walk_speed_mps = st.m_walk_speed_mps;
+        ctrl.m_pose_mods = st.m_pose_mods;
+        ctrl.m_balance_health = 1.0f;
+        if (glm::length(st.m_entry_impulse) > 0.1f && ctrl.m_pelvis_bone >= 0) {
+            const vg::VG_Index prb = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)];
+            bodies.m_linear_velocities[prb] += st.m_entry_impulse;
+        }
+        for (int f = 0; f < 25; ++f) {
+            for (int s = 0; s < 8; ++s) {
+                ctrl.step(bodies, biomech, binding, 0.0f, nullptr, h, gravity);
+                vg::vg_stepRigidBodiesWithConstraints(bodies, gravity, 0.0f, h, 1,
+                    [&](vg::VG_RigidBodySystem& rb, vg::VG_Real sub_h) {
+                        ctrl.solvePoseMotorsXPBD(rb, binding, sub_h);
+                        biomech.solve(rb, sub_h);
+                    });
+            }
+        }
+        for (vg::VG_Size i = 0; i < bodies.size(); ++i) {
+            if (!std::isfinite(bodies.m_positions[i].y)) ok = false;
+        }
+    }
+
+    // Roundtrip JSON con los nuevos campos de pose (hip/knee/pel_y/wave)
+    const std::string tmp_g = (std::filesystem::temp_directory_path() / "vg_test_basic_anims.vggraph").string();
+    vg::VG_MotionGraph loaded_g;
+    if (!vg::vg_saveMotionGraphJson(tmp_g, g_roundtrip) ||
+        !vg::vg_loadMotionGraphJson(tmp_g, loaded_g) ||
+        loaded_g.m_states.size() != 6u ||
+        loaded_g.m_states[0].m_pose_mods.m_wave_amp_rad < 0.3f ||
+        loaded_g.m_states[1].m_pose_mods.m_hip_l_flex_rad < 1.2f ||
+        loaded_g.m_states[2].m_pose_mods.m_pelvis_y_offset_m > -0.5f) {
+        ok = false;
+    }
+    std::filesystem::remove(tmp_g);
+
+    // 2. Rotar manualmente un brazo y verificar que capturePoseModifiersFromBodies captura el ángulo
+    for (vg::VG_Size i = 0; i < ctrl.m_roles.size(); ++i) {
+        if (ctrl.m_roles[i] == vg::VG_BoneRole::UpperArmR) {
+            const vg::VG_Index rb = binding.m_bone_to_rigid[i];
+            bodies.m_orientations[rb] = glm::angleAxis(-1.8f, vg::VG_Vec3(1.0f, 0.0f, 0.0f)) * ctrl.m_rest_orientations[i];
+            break;
+        }
+    }
+    const vg::VG_RagdollPoseModifiers captured = ctrl.capturePoseModifiersFromBodies(bodies, binding);
+    if (captured.m_upper_body_override < 0.9f || captured.m_arm_r_pitch_rad > -1.0f) {
+        std::printf("  [diag] capturePose arm_r_pitch=%.3f\n", captured.m_arm_r_pitch_rad);
+        ok = false;
+    }
+
+    check(ok, "basic_anim_presets_and_pose_capture", "(preset stability, JSON roundtrip, or pose capture failed)");
+}
+
 } // namespace
 
 int runExportSquarePatrolDemo() {
@@ -3003,9 +3084,10 @@ int main(int argc, char** argv) {
     testMotionGraphTransitionsBlendAndJsonRoundtrip();
     testClysmBrisaImportColorsAndWalk();
     testSceneRemoveEntityReindexesCleanly();
+    testBasicAnimPresetsAndPoseCapture();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (45/45)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (46/46)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

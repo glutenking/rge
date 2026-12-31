@@ -730,6 +730,91 @@ int main(int argc, char** argv) {
         solver.m_gravity = vg::VG_Vec3(0.0f, -9.81f, 0.0f);
     };
 
+    auto loadCharacterRig = [&](const std::string& rel) {
+        grabbed_part_idx = -1;
+        grabbed_rigid_idx = -1;
+        pinned_nodes.clear();
+        is_playing = false;
+        has_play_snapshot = false;
+        clearBiomechAndRigState();
+        scene.clear(particles, solver, rigid_bodies);
+        rig_preview.m_offset = vg::VG_Vec3(0.0f, 0.0f, 0.0f);
+        rig_preview.m_show_bones = false;
+        rig_preview.load(rel, rig_preview_gpu);
+        if (rig_preview.m_active && rig_preview.m_asset.hasArmature()) {
+            vg::vg_buildBiomechRigFromArmature(
+                rig_preview.m_asset.m_armature,
+                rigid_bodies,
+                biomech_system,
+                biomech_binding,
+                vg::VG_Vec3(0.0f, 0.02f, 0.0f),
+                1
+            );
+            // Aplicar perfil companion de CLYSM si existe (<nombre>.json junto al .glb)
+            std::filesystem::path profile_p(rel);
+            profile_p.replace_extension(".json");
+            if (std::filesystem::exists(profile_p)) {
+                vg::vg_applyClysmCharacterProfileJson(
+                    profile_p.generic_string(),
+                    rig_preview.m_asset.m_armature,
+                    biomech_binding,
+                    biomech_system
+                );
+            }
+            biomech_binding.syncGlobalPoseFromRigids(rigid_bodies, rig_preview.m_global_pose);
+            rig_preview.m_asset.m_armature.computeSkinMatrices(rig_preview.m_global_pose, rig_preview.m_skin_mats);
+            vg::vg_skinMeshCpu(rig_preview.m_asset.m_mesh, rig_preview.m_skin_mats, rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
+            biomech_flesh.initFromMesh(rig_preview.m_asset.m_mesh, rig_preview.m_asset.m_armature, rig_preview.m_skinned_pos);
+            rig_preview_gpu.updateDynamicVertices(rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
+            active_ragdoll.init(rigid_bodies, biomech_binding);
+            active_ragdoll.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+            if (!rig_preview_gpu.m_has_anatomical_layers) {
+                anatomy_layers.m_skin_mode = 2;
+                anatomy_layers.m_show_bones = false;
+                anatomy_layers.m_show_muscles = false;
+                anatomy_layers.m_show_tendons = false;
+                anatomy_layers.m_show_ligaments = false;
+                anatomy_layers.m_show_physics_fibers = false;
+            }
+            camera.position = {1.55f, 1.32f, 2.35f};
+            camera.target = {0.0f, 0.88f, 0.0f};
+            camera.up = {0.0f, 1.0f, 0.0f};
+            syncOrbitFromCamera();
+        }
+        physics_steps = 0;
+    };
+
+    auto capturePoseToMotionState = [&](vg::VG_Index overwrite_state_id) {
+        if (!biomech_binding.m_active || !active_ragdoll.m_active) {
+            mg_status_msg = "Carga un personaje con Rig para capturar pose.";
+            return;
+        }
+        const vg::VG_RagdollPoseModifiers mods = active_ragdoll.capturePoseModifiersFromBodies(rigid_bodies, biomech_binding);
+        if (overwrite_state_id != 0) {
+            if (vg::VG_MotionState* st = motion_graph.findState(overwrite_state_id)) {
+                st->m_pose_mods = mods;
+                st->m_behavior = vg::VG_RagdollBehavior::StandBalance;
+                st->m_walk_speed_mps = 0.0f;
+                mg_status_msg = "Pose actualizada en estado '" + st->m_name + "'.";
+            }
+            return;
+        }
+        vg::VG_MotionState st{};
+        st.m_name = "Custom Pose " + std::to_string(motion_graph.m_states.size() + 1);
+        st.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+        st.m_duration_sec = 1.8f;
+        st.m_walk_speed_mps = 0.0f;
+        st.m_pose_mods = mods;
+        st.m_editor_pos = {
+            60.0f + static_cast<float>(motion_graph.m_states.size() % 4) * 215.0f,
+            70.0f + static_cast<float>(motion_graph.m_states.size() / 4) * 125.0f
+        };
+        const vg::VG_Index nid = motion_graph.addState(std::move(st));
+        mg_selected_state_id = nid;
+        mg_selected_tr_idx = -1;
+        mg_status_msg = "Pose capturada en Motion Graph (#" + std::to_string(nid) + ").";
+    };
+
     // Carga la escena de demostración "Humano Anatómico Completo" (17 huesos, 16 articulaciones,
     // 32 ligamentos, 13 tendones dedicados, 32 músculos activos y piel X-Ray / PBR)
     auto loadAnatomicalHumanShowcase = [&]() {
@@ -2175,9 +2260,22 @@ int main(int argc, char** argv) {
                     if (ImGui::Button("Reset Pose")) {
                         rig_preview.m_bone_rot_z_deg = 0.0f;
                         rig_preview.m_bone_rot_x_deg = 0.0f;
+                        if (biomech_binding.m_active && active_ragdoll.m_active) {
+                            for (vg::VG_Size bi = 0; bi < biomech_binding.m_bone_to_rigid.size() && bi < active_ragdoll.m_rest_orientations.size(); ++bi) {
+                                const vg::VG_Index rb = biomech_binding.m_bone_to_rigid[bi];
+                                if (rb < rigid_bodies.size()) {
+                                    rigid_bodies.m_orientations[rb] = active_ragdoll.m_rest_orientations[bi];
+                                    rigid_bodies.m_prev_orientations[rb] = active_ragdoll.m_rest_orientations[bi];
+                                    rigid_bodies.m_angular_velocities[rb] = vg::VG_Vec3(0.0f);
+                                }
+                            }
+                        }
                         rig_preview.updateSkinning(rig_preview_gpu);
                     }
                     ImGui::SameLine();
+                    if (biomech_binding.m_active && ImGui::Button("Capture Pose -> Graph")) {
+                        capturePoseToMotionState(0);
+                    }
                 }
                 if (ImGui::Button("Close Rig Preview")) {
                     if (biomech_binding.m_active) {
@@ -2372,15 +2470,34 @@ int main(int argc, char** argv) {
                         ImGui::Text("%s %s", (ext == ".glb") ? "[GLB]" : "[OBJ]", fname.c_str());
                         ImGui::SameLine();
                         if (ImGui::SmallButton("Spawn")) {
-                            vg::VG_ObjMesh mesh;
-                            if (vg::vg_loadMesh(rel, mesh)) {
-                                if (mesh.m_vertices.size() > 2000) {
-                                    export_status_msg = "Malla muy densa para SoftBody (" + std::to_string(mesh.m_vertices.size()) + " verts); usa Flexbody/Rig/Level.";
+                            if (ext == ".glb") {
+                                vg::VG_GlbAsset test_asset;
+                                if (vg::vg_loadGlbAsset(rel, test_asset) && test_asset.hasArmature()) {
+                                    loadCharacterRig(rel);
                                 } else {
-                                    const vg::VG_Index new_id = scene.addSoftMesh(
-                                        particles, solver, fname, mesh, rel, {0.0f, 3.0f, 0.0f}, 1.0f, vg::vg_materialRubber()
-                                    );
-                                    scene.m_selected_id = new_id;
+                                    vg::VG_ObjMesh mesh;
+                                    if (vg::vg_loadMesh(rel, mesh)) {
+                                        if (mesh.m_vertices.size() > 2000) {
+                                            export_status_msg = "Malla muy densa para SoftBody (" + std::to_string(mesh.m_vertices.size()) + " verts); usa Flexbody/Rig/Level.";
+                                        } else {
+                                            const vg::VG_Index new_id = scene.addSoftMesh(
+                                                particles, solver, fname, mesh, rel, {0.0f, 3.0f, 0.0f}, 1.0f, vg::vg_materialRubber()
+                                            );
+                                            scene.m_selected_id = new_id;
+                                        }
+                                    }
+                                }
+                            } else {
+                                vg::VG_ObjMesh mesh;
+                                if (vg::vg_loadMesh(rel, mesh)) {
+                                    if (mesh.m_vertices.size() > 2000) {
+                                        export_status_msg = "Malla muy densa para SoftBody (" + std::to_string(mesh.m_vertices.size()) + " verts); usa Flexbody.";
+                                    } else {
+                                        const vg::VG_Index new_id = scene.addSoftMesh(
+                                            particles, solver, fname, mesh, rel, {0.0f, 3.0f, 0.0f}, 1.0f, vg::vg_materialRubber()
+                                        );
+                                        scene.m_selected_id = new_id;
+                                    }
                                 }
                             }
                         }
@@ -2400,57 +2517,7 @@ int main(int argc, char** argv) {
                         if (ext == ".glb") {
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Rig")) {
-                                resetGrab();
-                                pinned_nodes.clear();
-                                is_playing = false;
-                                has_play_snapshot = false;
-                                clearBiomechAndRigState();
-                                scene.clear(particles, solver, rigid_bodies);
-                                rig_preview.m_offset = vg::VG_Vec3(0.0f, 0.0f, 0.0f);
-                                rig_preview.m_show_bones = false;
-                                rig_preview.load(rel, rig_preview_gpu);
-                                if (rig_preview.m_active && rig_preview.m_asset.hasArmature()) {
-                                    vg::vg_buildBiomechRigFromArmature(
-                                        rig_preview.m_asset.m_armature,
-                                        rigid_bodies,
-                                        biomech_system,
-                                        biomech_binding,
-                                        vg::VG_Vec3(0.0f, 0.02f, 0.0f),
-                                        1
-                                    );
-                                    // Aplicar perfil companion de CLYSM si existe (<nombre>.json junto al .glb)
-                                    std::filesystem::path profile_p(rel);
-                                    profile_p.replace_extension(".json");
-                                    if (std::filesystem::exists(profile_p)) {
-                                        vg::vg_applyClysmCharacterProfileJson(
-                                            profile_p.generic_string(),
-                                            rig_preview.m_asset.m_armature,
-                                            biomech_binding,
-                                            biomech_system
-                                        );
-                                    }
-                                    biomech_binding.syncGlobalPoseFromRigids(rigid_bodies, rig_preview.m_global_pose);
-                                    rig_preview.m_asset.m_armature.computeSkinMatrices(rig_preview.m_global_pose, rig_preview.m_skin_mats);
-                                    vg::vg_skinMeshCpu(rig_preview.m_asset.m_mesh, rig_preview.m_skin_mats, rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
-                                    biomech_flesh.initFromMesh(rig_preview.m_asset.m_mesh, rig_preview.m_asset.m_armature, rig_preview.m_skinned_pos);
-                                    rig_preview_gpu.updateDynamicVertices(rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
-                                    active_ragdoll.init(rigid_bodies, biomech_binding);
-                                    active_ragdoll.m_behavior = vg::VG_RagdollBehavior::StandBalance;
-                                    // Para personajes estándar / CLYSM (sin capas anatómicas internas), activar Solid PBR Skin
-                                    if (!rig_preview_gpu.m_has_anatomical_layers) {
-                                        anatomy_layers.m_skin_mode = 2;
-                                        anatomy_layers.m_show_bones = false;
-                                        anatomy_layers.m_show_muscles = false;
-                                        anatomy_layers.m_show_tendons = false;
-                                        anatomy_layers.m_show_ligaments = false;
-                                        anatomy_layers.m_show_physics_fibers = false;
-                                    }
-                                    camera.position = {1.55f, 1.32f, 2.35f};
-                                    camera.target = {0.0f, 0.88f, 0.0f};
-                                    camera.up = {0.0f, 1.0f, 0.0f};
-                                    syncOrbitFromCamera();
-                                }
-                                physics_steps = 0;
+                                loadCharacterRig(rel);
                             }
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Level")) {
@@ -2993,6 +3060,48 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Gizmo 3D directo sobre extremidades del rig en [EDIT] para crear poses personalizadas facilmente
+            if (!is_playing && !gizmo_blocking && scene.m_selected_id == vg::VG_INVALID_ENTITY_ID &&
+                rig_preview.m_active && biomech_binding.m_active &&
+                rig_preview.m_selected_bone >= 0 &&
+                static_cast<vg::VG_Size>(rig_preview.m_selected_bone) < biomech_binding.m_bone_to_rigid.size()) {
+                const vg::VG_Index rb_idx = biomech_binding.m_bone_to_rigid[static_cast<vg::VG_Size>(rig_preview.m_selected_bone)];
+                if (rb_idx < rigid_bodies.size()) {
+                    const float aspect = vp_screen_size.x / std::max(1.0f, vp_screen_size.y);
+                    const glm::mat4 view = glm::lookAt(
+                        vg::VG_Vec3(camera.position.x, camera.position.y, camera.position.z),
+                        vg::VG_Vec3(camera.target.x, camera.target.y, camera.target.z),
+                        vg::VG_Vec3(camera.up.x, camera.up.y, camera.up.z)
+                    );
+                    const glm::mat4 proj = glm::perspective(glm::radians(camera.fovy), aspect, 0.1f, 120.0f);
+                    glm::mat4 b_mat =
+                        glm::translate(glm::mat4(1.0f), rigid_bodies.m_positions[rb_idx]) *
+                        glm::mat4_cast(rigid_bodies.m_orientations[rb_idx]);
+                    ImGuizmo::SetOrthographic(false);
+                    ImGuizmo::SetDrawlist();
+                    ImGuizmo::SetRect(vp_screen_pos.x, vp_screen_pos.y, vp_screen_size.x, vp_screen_size.y);
+                    const ImGuizmo::OPERATION bone_op = (gizmo_op == ImGuizmo::TRANSLATE) ? ImGuizmo::TRANSLATE : ImGuizmo::ROTATE;
+                    if (ImGuizmo::Manipulate(
+                            glm::value_ptr(view),
+                            glm::value_ptr(proj),
+                            bone_op,
+                            ImGuizmo::WORLD,
+                            glm::value_ptr(b_mat)
+                        )) {
+                        const vg::VG_Vec3 np(b_mat[3]);
+                        const glm::mat3 rm(glm::normalize(vg::VG_Vec3(b_mat[0])), glm::normalize(vg::VG_Vec3(b_mat[1])), glm::normalize(vg::VG_Vec3(b_mat[2])));
+                        const vg::VG_Quat nq = glm::normalize(glm::quat_cast(rm));
+                        rigid_bodies.m_positions[rb_idx] = np;
+                        rigid_bodies.m_prev_positions[rb_idx] = np;
+                        rigid_bodies.m_orientations[rb_idx] = nq;
+                        rigid_bodies.m_prev_orientations[rb_idx] = nq;
+                        rigid_bodies.m_linear_velocities[rb_idx] = vg::VG_Vec3(0.0f);
+                        rigid_bodies.m_angular_velocities[rb_idx] = vg::VG_Vec3(0.0f);
+                    }
+                    gizmo_blocking = ImGuizmo::IsOver() || ImGuizmo::IsUsing();
+                }
+            }
+
             if (ImGui::IsWindowHovered() || grabbed_rigid_idx >= 0 || grabbed_part_idx >= 0) {
                 const Vector2 mp = GetMousePosition();
                 const Vector2 local_mp{
@@ -3108,6 +3217,27 @@ int main(int argc, char** argv) {
                             scene.m_selected_id = hit_id;
                         } else {
                             scene.m_selected_id = vg::VG_INVALID_ENTITY_ID;
+                            if (!is_playing && rig_preview.m_active && biomech_binding.m_active) {
+                                vg::VG_Real best_d = 0.14f;
+                                vg::VG_SignedIndex best_bone = -1;
+                                for (vg::VG_Size bi = 0; bi < biomech_binding.m_bone_to_rigid.size(); ++bi) {
+                                    const vg::VG_Index rb = biomech_binding.m_bone_to_rigid[bi];
+                                    if (rb >= rigid_bodies.size()) continue;
+                                    const vg::VG_Vec3 bp = rigid_bodies.m_positions[rb];
+                                    const vg::VG_Real t = glm::dot(bp - ray_origin, ray_dir);
+                                    if (t < 0.0f) continue;
+                                    const vg::VG_Real d = glm::length(bp - (ray_origin + ray_dir * t));
+                                    const vg::VG_Real r = std::max(0.06f, glm::length(rigid_bodies.m_half_extents[rb]) * 0.72f);
+                                    if (d < r && d < best_d) {
+                                        best_d = d;
+                                        best_bone = static_cast<vg::VG_SignedIndex>(bi);
+                                    }
+                                }
+                                if (best_bone >= 0) {
+                                    rig_preview.m_selected_bone = best_bone;
+                                    if (gizmo_op == ImGuizmo::SCALE) gizmo_op = ImGuizmo::ROTATE;
+                                }
+                            }
                         }
                     }
 
@@ -3331,15 +3461,19 @@ int main(int argc, char** argv) {
                 mg_status_msg = "Demo Patrulla Cuadrada cargada (17s + Follow Doll). Pulsa 'Play & Record Graph'.";
             }
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(120.0f);
+            ImGui::SetNextItemWidth(125.0f);
             ImGui::Combo("##MgPreset", &mg_add_preset_idx,
-                "Stand\0Walk\0Jog\0Sneak\0Guard Walk\0Wave\0Turn 90\0Shove Hit\0Limp Ragdoll\0");
+                "Stand\0Walk\0Jog\0Sneak\0Guard Walk\0Wave\0Turn 90\0Shove Hit\0Limp Ragdoll\0Sit\0Lie Down\0Jump\0Crouch Idle\0Cheer\0");
             ImGui::SameLine();
             if (ImGui::Button("+ Add State")) {
                 const float x_off = 60.0f + static_cast<float>(motion_graph.m_states.size() % 4) * 215.0f;
                 const float y_off = 70.0f + static_cast<float>(motion_graph.m_states.size() / 4) * 125.0f;
                 mg_selected_state_id = motion_graph.addState(vg::vg_makeMotionPreset(mg_add_preset_idx, {x_off, y_off}));
                 mg_selected_tr_idx = -1;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("+ Capture Pose")) {
+                capturePoseToMotionState(0);
             }
             ImGui::SameLine();
             if (ImGui::SmallButton("Save")) {
@@ -3592,25 +3726,38 @@ int main(int argc, char** argv) {
 
                 if (ImGui::CollapsingHeader("Pose Modifiers (Custom Motion)", ImGuiTreeNodeFlags_DefaultOpen)) {
                     auto& pm = sel->m_pose_mods;
+                    if (biomech_binding.m_active && ImGui::Button("Overwrite from Current Pose")) {
+                        capturePoseToMotionState(sel->m_id);
+                    }
                     ImGui::TextDisabled("Crouch Depth (m)");
-                    ImGui::SliderFloat("##MgCrouch", &pm.m_crouch_m, 0.0f, 0.30f, "%.2f m");
+                    ImGui::SliderFloat("##MgCrouch", &pm.m_crouch_m, 0.0f, 0.55f, "%.2f m");
+                    ImGui::TextDisabled("Pelvis Height Offset (m)");
+                    ImGui::SliderFloat("##MgPelY", &pm.m_pelvis_y_offset_m, -0.85f, 0.35f, "%.2f m");
                     ImGui::TextDisabled("Stride Scale");
                     ImGui::SliderFloat("##MgStride", &pm.m_stride_scale, 0.4f, 1.5f, "%.2fx");
                     ImGui::TextDisabled("Cadence Scale");
                     ImGui::SliderFloat("##MgCadence", &pm.m_cadence_scale, 0.5f, 1.6f, "%.2fx");
                     ImGui::TextDisabled("Torso Pitch / Roll (rad)");
-                    ImGui::SliderFloat("##MgTP", &pm.m_torso_pitch_rad, -0.5f, 0.7f, "Pitch %.2f");
-                    ImGui::SliderFloat("##MgTR", &pm.m_torso_roll_rad, -0.4f, 0.4f, "Roll %.2f");
+                    ImGui::SliderFloat("##MgTP", &pm.m_torso_pitch_rad, -1.6f, 1.5f, "Pitch %.2f");
+                    ImGui::SliderFloat("##MgTR", &pm.m_torso_roll_rad, -0.8f, 0.8f, "Roll %.2f");
                     ImGui::TextDisabled("Head Yaw (rad)");
-                    ImGui::SliderFloat("##MgHY", &pm.m_head_yaw_rad, -0.8f, 0.8f, "%.2f");
+                    ImGui::SliderFloat("##MgHY", &pm.m_head_yaw_rad, -0.9f, 0.9f, "%.2f");
                     ImGui::TextDisabled("Upper-Body Override (0=Gait, 1=Custom)");
                     ImGui::SliderFloat("##MgUBO", &pm.m_upper_body_override, 0.0f, 1.0f, "%.2f");
                     ImGui::TextDisabled("Arm L / R Pitch (rad)");
-                    ImGui::SliderFloat("##MgALP", &pm.m_arm_l_pitch_rad, -2.5f, 1.0f, "L %.2f");
-                    ImGui::SliderFloat("##MgARP", &pm.m_arm_r_pitch_rad, -2.5f, 1.0f, "R %.2f");
+                    ImGui::SliderFloat("##MgALP", &pm.m_arm_l_pitch_rad, -2.9f, 1.4f, "L %.2f");
+                    ImGui::SliderFloat("##MgARP", &pm.m_arm_r_pitch_rad, -2.9f, 1.4f, "R %.2f");
                     ImGui::TextDisabled("Elbow L / R Flex (rad)");
-                    ImGui::SliderFloat("##MgELF", &pm.m_elbow_l_flex_rad, 0.0f, 2.0f, "L %.2f");
-                    ImGui::SliderFloat("##MgERF", &pm.m_elbow_r_flex_rad, 0.0f, 2.0f, "R %.2f");
+                    ImGui::SliderFloat("##MgELF", &pm.m_elbow_l_flex_rad, 0.0f, 2.2f, "L %.2f");
+                    ImGui::SliderFloat("##MgERF", &pm.m_elbow_r_flex_rad, 0.0f, 2.2f, "R %.2f");
+                    ImGui::TextDisabled("Hip L / R Flex (rad)");
+                    ImGui::SliderFloat("##MgHLF", &pm.m_hip_l_flex_rad, -1.0f, 1.95f, "L %.2f");
+                    ImGui::SliderFloat("##MgHRF", &pm.m_hip_r_flex_rad, -1.0f, 1.95f, "R %.2f");
+                    ImGui::TextDisabled("Knee L / R Flex (rad)");
+                    ImGui::SliderFloat("##MgKLF", &pm.m_knee_l_flex_rad, 0.0f, 2.15f, "L %.2f");
+                    ImGui::SliderFloat("##MgKRF", &pm.m_knee_r_flex_rad, 0.0f, 2.15f, "R %.2f");
+                    ImGui::TextDisabled("Wave Hand Oscillation (rad)");
+                    ImGui::SliderFloat("##MgWave", &pm.m_wave_amp_rad, 0.0f, 0.9f, "%.2f");
                 }
 
                 if (ImGui::CollapsingHeader("Entry Impulse & Gravity")) {

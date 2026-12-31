@@ -66,6 +66,7 @@ inline VG_RagdollPoseModifiers lerpPoseModifiers(
 ) {
     VG_RagdollPoseModifiers out{};
     out.m_crouch_m = lerpScalar(a.m_crouch_m, b.m_crouch_m, t);
+    out.m_pelvis_y_offset_m = lerpScalar(a.m_pelvis_y_offset_m, b.m_pelvis_y_offset_m, t);
     out.m_stride_scale = lerpScalar(a.m_stride_scale, b.m_stride_scale, t);
     out.m_cadence_scale = lerpScalar(a.m_cadence_scale, b.m_cadence_scale, t);
     out.m_torso_pitch_rad = lerpScalar(a.m_torso_pitch_rad, b.m_torso_pitch_rad, t);
@@ -77,6 +78,11 @@ inline VG_RagdollPoseModifiers lerpPoseModifiers(
     out.m_arm_r_spread_rad = lerpScalar(a.m_arm_r_spread_rad, b.m_arm_r_spread_rad, t);
     out.m_elbow_l_flex_rad = lerpScalar(a.m_elbow_l_flex_rad, b.m_elbow_l_flex_rad, t);
     out.m_elbow_r_flex_rad = lerpScalar(a.m_elbow_r_flex_rad, b.m_elbow_r_flex_rad, t);
+    out.m_hip_l_flex_rad = lerpScalar(a.m_hip_l_flex_rad, b.m_hip_l_flex_rad, t);
+    out.m_hip_r_flex_rad = lerpScalar(a.m_hip_r_flex_rad, b.m_hip_r_flex_rad, t);
+    out.m_knee_l_flex_rad = lerpScalar(a.m_knee_l_flex_rad, b.m_knee_l_flex_rad, t);
+    out.m_knee_r_flex_rad = lerpScalar(a.m_knee_r_flex_rad, b.m_knee_r_flex_rad, t);
+    out.m_wave_amp_rad = lerpScalar(a.m_wave_amp_rad, b.m_wave_amp_rad, t);
     out.m_upper_body_override = lerpScalar(a.m_upper_body_override, b.m_upper_body_override, t);
     return out;
 }
@@ -134,16 +140,17 @@ inline VG_MotionState vg_makeMotionPreset(int preset_idx, const VG_Vec2& pos = V
             st.m_pose_mods.m_elbow_l_flex_rad = 1.45f;
             st.m_pose_mods.m_elbow_r_flex_rad = 1.55f;
             break;
-        case 5: // Wave / Salute
+        case 5: // Wave / Salute (con oscilación animada)
             st.m_name = "Wave";
             st.m_behavior = VG_RagdollBehavior::StandBalance;
-            st.m_duration_sec = 1.6f;
+            st.m_duration_sec = 2.0f;
             st.m_walk_speed_mps = 0.0f;
             st.m_pose_mods.m_upper_body_override = 1.0f;
-            st.m_pose_mods.m_arm_r_pitch_rad = -2.15f;
-            st.m_pose_mods.m_arm_r_spread_rad = 0.45f;
-            st.m_pose_mods.m_elbow_r_flex_rad = 0.65f;
-            st.m_pose_mods.m_head_yaw_rad = -0.22f;
+            st.m_pose_mods.m_arm_r_pitch_rad = -2.25f;
+            st.m_pose_mods.m_arm_r_spread_rad = 0.55f;
+            st.m_pose_mods.m_elbow_r_flex_rad = 0.72f;
+            st.m_pose_mods.m_wave_amp_rad = 0.42f;
+            st.m_pose_mods.m_head_yaw_rad = -0.18f;
             break;
         case 6: // Turn 90 deg Walk
             st.m_name = "Turn 90";
@@ -159,11 +166,83 @@ inline VG_MotionState vg_makeMotionPreset(int preset_idx, const VG_Vec2& pos = V
             st.m_walk_speed_mps = 0.0f;
             st.m_entry_impulse = VG_Vec3(4.0f, 0.25f, 0.8f);
             break;
-        default: // Limp Ragdoll
+        case 8: // Limp Ragdoll
             st.m_name = "Limp Ragdoll";
             st.m_behavior = VG_RagdollBehavior::Passive;
             st.m_duration_sec = 1.8f;
             st.m_walk_speed_mps = 0.0f;
+            break;
+        case 9: // Sit (Sentarse)
+            st.m_name = "Sit";
+            st.m_behavior = VG_RagdollBehavior::StandBalance;
+            st.m_duration_sec = 2.5f;
+            st.m_walk_speed_mps = 0.0f;
+            st.m_pose_mods.m_pelvis_y_offset_m = -0.44f;
+            st.m_pose_mods.m_hip_l_flex_rad = 1.48f;
+            st.m_pose_mods.m_hip_r_flex_rad = 1.48f;
+            st.m_pose_mods.m_knee_l_flex_rad = 1.52f;
+            st.m_pose_mods.m_knee_r_flex_rad = 1.52f;
+            st.m_pose_mods.m_torso_pitch_rad = 0.12f;
+            st.m_pose_mods.m_upper_body_override = 0.85f;
+            st.m_pose_mods.m_arm_l_pitch_rad = -0.55f;
+            st.m_pose_mods.m_arm_r_pitch_rad = -0.55f;
+            st.m_pose_mods.m_elbow_l_flex_rad = 0.70f;
+            st.m_pose_mods.m_elbow_r_flex_rad = 0.70f;
+            break;
+        case 10: // Lie Down (Tumbarse)
+            st.m_name = "Lie Down";
+            st.m_behavior = VG_RagdollBehavior::StandBalance;
+            st.m_duration_sec = 2.5f;
+            st.m_walk_speed_mps = 0.0f;
+            st.m_pose_mods.m_pelvis_y_offset_m = -0.78f;
+            st.m_pose_mods.m_torso_pitch_rad = -1.42f;
+            st.m_pose_mods.m_hip_l_flex_rad = 0.08f;
+            st.m_pose_mods.m_hip_r_flex_rad = 0.08f;
+            st.m_pose_mods.m_knee_l_flex_rad = 0.12f;
+            st.m_pose_mods.m_knee_r_flex_rad = 0.12f;
+            st.m_pose_mods.m_upper_body_override = 0.90f;
+            st.m_pose_mods.m_arm_l_spread_rad = 0.35f;
+            st.m_pose_mods.m_arm_r_spread_rad = 0.35f;
+            break;
+        case 11: // Jump (Saltar)
+            st.m_name = "Jump";
+            st.m_behavior = VG_RagdollBehavior::StandBalance;
+            st.m_duration_sec = 1.1f;
+            st.m_walk_speed_mps = 0.0f;
+            st.m_entry_impulse = VG_Vec3(0.0f, 4.4f, 0.35f);
+            st.m_pose_mods.m_hip_l_flex_rad = 0.55f;
+            st.m_pose_mods.m_hip_r_flex_rad = 0.55f;
+            st.m_pose_mods.m_knee_l_flex_rad = 0.85f;
+            st.m_pose_mods.m_knee_r_flex_rad = 0.85f;
+            st.m_pose_mods.m_upper_body_override = 1.0f;
+            st.m_pose_mods.m_arm_l_pitch_rad = -1.75f;
+            st.m_pose_mods.m_arm_r_pitch_rad = -1.75f;
+            st.m_pose_mods.m_elbow_l_flex_rad = 0.45f;
+            st.m_pose_mods.m_elbow_r_flex_rad = 0.45f;
+            break;
+        case 12: // Crouch Idle (Agachado en reposo)
+            st.m_name = "Crouch Idle";
+            st.m_behavior = VG_RagdollBehavior::StandBalance;
+            st.m_duration_sec = 2.0f;
+            st.m_walk_speed_mps = 0.0f;
+            st.m_pose_mods.m_crouch_m = 0.24f;
+            st.m_pose_mods.m_torso_pitch_rad = 0.25f;
+            st.m_pose_mods.m_upper_body_override = 0.55f;
+            st.m_pose_mods.m_elbow_l_flex_rad = 0.55f;
+            st.m_pose_mods.m_elbow_r_flex_rad = 0.55f;
+            break;
+        default: // Cheer (Brazos arriba / Celebrar)
+            st.m_name = "Cheer";
+            st.m_behavior = VG_RagdollBehavior::StandBalance;
+            st.m_duration_sec = 1.8f;
+            st.m_walk_speed_mps = 0.0f;
+            st.m_pose_mods.m_upper_body_override = 1.0f;
+            st.m_pose_mods.m_arm_l_pitch_rad = -2.45f;
+            st.m_pose_mods.m_arm_r_pitch_rad = -2.45f;
+            st.m_pose_mods.m_arm_l_spread_rad = 0.42f;
+            st.m_pose_mods.m_arm_r_spread_rad = 0.42f;
+            st.m_pose_mods.m_elbow_l_flex_rad = 0.25f;
+            st.m_pose_mods.m_elbow_r_flex_rad = 0.25f;
             break;
     }
     return st;
@@ -592,6 +671,7 @@ inline bool vg_saveMotionGraphJson(const std::string& path, const VG_MotionGraph
             << ", \"use_grav\": " << (s.m_use_gravity_override ? 1 : 0)
             << ", \"grav\": [" << sF(s.m_gravity_override.x) << ", " << sF(s.m_gravity_override.y) << ", " << sF(s.m_gravity_override.z) << "]"
             << ", \"crouch\": " << sF(p.m_crouch_m)
+            << ", \"pel_y\": " << sF(p.m_pelvis_y_offset_m)
             << ", \"stride\": " << sF(p.m_stride_scale)
             << ", \"cadence\": " << sF(p.m_cadence_scale)
             << ", \"torso_p\": " << sF(p.m_torso_pitch_rad)
@@ -603,6 +683,11 @@ inline bool vg_saveMotionGraphJson(const std::string& path, const VG_MotionGraph
             << ", \"arm_rs\": " << sF(p.m_arm_r_spread_rad)
             << ", \"elb_l\": " << sF(p.m_elbow_l_flex_rad)
             << ", \"elb_r\": " << sF(p.m_elbow_r_flex_rad)
+            << ", \"hip_l\": " << sF(p.m_hip_l_flex_rad)
+            << ", \"hip_r\": " << sF(p.m_hip_r_flex_rad)
+            << ", \"knee_l\": " << sF(p.m_knee_l_flex_rad)
+            << ", \"knee_r\": " << sF(p.m_knee_r_flex_rad)
+            << ", \"wave\": " << sF(p.m_wave_amp_rad)
             << ", \"ub_ov\": " << sF(p.m_upper_body_override)
             << ", \"pos\": [" << sF(s.m_editor_pos.x) << ", " << sF(s.m_editor_pos.y) << ", 0]}"
             << ((i + 1 < graph.m_states.size()) ? "," : "") << "\n";
@@ -661,6 +746,7 @@ inline bool vg_loadMotionGraphJson(const std::string& path, VG_MotionGraph& out_
 
         VG_RagdollPoseModifiers& p = st.m_pose_mods;
         p.m_crouch_m = detail::skel_io::extractFloat(obj, "crouch", 0.0f);
+        p.m_pelvis_y_offset_m = detail::skel_io::extractFloat(obj, "pel_y", 0.0f);
         p.m_stride_scale = detail::skel_io::extractFloat(obj, "stride", 1.0f);
         p.m_cadence_scale = detail::skel_io::extractFloat(obj, "cadence", 1.0f);
         p.m_torso_pitch_rad = detail::skel_io::extractFloat(obj, "torso_p", 0.0f);
@@ -672,6 +758,11 @@ inline bool vg_loadMotionGraphJson(const std::string& path, VG_MotionGraph& out_
         p.m_arm_r_spread_rad = detail::skel_io::extractFloat(obj, "arm_rs", 0.0f);
         p.m_elbow_l_flex_rad = detail::skel_io::extractFloat(obj, "elb_l", 0.0f);
         p.m_elbow_r_flex_rad = detail::skel_io::extractFloat(obj, "elb_r", 0.0f);
+        p.m_hip_l_flex_rad = detail::skel_io::extractFloat(obj, "hip_l", 0.0f);
+        p.m_hip_r_flex_rad = detail::skel_io::extractFloat(obj, "hip_r", 0.0f);
+        p.m_knee_l_flex_rad = detail::skel_io::extractFloat(obj, "knee_l", 0.0f);
+        p.m_knee_r_flex_rad = detail::skel_io::extractFloat(obj, "knee_r", 0.0f);
+        p.m_wave_amp_rad = detail::skel_io::extractFloat(obj, "wave", 0.0f);
         p.m_upper_body_override = detail::skel_io::extractFloat(obj, "ub_ov", 0.0f);
 
         const VG_Vec3 pos3 = detail::skel_io::extractVec3(obj, "pos", VG_Vec3(80.0f, 80.0f, 0.0f));
