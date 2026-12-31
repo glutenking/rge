@@ -202,6 +202,29 @@ struct VG_RigidBodySystem {
     VG_Size size() const {
         return m_positions.size();
     }
+
+    // Elimina un cuerpo rígido por índice desplazando los buffers SoA (preserva el orden relativo).
+    bool removeBody(VG_Index idx) {
+        if (idx >= m_positions.size()) return false;
+        const auto off = static_cast<std::ptrdiff_t>(idx);
+        m_positions.erase(m_positions.begin() + off);
+        m_prev_positions.erase(m_prev_positions.begin() + off);
+        m_orientations.erase(m_orientations.begin() + off);
+        m_prev_orientations.erase(m_prev_orientations.begin() + off);
+        m_linear_velocities.erase(m_linear_velocities.begin() + off);
+        m_angular_velocities.erase(m_angular_velocities.begin() + off);
+        m_inv_masses.erase(m_inv_masses.begin() + off);
+        m_inv_inertias.erase(m_inv_inertias.begin() + off);
+        m_half_extents.erase(m_half_extents.begin() + off);
+        m_sleep_timers.erase(m_sleep_timers.begin() + off);
+        m_is_sleeping.erase(m_is_sleeping.begin() + off);
+        m_no_collide_group.erase(m_no_collide_group.begin() + off);
+        m_pre_vys.erase(m_pre_vys.begin() + off);
+        m_hit_ground.erase(m_hit_ground.begin() + off);
+        m_had_support.erase(m_had_support.begin() + off);
+        m_wake_visited.erase(m_wake_visited.begin() + off);
+        return true;
+    }
 };
 
 namespace detail {

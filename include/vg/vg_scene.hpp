@@ -773,6 +773,141 @@ public:
         return true;
     }
 
+    // Elimina una entidad (rígida o soft-body/esqueleto) reindexando de forma segura los buffers SoA y restricciones.
+    bool removeEntity(
+        VG_Index entity_id,
+        VG_ParticleSystem& particles,
+        VG_XpbdSolver& solver,
+        VG_RigidBodySystem& rigid_bodies,
+        VG_SignedIndex* out_removed_rigid_idx = nullptr
+    ) {
+        if (out_removed_rigid_idx != nullptr) *out_removed_rigid_idx = -1;
+        auto it = std::find_if(m_entities.begin(), m_entities.end(), [entity_id](const VG_Entity& ent) {
+            return ent.m_id == entity_id;
+        });
+        if (it == m_entities.end()) return false;
+
+        const VG_Entity removed = *it;
+        m_entities.erase(it);
+
+        // Re-emparentar hijos directos al abuelo para no dejar huérfanos
+        for (VG_Entity& other : m_entities) {
+            if (other.m_parent_id == entity_id) {
+                other.m_parent_id = removed.m_parent_id;
+            }
+        }
+        if (m_selected_id == entity_id) {
+            m_selected_id = VG_INVALID_ENTITY_ID;
+        }
+
+        // 1. Si era cuerpo rígido: eliminar de VG_RigidBodySystem y ajustar m_rigid_index
+        if (removed.m_rigid_index >= 0 && static_cast<VG_Size>(removed.m_rigid_index) < rigid_bodies.size()) {
+            const VG_Index r_idx = static_cast<VG_Index>(removed.m_rigid_index);
+            rigid_bodies.removeBody(r_idx);
+            if (out_removed_rigid_idx != nullptr) {
+                *out_removed_rigid_idx = removed.m_rigid_index;
+            }
+            for (VG_Entity& other : m_entities) {
+                if (other.m_rigid_index > removed.m_rigid_index) {
+                    --other.m_rigid_index;
+                }
+            }
+        }
+
+        // 2. Si tenía flexbody asociado: eliminarlo y ajustar m_flexbody_index
+        if (removed.m_flexbody_index >= 0 && static_cast<VG_Size>(removed.m_flexbody_index) < m_flexbodies.size()) {
+            m_flexbodies.erase(m_flexbodies.begin() + static_cast<std::ptrdiff_t>(removed.m_flexbody_index));
+            for (VG_Entity& other : m_entities) {
+                if (other.m_flexbody_index > removed.m_flexbody_index) {
+                    --other.m_flexbody_index;
+                }
+            }
+        }
+
+        // 3. Si tenía partículas/soft-body: purgar partículas, restricciones y reindexar
+        if (removed.m_particle_count > 0 &&
+            removed.m_particle_begin + removed.m_particle_count <= particles.size()) {
+            const VG_Index p_beg = removed.m_particle_begin;
+            const VG_Index p_cnt = removed.m_particle_count;
+            const VG_Index p_end = p_beg + p_cnt;
+
+            const auto b_off = static_cast<std::ptrdiff_t>(p_beg);
+            const auto e_off = static_cast<std::ptrdiff_t>(p_end);
+            particles.m_positions.erase(particles.m_positions.begin() + b_off, particles.m_positions.begin() + e_off);
+            particles.m_prev_positions.erase(particles.m_prev_positions.begin() + b_off, particles.m_prev_positions.begin() + e_off);
+            particles.m_velocities.erase(particles.m_velocities.begin() + b_off, particles.m_velocities.begin() + e_off);
+            particles.m_inv_masses.erase(particles.m_inv_masses.begin() + b_off, particles.m_inv_masses.begin() + e_off);
+            particles.m_frictions.erase(particles.m_frictions.begin() + b_off, particles.m_frictions.begin() + e_off);
+            if (p_end <= solver.m_particle_body_ids.size()) {
+                solver.m_particle_body_ids.erase(
+                    solver.m_particle_body_ids.begin() + b_off,
+                    solver.m_particle_body_ids.begin() + e_off
+                );
+            }
+
+            auto inRemoved = [p_beg, p_end](VG_Index idx) { return idx >= p_beg && idx < p_end; };
+            auto shiftIdx = [p_end, p_cnt](VG_Index& idx) { if (idx >= p_end) idx -= p_cnt; };
+
+            // Filtrar y reindexar restricciones de distancia
+            std::vector<VG_DistanceConstraint> kept_dist;
+            kept_dist.reserve(solver.m_distance_constraints.size());
+            for (VG_DistanceConstraint dc : solver.m_distance_constraints) {
+                if (inRemoved(dc.m_idx_a) || inRemoved(dc.m_idx_b)) continue;
+                shiftIdx(dc.m_idx_a);
+                shiftIdx(dc.m_idx_b);
+                kept_dist.push_back(dc);
+            }
+            solver.m_distance_constraints = std::move(kept_dist);
+
+            // Filtrar y reindexar restricciones de volumen
+            std::vector<VG_VolumeConstraint> kept_vol;
+            kept_vol.reserve(solver.m_volume_constraints.size());
+            for (VG_VolumeConstraint vc : solver.m_volume_constraints) {
+                if (inRemoved(vc.m_idx_a) || inRemoved(vc.m_idx_b) || inRemoved(vc.m_idx_c) || inRemoved(vc.m_idx_d)) continue;
+                shiftIdx(vc.m_idx_a); shiftIdx(vc.m_idx_b); shiftIdx(vc.m_idx_c); shiftIdx(vc.m_idx_d);
+                kept_vol.push_back(vc);
+            }
+            solver.m_volume_constraints = std::move(kept_vol);
+
+            // Filtrar y reindexar triángulos de colisión
+            std::vector<VG_SurfaceTriangle> kept_tris;
+            kept_tris.reserve(solver.m_surface_triangles.size());
+            for (VG_SurfaceTriangle tri : solver.m_surface_triangles) {
+                if (inRemoved(tri.m_idx_a) || inRemoved(tri.m_idx_b) || inRemoved(tri.m_idx_c)) continue;
+                shiftIdx(tri.m_idx_a); shiftIdx(tri.m_idx_b); shiftIdx(tri.m_idx_c);
+                kept_tris.push_back(tri);
+            }
+            solver.m_surface_triangles = std::move(kept_tris);
+
+            // Ajustar rangos de partículas/restricciones en entidades restantes
+            for (VG_Entity& other : m_entities) {
+                if (other.m_particle_count > 0 && other.m_particle_begin >= p_end) {
+                    other.m_particle_begin -= p_cnt;
+                }
+                if (other.m_dist_count > 0 && other.m_dist_begin > removed.m_dist_begin) {
+                    other.m_dist_begin = (other.m_dist_begin >= removed.m_dist_count)
+                        ? (other.m_dist_begin - removed.m_dist_count) : 0;
+                }
+                if (other.m_vol_count > 0 && other.m_vol_begin > removed.m_vol_begin) {
+                    other.m_vol_begin = (other.m_vol_begin >= removed.m_vol_count)
+                        ? (other.m_vol_begin - removed.m_vol_count) : 0;
+                }
+            }
+
+            // Reindexar bindings de flexbodies restantes
+            for (VG_FlexbodyMesh& fb : m_flexbodies) {
+                for (VG_Index& idx : fb.m_bind_n0) shiftIdx(idx);
+                for (VG_Index& idx : fb.m_bind_n1) shiftIdx(idx);
+                for (VG_Index& idx : fb.m_bind_n2) shiftIdx(idx);
+                for (VG_Index& idx : fb.m_bind_n3) shiftIdx(idx);
+            }
+
+            solver.buildDistanceColorGroups(particles.size());
+        }
+
+        return true;
+    }
+
     VG_Vec3 getEntityPosition(
         const VG_Entity& e,
         const VG_ParticleSystem& particles,
