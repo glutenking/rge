@@ -39,3 +39,4 @@ Todo símbolo propio del motor debe usar el prefijo **`VG`** (en mayúsculas o m
 5. **Cambios atómicos:** Generar código mínimo, compilable y fácil de probar antes de añadir características extra.
 6. **Retroalimentación continua:** Si se descubre una decisión técnica, ajuste de build o aprendizaje relevante, documentarlo en `/docs/ai/WORKFLOW.md`.
 7. **Mantener `README.md` actualizado (Obligatorio):** Siempre que un cambio altere usos, controles, atajos, paneles, formatos de importación/exportación o comportamientos visibles para el usuario, actualizar también `README.md` en la misma rama.
+8. **Abre un chat nuevo en cuanto termines una rama/feature o cuando el uso de contexto supere el 60%:** Si una tarea es muy larga y llegas al 60% de contexto sin terminarla, antes de cerrar el chat: `Resúmeme en 5 líneas qué está hecho, qué falta y qué archivos se tocaron para pegarlo en un chat nuevo`
