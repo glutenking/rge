@@ -88,6 +88,6 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/articulated-joints-ligaments`: restricciones articulares XPBD (`VG_JointConstraint`) entre cuerpos rígidos con límites anatómicos (bisagra, cono esférico) y ligamentos de tensión con límite de distensión/rotura.
 - [x] `feat/active-muscles-flesh`: fibras musculares contráctiles ($L_0(a)$ gobernado por activación $a(t) \in [0, 1]$) que generan torque real sobre los huesos + capa de tejido blando/carne acoplada al esqueleto y músculos.
 
-## Hito 18: Movimiento Real (*Active Ragdoll* estilo Euphoria) y Exportación
+## Hito 18: Movimiento Real (*Active Ragdoll* estilo Euphoria) y Exportación (Completado)
 - [x] `feat/active-ragdoll-control`: controladores físicos de postura/equilibrio/marcha guiados por poses o eventos del *Timeline* (`feat/timeline-impulses`), con reacción orgánica a impactos y al terreno.
-- [ ] `feat/animation-pipeline-export`: exportación de animaciones biomecánicas (esqueleto + deformación de malla / secuencias renderizadas) listas para integrar en el juego.
+- [x] `feat/animation-pipeline-export`: exportación de animaciones biomecánicas (esqueleto + deformación de malla / `.glb` animado / `.jton` v2 / CSV / secuencias PNG HQ) listas para integrar en el juego.

@@ -1033,6 +1033,157 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
         out_mesh.m_joint_weights.clear();
     }
 
+    // 9. Animaciones glTF 2.0 (canales translation / rotation / scale)
+    std::string anims_sec;
+    if (detail::glb_io::extractSectionTopLevel(json_text, "animations", '[', ']', anims_sec)) {
+        std::unordered_map<VG_Index, VG_Index> node_to_bone_anim;
+        node_to_bone_anim.reserve(out_asset.m_armature.m_bones.size());
+        for (VG_Size b = 0; b < out_asset.m_armature.m_bones.size(); ++b) {
+            node_to_bone_anim[out_asset.m_armature.m_bones[b].m_node_index] = static_cast<VG_Index>(b);
+        }
+
+        struct RawAnimSampler {
+            int64_t m_input = -1;
+            int64_t m_output = -1;
+            bool m_is_cubic = false;
+        };
+
+        for (const std::string& anim_obj : detail::glb_io::splitTopLevelObjects(anims_sec)) {
+            VG_GlbAnimation anim{};
+            anim.m_name = detail::glb_io::extractStringTopLevel(anim_obj, "name", "Animation");
+
+            std::vector<RawAnimSampler> samplers;
+            std::string samplers_sec;
+            if (detail::glb_io::extractSectionTopLevel(anim_obj, "samplers", '[', ']', samplers_sec)) {
+                for (const std::string& s_obj : detail::glb_io::splitTopLevelObjects(samplers_sec)) {
+                    RawAnimSampler s{};
+                    s.m_input = detail::glb_io::extractIntTopLevel(s_obj, "input", -1);
+                    s.m_output = detail::glb_io::extractIntTopLevel(s_obj, "output", -1);
+                    s.m_is_cubic = (detail::glb_io::extractStringTopLevel(s_obj, "interpolation", "LINEAR") == "CUBICSPLINE");
+                    samplers.push_back(s);
+                }
+            }
+
+            std::string channels_sec;
+            if (!detail::glb_io::extractSectionTopLevel(anim_obj, "channels", '[', ']', channels_sec)) {
+                continue;
+            }
+
+            for (const std::string& c_obj : detail::glb_io::splitTopLevelObjects(channels_sec)) {
+                const int64_t sampler_idx = detail::glb_io::extractIntTopLevel(c_obj, "sampler", -1);
+                if (sampler_idx < 0 || static_cast<VG_Size>(sampler_idx) >= samplers.size()) continue;
+                const RawAnimSampler& samp = samplers[static_cast<VG_Size>(sampler_idx)];
+
+                std::string target_inner;
+                if (!detail::glb_io::extractSectionTopLevel(c_obj, "target", '{', '}', target_inner)) continue;
+                const std::string target_obj = std::string("{") + target_inner + "}";
+                const int64_t target_node = detail::glb_io::extractIntTopLevel(target_obj, "node", -1);
+                if (target_node < 0 || static_cast<VG_Size>(target_node) >= out_asset.m_nodes.size()) continue;
+                const std::string path_str = detail::glb_io::extractStringTopLevel(target_obj, "path", "");
+
+                VG_GlbAnimPath anim_path = VG_GlbAnimPath::Translation;
+                if (path_str == "translation") {
+                    anim_path = VG_GlbAnimPath::Translation;
+                } else if (path_str == "rotation") {
+                    anim_path = VG_GlbAnimPath::Rotation;
+                } else if (path_str == "scale") {
+                    anim_path = VG_GlbAnimPath::Scale;
+                } else {
+                    continue;
+                }
+
+                if (samp.m_input < 0 || static_cast<VG_Size>(samp.m_input) >= accessors.size() ||
+                    samp.m_output < 0 || static_cast<VG_Size>(samp.m_output) >= accessors.size()) {
+                    continue;
+                }
+                const auto& in_acc = accessors[static_cast<VG_Size>(samp.m_input)];
+                const auto& out_acc = accessors[static_cast<VG_Size>(samp.m_output)];
+                if (in_acc.m_component_type != 5126u || in_acc.m_has_sparse || in_acc.m_count == 0 ||
+                    (!in_acc.m_type.empty() && in_acc.m_type != "SCALAR")) {
+                    continue;
+                }
+                if (out_acc.m_component_type != 5126u || out_acc.m_has_sparse || out_acc.m_count == 0) {
+                    continue;
+                }
+
+                const VG_Size count = in_acc.m_count;
+                const VG_Size required_out = samp.m_is_cubic ? (count * 3u) : count;
+                if (out_acc.m_count < required_out) continue;
+
+                VG_Size in_base = 0, in_stride = 0;
+                if (!validBv(in_acc.m_buffer_view, in_acc.m_byte_offset, count, 4, in_base, in_stride)) {
+                    continue;
+                }
+
+                const bool is_rot = (anim_path == VG_GlbAnimPath::Rotation);
+                const VG_Size out_elem = is_rot ? 16u : 12u;
+                if (!out_acc.m_type.empty() && out_acc.m_type != (is_rot ? "VEC4" : "VEC3")) {
+                    continue;
+                }
+                VG_Size out_base = 0, out_stride = 0;
+                if (!validBv(out_acc.m_buffer_view, out_acc.m_byte_offset, required_out, out_elem, out_base, out_stride)) {
+                    continue;
+                }
+
+                VG_GlbAnimChannel ch{};
+                ch.m_node_index = static_cast<VG_Index>(target_node);
+                const auto bit = node_to_bone_anim.find(ch.m_node_index);
+                if (bit != node_to_bone_anim.end()) {
+                    ch.m_bone_index = static_cast<VG_SignedIndex>(bit->second);
+                }
+                ch.m_path = anim_path;
+                ch.m_times_sec.reserve(count);
+
+                if (is_rot) {
+                    ch.m_quat_values.reserve(count);
+                } else {
+                    ch.m_vec3_values.reserve(count);
+                }
+
+                for (VG_Size k = 0; k < count; ++k) {
+                    const VG_Real t = detail::glb_io::readF32LE(bin_ptr + in_base + k * in_stride);
+                    const VG_Real safe_t = std::isfinite(t) ? t : 0.0f;
+                    ch.m_times_sec.push_back(safe_t);
+                    if (safe_t > anim.m_duration_sec) {
+                        anim.m_duration_sec = safe_t;
+                    }
+
+                    const VG_Size ok_idx = samp.m_is_cubic ? (k * 3u + 1u) : k;
+                    const uint8_t* op = bin_ptr + out_base + ok_idx * out_stride;
+                    if (is_rot) {
+                        const VG_Real qx = detail::glb_io::readF32LE(op + 0);
+                        const VG_Real qy = detail::glb_io::readF32LE(op + 4);
+                        const VG_Real qz = detail::glb_io::readF32LE(op + 8);
+                        const VG_Real qw = detail::glb_io::readF32LE(op + 12);
+                        VG_Quat q(qw, qx, qy, qz);
+                        const VG_Real ql2 = glm::dot(q, q);
+                        if (std::isfinite(ql2) && ql2 > 1e-10f) {
+                            q /= std::sqrt(ql2);
+                        } else {
+                            q = VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
+                        }
+                        ch.m_quat_values.push_back(q);
+                    } else {
+                        const VG_Real vx = detail::glb_io::readF32LE(op + 0);
+                        const VG_Real vy = detail::glb_io::readF32LE(op + 4);
+                        const VG_Real vz = detail::glb_io::readF32LE(op + 8);
+                        const VG_Vec3 fallback = (anim_path == VG_GlbAnimPath::Scale) ? VG_Vec3(1.0f) : VG_Vec3(0.0f);
+                        ch.m_vec3_values.push_back(VG_Vec3(
+                            std::isfinite(vx) ? vx : fallback.x,
+                            std::isfinite(vy) ? vy : fallback.y,
+                            std::isfinite(vz) ? vz : fallback.z
+                        ));
+                    }
+                }
+                anim.m_channels.push_back(std::move(ch));
+            }
+
+            if (!anim.m_channels.empty()) {
+                out_asset.m_animations.push_back(std::move(anim));
+            }
+        }
+    }
+
     return true;
 }
 
