@@ -43,6 +43,7 @@ struct VG_SkinnedMesh {
     std::vector<VG_Vec3> m_positions;
     std::vector<VG_Vec3> m_normals;
     std::vector<VG_Vec2> m_uvs;
+    std::vector<VG_Vec4> m_colors;
     std::vector<VG_Vec4> m_tangents;
     std::vector<VG_UVec4> m_joint_indices;
     std::vector<VG_Vec4> m_joint_weights;
@@ -51,6 +52,7 @@ struct VG_SkinnedMesh {
 
     bool hasNormals() const { return m_normals.size() == m_positions.size() && !m_positions.empty(); }
     bool hasUvs() const { return m_uvs.size() == m_positions.size() && !m_positions.empty(); }
+    bool hasColors() const { return m_colors.size() == m_positions.size() && !m_positions.empty(); }
     bool hasSkinning() const {
         return m_joint_indices.size() == m_positions.size() &&
                m_joint_weights.size() == m_positions.size() &&
@@ -61,6 +63,7 @@ struct VG_SkinnedMesh {
         m_positions.clear();
         m_normals.clear();
         m_uvs.clear();
+        m_colors.clear();
         m_tangents.clear();
         m_joint_indices.clear();
         m_joint_weights.clear();

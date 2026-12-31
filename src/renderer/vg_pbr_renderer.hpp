@@ -216,6 +216,7 @@ struct VG_PbrAssetGpu {
         const VG_SkinnedMesh& src = asset.m_mesh;
         const bool has_uv = src.hasUvs();
         const bool has_nrm = src.hasNormals();
+        const bool has_col = src.hasColors();
         const bool has_tan = (src.m_tangents.size() == src.m_positions.size() && !src.m_tangents.empty());
 
         auto buildSub = [&](VG_Index idx_offset, VG_Index idx_count, VG_SignedIndex mat_idx) {
@@ -241,6 +242,7 @@ struct VG_PbrAssetGpu {
             sm.m_mesh.vertices = static_cast<float*>(MemAlloc(static_cast<unsigned int>(vcount * 3 * sizeof(float))));
             sm.m_mesh.normals = static_cast<float*>(MemAlloc(static_cast<unsigned int>(vcount * 3 * sizeof(float))));
             sm.m_mesh.texcoords = static_cast<float*>(MemAlloc(static_cast<unsigned int>(vcount * 2 * sizeof(float))));
+            sm.m_mesh.colors = static_cast<unsigned char*>(MemAlloc(static_cast<unsigned int>(vcount * 4 * sizeof(unsigned char))));
             sm.m_mesh.tangents = static_cast<float*>(MemAlloc(static_cast<unsigned int>(vcount * 4 * sizeof(float))));
 
             for (VG_Index t = 0; t < tri_count; ++t) {
@@ -273,6 +275,11 @@ struct VG_PbrAssetGpu {
                     sm.m_mesh.normals[k * 3 + 2] = ns[c].z;
                     sm.m_mesh.texcoords[k * 2 + 0] = uvs[c].x;
                     sm.m_mesh.texcoords[k * 2 + 1] = uvs[c].y;
+                    const VG_Vec4 vc = (has_col && is[c] < src.m_colors.size()) ? src.m_colors[is[c]] : VG_Vec4(1.0f);
+                    sm.m_mesh.colors[k * 4 + 0] = static_cast<unsigned char>(std::clamp(vc.r * 255.0f + 0.5f, 0.0f, 255.0f));
+                    sm.m_mesh.colors[k * 4 + 1] = static_cast<unsigned char>(std::clamp(vc.g * 255.0f + 0.5f, 0.0f, 255.0f));
+                    sm.m_mesh.colors[k * 4 + 2] = static_cast<unsigned char>(std::clamp(vc.b * 255.0f + 0.5f, 0.0f, 255.0f));
+                    sm.m_mesh.colors[k * 4 + 3] = static_cast<unsigned char>(std::clamp(vc.a * 255.0f + 0.5f, 0.0f, 255.0f));
 
                     VG_Vec4 tan_v;
                     if (has_tan && is[c] < src.m_tangents.size()) {
@@ -387,6 +394,7 @@ in vec3 vertexPosition;
 in vec2 vertexTexCoord;
 in vec3 vertexNormal;
 in vec4 vertexTangent;
+in vec4 vertexColor;
 
 uniform mat4 mvp;
 uniform mat4 matModel;
@@ -398,6 +406,7 @@ out vec3 vNormal;
 out vec3 vTangent;
 out float vTangentSign;
 out vec2 vTexCoord;
+out vec4 vColor;
 out vec4 vLightSpacePos;
 
 void main() {
@@ -410,6 +419,7 @@ void main() {
     vTangent = (length(wt) > 1e-5) ? normalize(wt) : vec3(1.0, 0.0, 0.0);
     vTangentSign = (abs(vertexTangent.w) > 0.1) ? vertexTangent.w : 1.0;
     vTexCoord = vertexTexCoord;
+    vColor = vertexColor;
     vLightSpacePos = uLightVP * wp;
     gl_Position = mvp * vec4(vertexPosition, 1.0);
 }
@@ -421,6 +431,7 @@ in vec3 vNormal;
 in vec3 vTangent;
 in float vTangentSign;
 in vec2 vTexCoord;
+in vec4 vColor;
 in vec4 vLightSpacePos;
 
 uniform sampler2D texture0;       // Albedo / BaseColor
@@ -585,7 +596,7 @@ void main() {
     if (uUseAlbedoMap != 0) {
         albedo *= texture(texture0, uv).rgb;
     }
-    albedo = pow(max(albedo, vec3(0.001)), vec3(2.2));
+    albedo = pow(max(albedo, vec3(0.001)), vec3(2.2)) * max(vColor.rgb, vec3(0.001));
 
     float metallic = uMetallic;
     float roughness = uRoughness;

@@ -672,6 +672,7 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
     VG_SkinnedMesh& out_mesh = out_asset.m_mesh;
     bool any_normals = false;
     bool any_uvs = false;
+    bool any_colors = false;
     bool all_have_tangents = true;
     bool any_tangents = false;
     bool any_skinning = false;
@@ -856,6 +857,45 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
                 }
             }
 
+            // COLOR_0 (soporta VEC3/VEC4 en FLOAT 5126, USHORT 5123 y UBYTE 5121)
+            out_mesh.m_colors.resize(base_vertex + vcount, VG_Vec4(1.0f));
+            const int64_t col_acc_idx = detail::glb_io::extractIntTopLevel(attr_obj, "COLOR_0", -1);
+            if (col_acc_idx >= 0 && static_cast<VG_Size>(col_acc_idx) < accessors.size()) {
+                const auto& acc = accessors[static_cast<VG_Size>(col_acc_idx)];
+                const bool is_v3 = (acc.m_type == "VEC3");
+                const bool is_v4 = (acc.m_type.empty() || acc.m_type == "VEC4");
+                const VG_Size comps = is_v3 ? 3u : (is_v4 ? 4u : 0u);
+                const VG_Size csize = (acc.m_component_type == 5126u) ? 4u
+                                    : (acc.m_component_type == 5123u) ? 2u
+                                    : (acc.m_component_type == 5121u) ? 1u : 0u;
+                VG_Size base = 0, stride = 0;
+                if (comps > 0 && csize > 0 && !acc.m_has_sparse && acc.m_count >= vcount &&
+                    validBv(acc.m_buffer_view, acc.m_byte_offset, vcount, comps * csize, base, stride)) {
+                    any_colors = true;
+                    for (VG_Size i = 0; i < vcount; ++i) {
+                        const uint8_t* p = bin_ptr + base + i * stride;
+                        VG_Vec4 col(1.0f);
+                        if (acc.m_component_type == 5126u) {
+                            col.r = detail::glb_io::readF32LE(p + 0);
+                            col.g = detail::glb_io::readF32LE(p + 4);
+                            col.b = detail::glb_io::readF32LE(p + 8);
+                            col.a = (comps == 4u) ? detail::glb_io::readF32LE(p + 12) : 1.0f;
+                        } else if (acc.m_component_type == 5123u) {
+                            col.r = static_cast<VG_Real>(detail::glb_io::readU16LE(p + 0)) / 65535.0f;
+                            col.g = static_cast<VG_Real>(detail::glb_io::readU16LE(p + 2)) / 65535.0f;
+                            col.b = static_cast<VG_Real>(detail::glb_io::readU16LE(p + 4)) / 65535.0f;
+                            col.a = (comps == 4u) ? (static_cast<VG_Real>(detail::glb_io::readU16LE(p + 6)) / 65535.0f) : 1.0f;
+                        } else {
+                            col.r = static_cast<VG_Real>(p[0]) / 255.0f;
+                            col.g = static_cast<VG_Real>(p[1]) / 255.0f;
+                            col.b = static_cast<VG_Real>(p[2]) / 255.0f;
+                            col.a = (comps == 4u) ? (static_cast<VG_Real>(p[3]) / 255.0f) : 1.0f;
+                        }
+                        out_mesh.m_colors[base_vertex + i] = glm::clamp(col, VG_Vec4(0.0f), VG_Vec4(1.0f));
+                    }
+                }
+            }
+
             // TANGENT (solo conservar si todas las primitivas proveen tangentes válidas)
             bool prim_has_tangents = false;
             const int64_t tan_acc_idx = detail::glb_io::extractIntTopLevel(attr_obj, "TANGENT", -1);
@@ -1024,6 +1064,9 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
     }
     if (!any_uvs) {
         out_mesh.m_uvs.clear();
+    }
+    if (!any_colors) {
+        out_mesh.m_colors.clear();
     }
     if (!any_tangents || !all_have_tangents) {
         out_mesh.m_tangents.clear();
