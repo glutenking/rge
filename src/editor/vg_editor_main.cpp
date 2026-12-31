@@ -494,7 +494,35 @@ int main(int argc, char** argv) {
     float mg_blend_weight = 0.85f;
     bool mg_auto_stop_rec = false;
     bool mg_dock_synced = false;
+    bool mg_is_focused = false;
+    vg::VG_Index mg_ctx_state_id = 0;
     std::string mg_status_msg;
+
+    auto deleteMotionGraphState = [&](vg::VG_Index del_id) -> bool {
+        if (del_id == 0) return false;
+        std::string removed_name;
+        if (const vg::VG_MotionState* st = motion_graph.findState(del_id)) {
+            removed_name = st->m_name;
+        }
+        if (!motion_graph.removeState(del_id)) {
+            return false;
+        }
+        if (mg_linking_from_id == del_id) {
+            mg_linking_from_id = 0;
+        }
+        if (mg_ctx_state_id == del_id) {
+            mg_ctx_state_id = 0;
+        }
+        if (mg_selected_state_id == del_id || motion_graph.findState(mg_selected_state_id) == nullptr) {
+            mg_selected_state_id = motion_graph.m_entry_state_id;
+        }
+        mg_selected_tr_idx = -1;
+        if (mg_blend_upper_idx >= static_cast<int>(motion_graph.m_states.size())) {
+            mg_blend_upper_idx = 0;
+        }
+        mg_status_msg = "Estado eliminado: '" + removed_name + "'";
+        return true;
+    };
     float timeline_sim_sec = 0.0f;
     float new_event_time_sec = 1.5f;
     vg::VG_FleshLayer biomech_flesh;
@@ -1763,7 +1791,7 @@ int main(int argc, char** argv) {
             ImGui::Separator();
 
             vg::VG_Index pending_delete_id = vg::VG_INVALID_ENTITY_ID;
-            if (!io.WantTextInput && IsKeyPressed(KEY_DELETE) && scene.m_selected_id != vg::VG_INVALID_ENTITY_ID) {
+            if (!io.WantTextInput && !mg_is_focused && IsKeyPressed(KEY_DELETE) && scene.m_selected_id != vg::VG_INVALID_ENTITY_ID) {
                 pending_delete_id = scene.m_selected_id;
             }
             for (const vg::VG_Entity& e : scene.m_entities) {
@@ -3423,30 +3451,46 @@ int main(int argc, char** argv) {
             }
         }
         if (ImGui::Begin("Motion Graph")) {
+            mg_is_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+
+            if (mg_is_focused && !io.WantTextInput && IsKeyPressed(KEY_DELETE)) {
+                if (mg_selected_tr_idx >= 0 && static_cast<vg::VG_Size>(mg_selected_tr_idx) < motion_graph.m_transitions.size()) {
+                    motion_graph.removeTransition(static_cast<vg::VG_Size>(mg_selected_tr_idx));
+                    mg_selected_tr_idx = -1;
+                    mg_status_msg = "Transicion eliminada.";
+                } else if (mg_selected_state_id != 0) {
+                    deleteMotionGraphState(mg_selected_state_id);
+                }
+            }
+
             ImGui::Checkbox("Enable Graph", &motion_graph.m_enabled);
             ImGui::SameLine();
             ImGui::Checkbox("Follow Doll", &follow_camera);
             ImGui::SameLine();
             if (ImGui::Button("Play & Record Graph")) {
-                if (!biomech_binding.m_active) {
-                    loadAnatomicalHumanShowcase();
-                }
-                if (has_play_snapshot) {
-                    restorePlaySnapshot();
+                if (motion_graph.m_states.empty()) {
+                    mg_status_msg = "Anade al menos un estado antes de reproducir el grafo.";
                 } else {
-                    capturePlaySnapshot();
+                    if (!biomech_binding.m_active) {
+                        loadAnatomicalHumanShowcase();
+                    }
+                    if (has_play_snapshot) {
+                        restorePlaySnapshot();
+                    } else {
+                        capturePlaySnapshot();
+                    }
+                    motion_graph.m_enabled = true;
+                    motion_graph.resetRuntime();
+                    anim_clip.clear();
+                    playback_flesh_deltas.clear();
+                    anim_time_sec = 0.0f;
+                    anim_cursor = 0;
+                    anim_playing_back = false;
+                    anim_recording = true;
+                    mg_auto_stop_rec = true;
+                    is_playing = true;
+                    mg_status_msg = "Grabando secuencia del grafo...";
                 }
-                motion_graph.m_enabled = true;
-                motion_graph.resetRuntime();
-                anim_clip.clear();
-                playback_flesh_deltas.clear();
-                anim_time_sec = 0.0f;
-                anim_cursor = 0;
-                anim_playing_back = false;
-                anim_recording = true;
-                mg_auto_stop_rec = true;
-                is_playing = true;
-                mg_status_msg = "Grabando secuencia del grafo...";
             }
             ImGui::SameLine();
             if (ImGui::Button("Square Patrol Demo")) {
@@ -3476,6 +3520,20 @@ int main(int argc, char** argv) {
                 capturePoseToMotionState(0);
             }
             ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.18f, 0.18f, 0.92f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.80f, 0.24f, 0.24f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.50f, 0.12f, 0.12f, 1.0f));
+            if (ImGui::Button("Delete State##MgToolbarDel")) {
+                if (mg_selected_tr_idx >= 0 && static_cast<vg::VG_Size>(mg_selected_tr_idx) < motion_graph.m_transitions.size()) {
+                    motion_graph.removeTransition(static_cast<vg::VG_Size>(mg_selected_tr_idx));
+                    mg_selected_tr_idx = -1;
+                    mg_status_msg = "Transicion eliminada.";
+                } else if (mg_selected_state_id != 0) {
+                    deleteMotionGraphState(mg_selected_state_id);
+                }
+            }
+            ImGui::PopStyleColor(3);
+            ImGui::SameLine();
             if (ImGui::SmallButton("Save")) {
                 std::filesystem::create_directories("assets");
                 if (vg::vg_saveMotionGraphJson("assets/motion_graph.vggraph", motion_graph)) {
@@ -3496,6 +3554,15 @@ int main(int argc, char** argv) {
                 mg_selected_state_id = motion_graph.m_entry_state_id;
                 mg_selected_tr_idx = -1;
                 mg_status_msg = "Grafo restaurado por defecto";
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Clear All")) {
+                motion_graph.clear();
+                mg_selected_state_id = 0;
+                mg_selected_tr_idx = -1;
+                mg_linking_from_id = 0;
+                mg_ctx_state_id = 0;
+                mg_status_msg = "Grafo vaciado. Usa '+ Add State' o '+ Capture Pose'.";
             }
             ImGui::SameLine();
             ImGui::TextDisabled("| Seq: %.1fs | %zu states, %zu trans",
@@ -3598,6 +3665,8 @@ int main(int argc, char** argv) {
                 }
 
                 // 2. Dibujar e interactuar con los nodos de estado
+                vg::VG_Index pending_mg_delete_id = 0;
+                bool open_mg_node_ctx = false;
                 for (vg::VG_Size si = 0; si < motion_graph.m_states.size(); ++si) {
                     vg::VG_MotionState& st = motion_graph.m_states[si];
                     const ImVec2 np0(origin.x + st.m_editor_pos.x, origin.y + st.m_editor_pos.y);
@@ -3619,10 +3688,12 @@ int main(int argc, char** argv) {
                     dl->AddRectFilled(np0, ImVec2(np1.x, np0.y + 22.0f), hdr_col, 6.0f, ImDrawFlags_RoundCornersTop);
                     dl->AddRect(np0, np1, border_col, 6.0f, 0, (is_active || is_sel) ? 2.5f : 1.3f);
 
-                    // Cabecera + info del nodo
+                    // Cabecera + info del nodo (recortada antes del botón [x])
                     char title_buf[80];
                     std::snprintf(title_buf, sizeof(title_buf), "%s%s", is_entry ? "[*] " : "", st.m_name.c_str());
+                    dl->PushClipRect(np0, ImVec2(np1.x - 23.0f, np0.y + 22.0f), true);
                     dl->AddText(ImVec2(np0.x + 8.0f, np0.y + 4.0f), IM_COL32(248, 250, 255, 255), title_buf);
+                    dl->PopClipRect();
 
                     const char* bname = (st.m_behavior == vg::VG_RagdollBehavior::WalkCycle) ? "Walk"
                         : (st.m_behavior == vg::VG_RagdollBehavior::StandBalance) ? "Stand"
@@ -3655,8 +3726,27 @@ int main(int argc, char** argv) {
                     dl->AddCircleFilled(in_p, 6.0f, IM_COL32(140, 210, 255, 255));
                     dl->AddCircleFilled(out_p, 6.0f, IM_COL32(255, 195, 85, 255));
 
-                    // Botón invisible para puerto de salida (iniciar conexión)
                     ImGui::PushID(static_cast<int>(st.m_id) + 50000);
+
+                    // Botón [x] directo en la esquina superior derecha del nodo para eliminar estado
+                    const ImVec2 del_p0(np1.x - 20.0f, np0.y + 2.0f);
+                    const ImVec2 del_p1(del_p0.x + 18.0f, del_p0.y + 18.0f);
+                    ImGui::SetCursorScreenPos(del_p0);
+                    ImGui::InvisibleButton("del_node", ImVec2(18.0f, 18.0f));
+                    const bool del_hov = ImGui::IsItemHovered();
+                    if (del_hov) {
+                        ImGui::SetTooltip("Eliminar estado '%s' [Supr]", st.m_name.c_str());
+                    }
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                        pending_mg_delete_id = st.m_id;
+                    }
+                    dl->AddRectFilled(del_p0, del_p1, del_hov ? IM_COL32(225, 62, 62, 250) : IM_COL32(18, 20, 26, 115), 4.0f);
+                    const ImVec2 dcx(del_p0.x + 9.0f, del_p0.y + 9.0f);
+                    const ImU32 x_col = del_hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(230, 235, 245, 225);
+                    dl->AddLine(ImVec2(dcx.x - 4.0f, dcx.y - 4.0f), ImVec2(dcx.x + 4.0f, dcx.y + 4.0f), x_col, 1.7f);
+                    dl->AddLine(ImVec2(dcx.x + 4.0f, dcx.y - 4.0f), ImVec2(dcx.x - 4.0f, dcx.y + 4.0f), x_col, 1.7f);
+
+                    // Botón invisible para puerto de salida (iniciar conexión)
                     ImGui::SetCursorScreenPos(ImVec2(out_p.x - 8.0f, out_p.y - 8.0f));
                     ImGui::InvisibleButton("out_port", ImVec2(16.0f, 16.0f));
                     if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
@@ -3675,6 +3765,18 @@ int main(int argc, char** argv) {
                         st.m_editor_pos.x += d.x;
                         st.m_editor_pos.y += d.y;
                     }
+                    const ImVec2 rclick_delta(
+                        io.MousePos.x - io.MouseClickedPos[ImGuiMouseButton_Right].x,
+                        io.MousePos.y - io.MouseClickedPos[ImGuiMouseButton_Right].y
+                    );
+                    if (ImGui::IsMouseHoveringRect(np0, np1) &&
+                        ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+                        (rclick_delta.x * rclick_delta.x + rclick_delta.y * rclick_delta.y) < 25.0f) {
+                        mg_selected_state_id = st.m_id;
+                        mg_selected_tr_idx = -1;
+                        mg_ctx_state_id = st.m_id;
+                        open_mg_node_ctx = true;
+                    }
                     if (mg_linking_from_id != 0 && mg_linking_from_id != st.m_id &&
                         ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
                         ImGui::IsMouseHoveringRect(np0, np1)) {
@@ -3684,12 +3786,46 @@ int main(int argc, char** argv) {
                     ImGui::PopID();
                 }
 
+                if (open_mg_node_ctx) {
+                    ImGui::OpenPopup("MgNodeContextPopup");
+                }
+                if (ImGui::BeginPopup("MgNodeContextPopup")) {
+                    if (const vg::VG_MotionState* cst = motion_graph.findState(mg_ctx_state_id)) {
+                        ImGui::TextDisabled("%s (#%u)", cst->m_name.c_str(), cst->m_id);
+                        ImGui::Separator();
+                        if (ImGui::MenuItem("Set as Entry")) {
+                            motion_graph.m_entry_state_id = cst->m_id;
+                        }
+                        if (ImGui::MenuItem("Duplicate State")) {
+                            const vg::VG_Index nid = motion_graph.duplicateState(cst->m_id);
+                            if (nid != 0) mg_selected_state_id = nid;
+                        }
+                        ImGui::Separator();
+                        if (ImGui::MenuItem("Delete State", "Supr")) {
+                            pending_mg_delete_id = cst->m_id;
+                        }
+                    }
+                    ImGui::EndPopup();
+                }
+
+                if (pending_mg_delete_id != 0) {
+                    deleteMotionGraphState(pending_mg_delete_id);
+                }
+
                 if (mg_linking_from_id != 0 && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
                     mg_linking_from_id = 0;
                 }
 
+                if (motion_graph.m_states.empty()) {
+                    dl->AddText(
+                        ImVec2(canvas_p0.x + 24.0f, canvas_p0.y + canvas_sz.y * 0.45f),
+                        IM_COL32(175, 190, 215, 225),
+                        "Grafo vacio — usa '+ Add State' o '+ Capture Pose' para crear estados."
+                    );
+                }
+
                 dl->AddText(ImVec2(canvas_p0.x + 10.0f, canvas_p1.y - 20.0f), IM_COL32(150, 160, 178, 210),
-                    "Arrastra nodos para ordenar | Arrastra puerto naranja -> otro nodo para conectar | Clic der. para mover lienzo");
+                    "Arrastra nodos | Puerto naranja -> otro nodo conecta | [x], Clic der. o [Supr] elimina estado | Arrastra clic der. mueve lienzo");
             }
             ImGui::EndChild();
 
@@ -3698,8 +3834,46 @@ int main(int argc, char** argv) {
             // Derecha: Inspector del Estado / Transición + Compositor de nuevos movimientos
             ImGui::BeginChild("MgInspector", ImVec2(0.0f, 0.0f), true);
             ImGui::PushItemWidth(-FLT_MIN);
-            if (vg::VG_MotionState* sel = motion_graph.findState(mg_selected_state_id)) {
+            if (mg_selected_tr_idx >= 0 && static_cast<vg::VG_Size>(mg_selected_tr_idx) < motion_graph.m_transitions.size()) {
+                const vg::VG_MotionTransition& sel_tr = motion_graph.m_transitions[static_cast<vg::VG_Size>(mg_selected_tr_idx)];
+                const vg::VG_MotionState* tr_a = motion_graph.findState(sel_tr.m_from_id);
+                const vg::VG_MotionState* tr_b = motion_graph.findState(sel_tr.m_to_id);
+                ImGui::TextColored(ImVec4(1.0f, 0.86f, 0.35f, 1.0f), "Transition: %s -> %s",
+                    tr_a ? tr_a->m_name.c_str() : "?", tr_b ? tr_b->m_name.c_str() : "?");
+                if (ImGui::SmallButton("Delete Selected Transition [Supr]")) {
+                    motion_graph.removeTransition(static_cast<vg::VG_Size>(mg_selected_tr_idx));
+                    mg_selected_tr_idx = -1;
+                    mg_status_msg = "Transicion eliminada.";
+                }
+                ImGui::Separator();
+            }
+            vg::VG_MotionState* sel = motion_graph.findState(mg_selected_state_id);
+            if (sel != nullptr) {
                 ImGui::Text("State #%u", sel->m_id);
+                if (ImGui::SmallButton("Set Entry##Top")) {
+                    motion_graph.m_entry_state_id = sel->m_id;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Duplicate##Top")) {
+                    const vg::VG_Index nid = motion_graph.duplicateState(sel->m_id);
+                    if (nid != 0) {
+                        mg_selected_state_id = nid;
+                        sel = motion_graph.findState(mg_selected_state_id);
+                    }
+                }
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.66f, 0.18f, 0.18f, 0.95f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.24f, 0.24f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.52f, 0.12f, 0.12f, 1.0f));
+                const bool top_del_clicked = (sel != nullptr) && ImGui::SmallButton("Delete State##Top");
+                ImGui::PopStyleColor(3);
+                if (top_del_clicked) {
+                    deleteMotionGraphState(sel->m_id);
+                    sel = nullptr;
+                }
+                ImGui::Separator();
+            }
+            if (sel != nullptr) {
                 char name_buf[64];
                 std::snprintf(name_buf, sizeof(name_buf), "%s", sel->m_name.c_str());
                 ImGui::TextDisabled("Name");
@@ -3804,20 +3978,17 @@ int main(int argc, char** argv) {
                 }
 
                 ImGui::Separator();
-                if (ImGui::Button("Set Entry")) {
+                if (ImGui::Button("Set Entry##Bottom")) {
                     motion_graph.m_entry_state_id = sel->m_id;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Duplicate")) {
+                if (ImGui::Button("Duplicate##Bottom")) {
                     const vg::VG_Index nid = motion_graph.duplicateState(sel->m_id);
                     if (nid != 0) mg_selected_state_id = nid;
                 }
                 ImGui::SameLine();
-                if (motion_graph.m_states.size() > 1 && ImGui::Button("Delete")) {
-                    const vg::VG_Index del_id = sel->m_id;
-                    motion_graph.removeState(del_id);
-                    mg_selected_state_id = motion_graph.m_entry_state_id;
-                    mg_selected_tr_idx = -1;
+                if (ImGui::Button("Delete State##Bottom")) {
+                    deleteMotionGraphState(sel->m_id);
                 }
 
                 // Transiciones salientes del estado seleccionado
@@ -3851,11 +4022,13 @@ int main(int argc, char** argv) {
                         ImGui::PopID();
                     }
                 }
-            } else {
-                ImGui::TextDisabled("Selecciona un nodo en el lienzo.");
+            } else if (motion_graph.findState(mg_selected_state_id) == nullptr) {
+                ImGui::TextDisabled("Selecciona un nodo en el lienzo o pulsa '+ Add State'.");
             }
             ImGui::PopItemWidth();
             ImGui::EndChild();
+        } else {
+            mg_is_focused = false;
         }
         ImGui::End();
 
