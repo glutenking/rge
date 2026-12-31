@@ -2563,6 +2563,95 @@ void testGlbExportEdgeCases() {
     check(ok, "glb_export_edge_cases", "(empty, mismatch, skeleton-only, 1-frame, duplicate time, or NaN sanitization failed)");
 }
 
+void testStanceFootNoSliding() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "stance_foot_no_sliding", "(missing assets/anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    ctrl.init(bodies, binding);
+    ctrl.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+    ctrl.m_walk_speed_mps = 1.25f;
+
+    const vg::VG_Index rb_pelvis = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)];
+    const vg::VG_Index rb_fl = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_foot_l_bone)];
+    const vg::VG_Index rb_fr = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_foot_r_bone)];
+
+    const vg::VG_Real sub_dt = vg::VG_DEFAULT_FIXED_DT_SEC / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+
+    bool prev_pl = false, prev_pr = false;
+    vg::VG_Vec3 start_l(0.0f), start_r(0.0f);
+    int plants_l = 0, plants_r = 0;
+    vg::VG_Real max_slip_l = 0.0f, max_slip_r = 0.0f;
+    vg::VG_Real sum_frame_slip = 0.0f;
+    int planted_frames = 0;
+
+    for (int f = 0; f < 180; ++f) {
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, sub_dt);
+            vg::vg_stepRigidBodiesWithConstraints(
+                bodies, {0.0f, -9.81f, 0.0f}, 0.0f, sub_dt, 1,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                    ctrl.solvePoseMotorsXPBD(rb, binding, h);
+                    biomech.solve(rb, h);
+                }
+            );
+        }
+
+        if (f >= 20) {
+            const vg::VG_Vec3 pl = bodies.m_positions[rb_fl];
+            const vg::VG_Vec3 pr = bodies.m_positions[rb_fr];
+            if (ctrl.m_foot_l_planted) {
+                if (!prev_pl) { start_l = pl; ++plants_l; }
+                const vg::VG_Real d = glm::length(vg::VG_Vec2(pl.x - start_l.x, pl.z - start_l.z));
+                max_slip_l = std::max(max_slip_l, d);
+                sum_frame_slip += d;
+                ++planted_frames;
+            }
+            if (ctrl.m_foot_r_planted) {
+                if (!prev_pr) { start_r = pr; ++plants_r; }
+                const vg::VG_Real d = glm::length(vg::VG_Vec2(pr.x - start_r.x, pr.z - start_r.z));
+                max_slip_r = std::max(max_slip_r, d);
+                sum_frame_slip += d;
+                ++planted_frames;
+            }
+            prev_pl = ctrl.m_foot_l_planted;
+            prev_pr = ctrl.m_foot_r_planted;
+        }
+    }
+
+    const vg::VG_Real avg_slip = (planted_frames > 0) ? (sum_frame_slip / static_cast<vg::VG_Real>(planted_frames)) : 1.0f;
+    const vg::VG_Real max_slip = std::max(max_slip_l, max_slip_r);
+    const vg::VG_Real walk_z = bodies.m_positions[rb_pelvis].z;
+
+    // Verificar que un empujón fuerte libera los pies plantados (no se queda pegado al suelo)
+    const vg::VG_Index rb_chest = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_chest_bone)];
+    bodies.m_linear_velocities[rb_chest] += vg::VG_Vec3(5.0f, 0.2f, 0.0f);
+    ctrl.m_balance_health = 0.25f;
+    ctrl.step(bodies, biomech, binding, 0.0f, nullptr, sub_dt);
+    const bool released_on_shove = (!ctrl.m_foot_l_planted && !ctrl.m_foot_r_planted);
+
+    const bool ok =
+        plants_l >= 2 && plants_r >= 2 &&
+        walk_z > 2.0f &&
+        avg_slip < 0.035f &&
+        max_slip < 0.065f &&
+        released_on_shove;
+    if (!ok) {
+        std::printf("  [diag] stance_slip: plants=(%d,%d) walk_z=%.2f avg_slip=%.4fm max_slip=(%.4f,%.4f)m rel=%d\n",
+            plants_l, plants_r, walk_z, avg_slip, max_slip_l, max_slip_r, released_on_shove ? 1 : 0);
+    }
+    check(ok, "stance_foot_no_sliding", "(stance foot slipped too far or did not release on shove)");
+}
+
 } // namespace
 
 int main() {
@@ -2608,9 +2697,10 @@ int main() {
     testBiomechClipRecordApplyAndJtonV2Roundtrip();
     testBiomechGlbExportAndRoundtrip();
     testGlbExportEdgeCases();
+    testStanceFootNoSliding();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (41/41)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (42/42)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

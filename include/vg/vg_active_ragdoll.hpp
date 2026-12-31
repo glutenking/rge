@@ -68,6 +68,10 @@ public:
     VG_SignedIndex m_head_bone = -1;
     VG_SignedIndex m_foot_l_bone = -1;
     VG_SignedIndex m_foot_r_bone = -1;
+    bool m_foot_l_planted = false;
+    bool m_foot_r_planted = false;
+    VG_Vec3 m_foot_l_anchor{0.0f};
+    VG_Vec3 m_foot_r_anchor{0.0f};
 
     std::vector<VG_BoneRole> m_roles;
     std::vector<VG_Quat> m_rest_orientations;
@@ -81,6 +85,10 @@ public:
         m_target_orientations.clear();
         m_target_compliances.clear();
         m_pelvis_bone = m_chest_bone = m_head_bone = m_foot_l_bone = m_foot_r_bone = -1;
+        m_foot_l_planted = false;
+        m_foot_r_planted = false;
+        m_foot_l_anchor = VG_Vec3(0.0f);
+        m_foot_r_anchor = VG_Vec3(0.0f);
         m_balance_health = 1.0f;
         m_gait_phase_rad = 0.0f;
         m_current_yaw_rad = m_facing_yaw_rad;
@@ -262,6 +270,8 @@ public:
         }
         const bool motor_on = (m_behavior != VG_RagdollBehavior::Passive) && (m_motor_strength > 0.001f);
         if (!motor_on) {
+            m_foot_l_planted = false;
+            m_foot_r_planted = false;
             if (m_was_motor_active) {
                 biomech.relaxAllMuscles();
                 m_was_motor_active = false;
@@ -364,16 +374,17 @@ public:
             }
         }
 
-        // 3. Avanzar fase de marcha o respiración (soporta velocidad negativa y 0)
+        // 3. Avanzar fase de marcha o respiración (cadencia sincronizada con la longitud real de zancada ~1.14 m)
         const bool walking = want_walk && (m_balance_health > 0.35f);
         const VG_Real walk_sign = (intended_speed < 0.0f) ? -1.0f : 1.0f;
         const VG_Real walk_mag = std::abs(intended_speed);
-        const VG_Real phase_rate = walking ? (4.8f * std::max(0.35f, walk_mag) * walk_sign) : 1.75f;
+        const VG_Real phase_rate = walking ? (4.95f * std::max(0.35f, walk_mag) * walk_sign) : 1.75f;
         m_gait_phase_rad += phase_rate * safe_h;
         if (m_gait_phase_rad > 62.831853f) m_gait_phase_rad -= 62.831853f;
         if (m_gait_phase_rad < -62.831853f) m_gait_phase_rad += 62.831853f;
 
-        const VG_Real u_left = std::fmod(m_gait_phase_rad / 6.2831853f, 1.0f);
+        VG_Real u_left = std::fmod(m_gait_phase_rad / 6.2831853f, 1.0f);
+        if (u_left < 0.0f) u_left += 1.0f;
         const VG_Real u_right = std::fmod(u_left + 0.5f, 1.0f);
         VG_Real hip_l = 0.0f, knee_l = 0.0f, ankle_l = 0.0f;
         VG_Real hip_r = 0.0f, knee_r = 0.0f, ankle_r = 0.0f;
@@ -394,7 +405,7 @@ public:
         const VG_Real breath = std::sin(m_gait_phase_rad) * 0.030f;
         const bool bracing = (m_behavior == VG_RagdollBehavior::ImpactBrace) || (m_balance_health < 0.42f);
 
-        // 4. Comprobar apoyo real de los pies (1 pie, 2 pies o fallback altura pelvis)
+        // 4. Comprobar apoyo real de los pies y actualizar anclaje de planta (anti-deslizamiento)
         VG_Vec3 support_xz(pelvis_pos.x, 0.0f, pelvis_pos.z);
         bool feet_near_ground = (rel_pelvis_y < m_target_pelvis_y_m + 0.35f);
         const bool has_fl = (m_foot_l_bone >= 0 && static_cast<VG_Size>(m_foot_l_bone) < n && binding.m_bone_to_rigid[static_cast<VG_Size>(m_foot_l_bone)] < bodies.size());
@@ -410,6 +421,40 @@ public:
             }
             return fp.y - fy;
         };
+        auto updateFootPlant = [&](bool has_foot, VG_SignedIndex foot_bone, VG_Real u_foot, bool& planted, VG_Vec3& anchor) {
+            if (!has_foot || bracing || m_balance_health < 0.65f || shock_speed > 1.8f) {
+                planted = false;
+                return;
+            }
+            const VG_Index frb = binding.m_bone_to_rigid[static_cast<VG_Size>(foot_bone)];
+            const VG_Real clr = footGroundClearance(frb);
+            const bool in_stance = !walking || (u_foot < 0.56f);
+            if (!in_stance || clr > 0.115f) {
+                planted = false;
+                return;
+            }
+            if (!planted) {
+                if (clr <= 0.090f) {
+                    anchor = bodies.m_positions[frb];
+                    planted = true;
+                }
+            } else {
+                const VG_Vec3 fp = bodies.m_positions[frb];
+                const VG_Vec3 diff_xz(fp.x - anchor.x, 0.0f, fp.z - anchor.z);
+                // Liberación física (breakaway) si una fuerza externa arrastra el pie más allá del límite de agarre
+                if (glm::dot(diff_xz, diff_xz) > 0.18f * 0.18f) {
+                    planted = false;
+                }
+            }
+            if (planted) {
+                // Fricción estática de peso completo sobre el pie de apoyo
+                const VG_Real plant_damp = std::exp(-45.0f * safe_h);
+                bodies.m_linear_velocities[frb].x *= plant_damp;
+                bodies.m_linear_velocities[frb].z *= plant_damp;
+            }
+        };
+        updateFootPlant(has_fl, m_foot_l_bone, u_left, m_foot_l_planted, m_foot_l_anchor);
+        updateFootPlant(has_fr, m_foot_r_bone, u_right, m_foot_r_planted, m_foot_r_anchor);
         if (has_fl && has_fr) {
             const VG_Index fl = binding.m_bone_to_rigid[static_cast<VG_Size>(m_foot_l_bone)];
             const VG_Index fr = binding.m_bone_to_rigid[static_cast<VG_Size>(m_foot_r_bone)];
@@ -625,10 +670,13 @@ public:
             m_target_orientations[i] = detail::vg_safeNormalizeQuat(q_frame * q_anim * m_rest_orientations[i]);
             m_target_compliances[i] = base_comp / strength_scale;
 
-            // Acompañar la velocidad lineal de las extremidades oscilantes solo con apoyo en suelo
-            if (walking && !bracing && feet_near_ground &&
-                (m_roles[i] == VG_BoneRole::ThighL || m_roles[i] == VG_BoneRole::ThighR ||
-                 m_roles[i] == VG_BoneRole::UpperArmL || m_roles[i] == VG_BoneRole::UpperArmR)) {
+            // Acompañar la velocidad lineal solo en extremidades en fase de balanceo (nunca arrastrar la pierna de apoyo plantada)
+            const bool is_swing_limb =
+                (m_roles[i] == VG_BoneRole::ThighL && !m_foot_l_planted) ||
+                (m_roles[i] == VG_BoneRole::ThighR && !m_foot_r_planted) ||
+                m_roles[i] == VG_BoneRole::UpperArmL ||
+                m_roles[i] == VG_BoneRole::UpperArmR;
+            if (walking && !bracing && feet_near_ground && is_swing_limb) {
                 const VG_Real v_pelvis_fwd = glm::dot(bodies.m_linear_velocities[pelvis_rb], fwd_slope);
                 const VG_Real v_bone_fwd = glm::dot(bodies.m_linear_velocities[rb], fwd_slope);
                 const VG_Real dv = std::clamp((v_pelvis_fwd - v_bone_fwd) * 8.0f, -12.0f, 12.0f);
@@ -717,6 +765,34 @@ public:
             const VG_Quat dq(0.0f, dtheta.x, dtheta.y, dtheta.z);
             bodies.m_orientations[rb] = detail::vg_safeNormalizeQuat(q + 0.5f * (dq * q));
         }
+
+        // Restricción XPBD de anclaje del pie de apoyo (elimina deslizamiento en plano XZ durante stance)
+        auto solveFootPlant = [&](bool planted, VG_SignedIndex foot_bone, const VG_Vec3& anchor) {
+            if (!planted || foot_bone < 0 || static_cast<VG_Size>(foot_bone) >= binding.m_bone_to_rigid.size()) {
+                return;
+            }
+            const VG_Index rb = binding.m_bone_to_rigid[static_cast<VG_Size>(foot_bone)];
+            if (rb >= bodies.size() || bodies.m_inv_masses[rb] <= 0.0f || bodies.m_is_sleeping[rb] != 0) {
+                return;
+            }
+            const VG_Vec3 err_xz(anchor.x - bodies.m_positions[rb].x, 0.0f, anchor.z - bodies.m_positions[rb].z);
+            const VG_Real err_len = glm::length(err_xz);
+            if (!std::isfinite(err_len) || err_len <= 1e-5f) {
+                return;
+            }
+            const VG_Real w = bodies.m_inv_masses[rb];
+            const VG_Real plant_comp = 0.000012f / std::clamp(m_motor_strength * m_balance_health, 0.25f, 2.0f);
+            const VG_Real denom = w + plant_comp * inv_h2;
+            if (!std::isfinite(denom) || denom <= 1e-9f) {
+                return;
+            }
+            const VG_Real corr_mag = std::min((w / denom) * err_len, 0.004f);
+            const VG_Vec3 dp = (err_xz / err_len) * corr_mag;
+            bodies.m_positions[rb].x += dp.x;
+            bodies.m_positions[rb].z += dp.z;
+        };
+        solveFootPlant(m_foot_l_planted, m_foot_l_bone, m_foot_l_anchor);
+        solveFootPlant(m_foot_r_planted, m_foot_r_bone, m_foot_r_anchor);
     }
 };
 
