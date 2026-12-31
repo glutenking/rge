@@ -2953,6 +2953,57 @@ void testBasicAnimPresetsAndPoseCapture() {
     check(ok, "basic_anim_presets_and_pose_capture", "(preset stability, JSON roundtrip, or pose capture failed)");
 }
 
+void testMotionGraphRemoveAllAndRecover() {
+    vg::VG_MotionGraph mg;
+    mg.buildDefaultShowcaseGraph();
+    bool ok = (mg.m_states.size() == 4 && mg.m_transitions.size() == 3);
+
+    // 1. Eliminar estado intermedio limpia sus transiciones entrantes y salientes
+    const vg::VG_Index mid_id = mg.m_states[1].m_id;
+    if (!mg.removeState(mid_id) || mg.m_states.size() != 3 || mg.m_transitions.size() != 1) {
+        ok = false;
+    }
+
+    // 2. Eliminar el entry state reasigna entry al primer estado restante
+    const vg::VG_Index old_entry = mg.m_entry_state_id;
+    if (!mg.removeState(old_entry) || mg.m_entry_state_id == 0 || mg.m_entry_state_id == old_entry) {
+        ok = false;
+    }
+
+    // 3. Eliminar hasta dejar el grafo completamente vacío (incluso el último estado)
+    while (!mg.m_states.empty()) {
+        if (!mg.removeState(mg.m_states.front().m_id)) {
+            ok = false;
+            break;
+        }
+    }
+    if (!mg.empty() || mg.m_entry_state_id != 0 || mg.m_current_state_id != 0 || !mg.m_transitions.empty()) {
+        ok = false;
+    }
+    if (mg.removeState(999)) {
+        ok = false;
+    }
+
+    // 4. Evaluar un grafo vacío habilitado no crashea ni corrompe gravedad
+    vg::VG_RigidBodySystem bodies;
+    vg::VG_BiomechRigBinding binding;
+    vg::VG_ActiveRagdollController ctrl;
+    vg::VG_Vec3 grav{0.0f, -9.81f, 0.0f};
+    mg.m_enabled = true;
+    mg.evaluate(vg::VG_DEFAULT_FIXED_DT_SEC, bodies, binding, ctrl, grav);
+    if (std::abs(grav.y + 9.81f) > 1e-5f || std::abs(mg.totalSequenceDurationSec()) > 1e-5f) {
+        ok = false;
+    }
+
+    // 5. Añadir un nuevo estado tras vaciar recupera entry_state_id automáticamente
+    const vg::VG_Index new_id = mg.addState(vg::vg_makeMotionPreset(5, {40.0f, 60.0f}));
+    if (new_id == 0 || mg.m_entry_state_id != new_id || mg.m_states.size() != 1) {
+        ok = false;
+    }
+
+    check(ok, "motion_graph_remove_all_and_recover", "(removeState down to empty or recovery failed)");
+}
+
 } // namespace
 
 int runExportSquarePatrolDemo() {
@@ -3085,9 +3136,10 @@ int main(int argc, char** argv) {
     testClysmBrisaImportColorsAndWalk();
     testSceneRemoveEntityReindexesCleanly();
     testBasicAnimPresetsAndPoseCapture();
+    testMotionGraphRemoveAllAndRecover();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (46/46)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (47/47)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

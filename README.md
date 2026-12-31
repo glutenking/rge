@@ -130,9 +130,11 @@ El tab **`Motion Graph`** está junto a **`Viewport`** y permite encadenar, mezc
   - Locomoción: `Stand`, `Walk`, `Jog`, `Sneak`, `Guard Walk`, `Turn 90`.
   - Básicas: `Wave` (saludar con mano oscilando), `Sit` (sentarse), `Lie Down` (tumbarse), `Jump` (saltar), `Crouch Idle` (agachado), `Cheer` (brazos arriba).
   - Reacciones físicas: `Shove Hit`, `Limp Ragdoll`.
-- **Ordenar y conectar:**
+- **Ordenar, conectar y eliminar estados/transiciones:**
   - Arrastra un **nodo** para colocarlo donde quieras.
   - Arrastra desde el **puerto naranja** (derecha de un nodo) hasta otro nodo para crear una transición.
+  - **Eliminar un estado:** pulsa el botón **`[x]`** en la esquina superior derecha del nodo, haz **clic derecho** sobre el nodo → **`Delete State`**, pulsa la tecla **`Supr` (`Delete`)** con el estado seleccionado, o usa el botón rojo **`Delete State`** (en la barra superior de *Motion Graph* o arriba del todo en el inspector derecho). Puedes borrar cualquier estado, incluso el último, o vaciar todo de golpe con **`Clear All`**.
+  - **Eliminar una transición:** haz clic sobre la etiqueta de segundos en mitad de la curva y pulsa **`Supr` (`Delete`)** o **`Delete Selected Transition`** (o **`Remove Transition`** en *Outgoing Transitions*).
   - Clic derecho/medio y arrastrar sobre el fondo para mover el lienzo.
 - **Editar un estado o transición (panel derecho del tab):**
   - Nombre, comportamiento base, duración, `Loop State`, velocidad, giro (`Facing Yaw`), fuerza motora, impulso de entrada y *override* de gravedad.
@@ -191,7 +193,7 @@ motorvg/
 │   ├── debug_renderer/    # Render de depuración Raylib y grabadora de capturas
 │   ├── editor/            # vg_editor (Clysm Physics Studio)
 │   └── main.cpp           # vg_sandbox
-├── tests/                 # Suite de tests headless (46/46 ctest)
+├── tests/                 # Suite de tests headless (47/47 ctest)
 ├── exports/               # Salida de animaciones exportadas (.glb, .jton, .csv, secuencias PNG) [gitignored]
 └── captures/              # Capturas y sesiones de depuración [F9]/[F10] [gitignored]
 ```
