@@ -43,6 +43,23 @@ enum class VG_BoneRole : uint8_t {
     FootR
 };
 
+// Modificadores de postura y composición por capas para derivar nuevos movimientos (sigilo, trote, guardia, saludo, cojera...)
+struct VG_RagdollPoseModifiers {
+    VG_Real m_crouch_m = 0.0f;            // [0..0.35 m] descenso de pelvis + flexión rodilla/cadera
+    VG_Real m_stride_scale = 1.0f;        // [0.3..1.6] escala de amplitud de zancada
+    VG_Real m_cadence_scale = 1.0f;       // [0.4..1.8] escala de cadencia del ciclo
+    VG_Real m_torso_pitch_rad = 0.0f;     // [-0.6..0.8 rad] inclinación adelante/atrás del tronco
+    VG_Real m_torso_roll_rad = 0.0f;      // [-0.5..0.5 rad] inclinación lateral del tronco
+    VG_Real m_head_yaw_rad = 0.0f;        // [-0.9..0.9 rad] giro de cabeza
+    VG_Real m_arm_l_pitch_rad = 0.0f;     // [-2.6..1.2 rad] ángulo hombro izq (- = adelante/arriba)
+    VG_Real m_arm_r_pitch_rad = 0.0f;     // [-2.6..1.2 rad] ángulo hombro der
+    VG_Real m_arm_l_spread_rad = 0.0f;    // [-0.4..1.3 rad] apertura lateral brazo izq
+    VG_Real m_arm_r_spread_rad = 0.0f;    // [-0.4..1.3 rad] apertura lateral brazo der
+    VG_Real m_elbow_l_flex_rad = 0.0f;    // [0..2.1 rad] flexión codo izq
+    VG_Real m_elbow_r_flex_rad = 0.0f;    // [0..2.1 rad] flexión codo der
+    VG_Real m_upper_body_override = 0.0f; // [0..1] 0=brazos siguen marcha, 1=pose superior personalizada
+};
+
 // Controlador biomecánico Active Ragdoll estilo Euphoria / RAGE (puro C++20 + GLM).
 // Cero asignaciones dinámicas dentro de step() y solvePoseMotorsXPBD().
 class VG_ActiveRagdollController {
@@ -72,6 +89,7 @@ public:
     bool m_foot_r_planted = false;
     VG_Vec3 m_foot_l_anchor{0.0f};
     VG_Vec3 m_foot_r_anchor{0.0f};
+    VG_RagdollPoseModifiers m_pose_mods;
 
     std::vector<VG_BoneRole> m_roles;
     std::vector<VG_Quat> m_rest_orientations;
@@ -89,6 +107,7 @@ public:
         m_foot_r_planted = false;
         m_foot_l_anchor = VG_Vec3(0.0f);
         m_foot_r_anchor = VG_Vec3(0.0f);
+        m_pose_mods = VG_RagdollPoseModifiers{};
         m_balance_health = 1.0f;
         m_gait_phase_rad = 0.0f;
         m_current_yaw_rad = m_facing_yaw_rad;
@@ -378,7 +397,10 @@ public:
         const bool walking = want_walk && (m_balance_health > 0.35f);
         const VG_Real walk_sign = (intended_speed < 0.0f) ? -1.0f : 1.0f;
         const VG_Real walk_mag = std::abs(intended_speed);
-        const VG_Real phase_rate = walking ? (4.95f * std::max(0.35f, walk_mag) * walk_sign) : 1.75f;
+        const VG_Real mod_cadence = std::clamp(m_pose_mods.m_cadence_scale, 0.4f, 1.8f);
+        const VG_Real mod_stride = std::clamp(m_pose_mods.m_stride_scale, 0.3f, 1.6f);
+        const VG_Real mod_crouch = std::clamp(m_pose_mods.m_crouch_m, 0.0f, 0.35f);
+        const VG_Real phase_rate = walking ? (4.95f * std::max(0.35f, walk_mag) * mod_cadence * walk_sign) : 1.75f;
         m_gait_phase_rad += phase_rate * safe_h;
         if (m_gait_phase_rad > 62.831853f) m_gait_phase_rad -= 62.831853f;
         if (m_gait_phase_rad < -62.831853f) m_gait_phase_rad += 62.831853f;
@@ -391,13 +413,19 @@ public:
         if (walking) {
             evalHumanLegGait(u_left, hip_l, knee_l, ankle_l);
             evalHumanLegGait(u_right, hip_r, knee_r, ankle_r);
-            const VG_Real stride_scale = std::clamp(walk_mag / 1.25f, 0.35f, 1.25f);
+            const VG_Real stride_scale = std::clamp((walk_mag / 1.25f) * mod_stride, 0.25f, 1.6f);
             hip_l *= stride_scale;
             hip_r *= stride_scale;
             // Elevación extra de rodilla en pendientes ascendentes
             const VG_Real slope_lift = uphill_grade * 0.65f;
             knee_l = std::min(1.65f, knee_l + slope_lift);
             knee_r = std::min(1.65f, knee_r + slope_lift);
+        }
+        if (mod_crouch > 0.005f) {
+            hip_l += mod_crouch * 1.85f;
+            hip_r += mod_crouch * 1.85f;
+            knee_l = std::min(1.95f, knee_l + mod_crouch * 3.25f);
+            knee_r = std::min(1.95f, knee_r + mod_crouch * 3.25f);
         }
 
         const VG_Real s_gait = std::sin(m_gait_phase_rad);
@@ -472,7 +500,7 @@ public:
             // Péndulo invertido real: más alto en mid-stance y más bajo en doble apoyo
             const VG_Real walk_bob = 0.015f - 0.024f * std::cos(2.0f * m_gait_phase_rad);
             const VG_Real bob = walking ? walk_bob : (0.006f * s_gait);
-            const VG_Real desired_y = floor_y + m_target_pelvis_y_m + bob;
+            const VG_Real desired_y = floor_y + std::max(0.35f, m_target_pelvis_y_m - mod_crouch) + bob;
             const VG_Real err_y = desired_y - pelvis_pos.y;
             const VG_Real vy = bodies.m_linear_velocities[pelvis_rb].y;
 
@@ -539,18 +567,28 @@ public:
         const VG_Vec3 ax_y(0.0f, 1.0f, 0.0f);
         const VG_Vec3 ax_z(0.0f, 0.0f, 1.0f);
 
-        const VG_Real arm_l_fwd = 0.04f - 0.36f * c_gait;
-        const VG_Real arm_r_fwd = 0.04f + 0.36f * c_gait;
+        const VG_Real ub_ov = std::clamp(m_pose_mods.m_upper_body_override, 0.0f, 1.0f);
+        const VG_Real base_arm_l = walking ? (0.04f - 0.36f * c_gait) : 0.0f;
+        const VG_Real base_arm_r = walking ? (0.04f + 0.36f * c_gait) : 0.0f;
+        const VG_Real arm_l_pitch = (-base_arm_l) * (1.0f - ub_ov) + m_pose_mods.m_arm_l_pitch_rad;
+        const VG_Real arm_r_pitch = (-base_arm_r) * (1.0f - ub_ov) + m_pose_mods.m_arm_r_pitch_rad;
+        const VG_Real arm_l_spread = (walking ? 0.06f : 0.04f) * (1.0f - ub_ov) + m_pose_mods.m_arm_l_spread_rad;
+        const VG_Real arm_r_spread = -(walking ? 0.06f : 0.04f) * (1.0f - ub_ov) - m_pose_mods.m_arm_r_spread_rad;
 
         // Cuando se desploma (bracing con balance bajo), relajar fuerza mundial para no girar como giroscopio en el suelo
         const VG_Real fall_fade = std::clamp(m_balance_health / 0.45f, 0.0f, 1.0f);
         const VG_Real airborne_fade = feet_near_ground ? 1.0f : 0.25f;
         const VG_Real strength_scale = std::max(0.05f, m_motor_strength * (bracing ? (0.15f + 0.50f * fall_fade) : (0.25f + 0.75f * m_balance_health)) * airborne_fade);
 
-        const VG_Real shin_l_pitch = walking ? (-hip_l + knee_l) : (bracing ? 0.85f : 0.0f);
-        const VG_Real shin_r_pitch = walking ? (-hip_r + knee_r) : (bracing ? 0.85f : 0.0f);
-        const VG_Real forearm_l_pitch = bracing ? -1.65f : (walking ? -(arm_l_fwd + 0.24f + 0.36f * std::max(0.0f, arm_l_fwd / 0.40f)) : -0.16f);
-        const VG_Real forearm_r_pitch = bracing ? -1.65f : (walking ? -(arm_r_fwd + 0.24f + 0.36f * std::max(0.0f, arm_r_fwd / 0.40f)) : -0.16f);
+        const VG_Real shin_l_pitch = (walking || mod_crouch > 0.005f) ? (-hip_l + knee_l) : (bracing ? 0.85f : 0.0f);
+        const VG_Real shin_r_pitch = (walking || mod_crouch > 0.005f) ? (-hip_r + knee_r) : (bracing ? 0.85f : 0.0f);
+        const VG_Real base_forearm_l = walking ? -(base_arm_l + 0.24f + 0.36f * std::max(0.0f, base_arm_l / 0.40f)) : -0.16f;
+        const VG_Real base_forearm_r = walking ? -(base_arm_r + 0.24f + 0.36f * std::max(0.0f, base_arm_r / 0.40f)) : -0.16f;
+        const VG_Real forearm_l_pitch = bracing ? -1.65f : (base_forearm_l * (1.0f - ub_ov) + (arm_l_pitch - m_pose_mods.m_elbow_l_flex_rad) * ub_ov - m_pose_mods.m_elbow_l_flex_rad * (1.0f - ub_ov));
+        const VG_Real forearm_r_pitch = bracing ? -1.65f : (base_forearm_r * (1.0f - ub_ov) + (arm_r_pitch - m_pose_mods.m_elbow_r_flex_rad) * ub_ov - m_pose_mods.m_elbow_r_flex_rad * (1.0f - ub_ov));
+        const VG_Real torso_pitch = std::clamp(m_pose_mods.m_torso_pitch_rad, -0.6f, 0.8f);
+        const VG_Real torso_roll = std::clamp(m_pose_mods.m_torso_roll_rad, -0.5f, 0.5f);
+        const VG_Real head_yaw = std::clamp(m_pose_mods.m_head_yaw_rad, -0.9f, 0.9f);
 
         // Para rigs T-pose (humanoid_rig.glb), bajar los brazos hacia una A-pose natural (~70 deg) antes de oscilar
         const VG_Quat q_tpose_drop_l = m_arms_are_tpose ? glm::angleAxis(m_tpose_drop_sign_l * 1.22f, ax_z) : VG_Quat(1.0f, 0.0f, 0.0f, 0.0f);
@@ -576,70 +614,67 @@ public:
                 case VG_BoneRole::Spine:
                     base_comp = bracing ? 0.0032f : 0.00022f;
                     if (bracing) q_anim = glm::angleAxis(0.32f, ax_x);
-                    else if (walking) q_anim = glm::angleAxis(-0.06f * c_gait, ax_y) * glm::angleAxis(0.05f, ax_x);
+                    else if (walking) q_anim = glm::angleAxis(-0.06f * c_gait, ax_y) * glm::angleAxis(0.05f + torso_pitch * 0.45f, ax_x) * glm::angleAxis(torso_roll * 0.45f, ax_z);
+                    else q_anim = glm::angleAxis(torso_pitch * 0.45f, ax_x) * glm::angleAxis(torso_roll * 0.45f, ax_z);
                     break;
                 case VG_BoneRole::Chest:
                     base_comp = bracing ? 0.0028f : 0.00020f;
                     if (bracing) q_anim = glm::angleAxis(0.36f, ax_x);
-                    else if (walking) q_anim = glm::angleAxis(-0.11f * c_gait, ax_y) * glm::angleAxis(0.04f, ax_x);
-                    else q_anim = glm::angleAxis(breath, ax_x);
+                    else if (walking) q_anim = glm::angleAxis(-0.11f * c_gait, ax_y) * glm::angleAxis(0.04f + torso_pitch * 0.55f, ax_x) * glm::angleAxis(torso_roll * 0.55f, ax_z);
+                    else q_anim = glm::angleAxis(breath + torso_pitch * 0.55f, ax_x) * glm::angleAxis(torso_roll * 0.55f, ax_z);
                     break;
                 case VG_BoneRole::Neck:
                 case VG_BoneRole::Head:
                     base_comp = (bracing && m_balance_health < 0.20f) ? -1.0f : (bracing ? 0.0024f : 0.00035f);
                     if (bracing) q_anim = glm::angleAxis(0.42f, ax_x);
-                    else if (walking) q_anim = glm::angleAxis(0.03f * c_gait, ax_y);
-                    else q_anim = glm::angleAxis(-breath * 0.5f, ax_x);
+                    else if (walking) q_anim = glm::angleAxis(0.03f * c_gait + (m_roles[i] == VG_BoneRole::Head ? head_yaw : head_yaw * 0.35f), ax_y);
+                    else q_anim = glm::angleAxis(m_roles[i] == VG_BoneRole::Head ? head_yaw : head_yaw * 0.35f, ax_y) * glm::angleAxis(-breath * 0.5f, ax_x);
                     break;
                 case VG_BoneRole::UpperArmL:
                     base_comp = bracing ? 0.0022f : 0.00055f;
                     if (bracing) q_anim = glm::angleAxis(-1.05f, ax_x) * glm::angleAxis(0.35f, ax_z) * q_tpose_drop_l;
-                    else if (walking) q_anim = glm::angleAxis(-arm_l_fwd, ax_x) * glm::angleAxis(0.06f, ax_z) * q_tpose_drop_l;
-                    else q_anim = glm::angleAxis(0.04f, ax_z) * q_tpose_drop_l;
+                    else q_anim = glm::angleAxis(arm_l_pitch, ax_x) * glm::angleAxis(arm_l_spread, ax_z) * q_tpose_drop_l;
                     break;
                 case VG_BoneRole::UpperArmR:
                     base_comp = bracing ? 0.0022f : 0.00055f;
                     if (bracing) q_anim = glm::angleAxis(-1.05f, ax_x) * glm::angleAxis(-0.35f, ax_z) * q_tpose_drop_r;
-                    else if (walking) q_anim = glm::angleAxis(-arm_r_fwd, ax_x) * glm::angleAxis(-0.06f, ax_z) * q_tpose_drop_r;
-                    else q_anim = glm::angleAxis(-0.04f, ax_z) * q_tpose_drop_r;
+                    else q_anim = glm::angleAxis(arm_r_pitch, ax_x) * glm::angleAxis(arm_r_spread, ax_z) * q_tpose_drop_r;
                     break;
                 case VG_BoneRole::ForearmL:
                     base_comp = bracing ? 0.0024f : 0.00060f;
                     if (bracing) q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * glm::angleAxis(0.35f, ax_z) * q_tpose_drop_l;
-                    else if (walking) q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * glm::angleAxis(0.06f, ax_z) * q_tpose_drop_l;
-                    else q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * q_tpose_drop_l;
+                    else q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * glm::angleAxis(arm_l_spread, ax_z) * q_tpose_drop_l;
                     break;
                 case VG_BoneRole::ForearmR:
                     base_comp = bracing ? 0.0024f : 0.00060f;
                     if (bracing) q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * glm::angleAxis(-0.35f, ax_z) * q_tpose_drop_r;
-                    else if (walking) q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * glm::angleAxis(-0.06f, ax_z) * q_tpose_drop_r;
-                    else q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * q_tpose_drop_r;
+                    else q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * glm::angleAxis(arm_r_spread, ax_z) * q_tpose_drop_r;
                     break;
                 case VG_BoneRole::HandL:
                     base_comp = 0.0020f;
-                    q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * glm::angleAxis(bracing ? 0.35f : 0.06f, ax_z) * q_tpose_drop_l;
+                    q_anim = glm::angleAxis(forearm_l_pitch, ax_x) * glm::angleAxis(bracing ? 0.35f : arm_l_spread, ax_z) * q_tpose_drop_l;
                     break;
                 case VG_BoneRole::HandR:
                     base_comp = 0.0020f;
-                    q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * glm::angleAxis(bracing ? -0.35f : -0.06f, ax_z) * q_tpose_drop_r;
+                    q_anim = glm::angleAxis(forearm_r_pitch, ax_x) * glm::angleAxis(bracing ? -0.35f : arm_r_spread, ax_z) * q_tpose_drop_r;
                     break;
                 case VG_BoneRole::ThighL:
                     base_comp = bracing ? 0.0030f : 0.00018f;
                     if (bracing) q_anim = glm::angleAxis(-0.55f, ax_x);
-                    else if (walking) q_anim = glm::angleAxis(-hip_l, ax_x);
+                    else if (walking || mod_crouch > 0.005f) q_anim = glm::angleAxis(-hip_l, ax_x);
                     break;
                 case VG_BoneRole::ThighR:
                     base_comp = bracing ? 0.0030f : 0.00018f;
                     if (bracing) q_anim = glm::angleAxis(-0.55f, ax_x);
-                    else if (walking) q_anim = glm::angleAxis(-hip_r, ax_x);
+                    else if (walking || mod_crouch > 0.005f) q_anim = glm::angleAxis(-hip_r, ax_x);
                     break;
                 case VG_BoneRole::ShinL:
                     base_comp = bracing ? 0.0030f : 0.00022f;
-                    if (bracing || walking) q_anim = glm::angleAxis(shin_l_pitch, ax_x);
+                    if (bracing || walking || mod_crouch > 0.005f) q_anim = glm::angleAxis(shin_l_pitch, ax_x);
                     break;
                 case VG_BoneRole::ShinR:
                     base_comp = bracing ? 0.0030f : 0.00022f;
-                    if (bracing || walking) q_anim = glm::angleAxis(shin_r_pitch, ax_x);
+                    if (bracing || walking || mod_crouch > 0.005f) q_anim = glm::angleAxis(shin_r_pitch, ax_x);
                     break;
                 case VG_BoneRole::FootL: {
                     base_comp = bracing ? 0.0040f : 0.00050f;

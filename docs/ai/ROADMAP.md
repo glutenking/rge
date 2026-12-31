@@ -91,3 +91,6 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 ## Hito 18: Movimiento Real (*Active Ragdoll* estilo Euphoria) y Exportación (Completado)
 - [x] `feat/active-ragdoll-control`: controladores físicos de postura/equilibrio/marcha guiados por poses o eventos del *Timeline* (`feat/timeline-impulses`), con reacción orgánica a impactos y al terreno.
 - [x] `feat/animation-pipeline-export`: exportación de animaciones biomecánicas (esqueleto + deformación de malla / `.glb` animado / `.jton` v2 / CSV / secuencias PNG HQ) listas para integrar en el juego.
+
+## Hito 19: Motion Graph (Grafo de Estados y Composición de Movimientos) (Completado)
+- [x] `feat/motion-graph`: runtime `VG_MotionGraph` en `vg_engine` (estados con duración/bucle, transiciones con *cross-fade*, modificadores de postura por capas, composición/derivación de nuevos movimientos y serialización `.vggraph`) + tab interactivo `Motion Graph` contiguo a `Viewport` en `vg_editor` con botón *Play & Record Graph*.

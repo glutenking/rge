@@ -4,6 +4,7 @@
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_glb_exporter.hpp"
 #include "vg/vg_gltf_loader.hpp"
+#include "vg/vg_motion_graph.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -262,6 +263,7 @@ void setupDefaultDockLayout(ImGuiID dockspace_id) {
     ImGui::DockBuilderDockWindow("Assets", dock_bottom);
     ImGui::DockBuilderDockWindow("Timeline", dock_bottom);
     ImGui::DockBuilderDockWindow("Viewport", dock_main);
+    ImGui::DockBuilderDockWindow("Motion Graph", dock_main);
 
     ImGui::DockBuilderFinish(dockspace_id);
 }
@@ -467,6 +469,18 @@ int main(int argc, char** argv) {
     vg::VG_BiomechRigBinding biomech_binding;
     vg::VG_ActiveRagdollController active_ragdoll;
     vg::VG_TimelineEventTrack timeline_events;
+    vg::VG_MotionGraph motion_graph;
+    motion_graph.buildDefaultShowcaseGraph();
+    vg::VG_Index mg_selected_state_id = motion_graph.m_entry_state_id;
+    int32_t mg_selected_tr_idx = -1;
+    vg::VG_Index mg_linking_from_id = 0;
+    ImVec2 mg_canvas_pan{0.0f, 0.0f};
+    int mg_add_preset_idx = 1;
+    int mg_blend_upper_idx = 0;
+    float mg_blend_weight = 0.85f;
+    bool mg_auto_stop_rec = false;
+    bool mg_dock_synced = false;
+    std::string mg_status_msg;
     float timeline_sim_sec = 0.0f;
     float new_event_time_sec = 1.5f;
     vg::VG_FleshLayer biomech_flesh;
@@ -745,6 +759,8 @@ int main(int argc, char** argv) {
         }
         timeline_sim_sec = 0.0f;
         timeline_events.resetFiredFlags();
+        motion_graph.resetRuntime();
+        mg_auto_stop_rec = false;
 
         // Configurar capas anatómicas en modo Écorché completo (músculos estriados + esqueleto + tendones + ligamentos)
         anatomy_layers.m_skin_mode = 0;
@@ -823,6 +839,8 @@ int main(int argc, char** argv) {
         solver.m_gravity = snap_gravity;
         timeline_sim_sec = 0.0f;
         timeline_events.resetFiredFlags();
+        motion_graph.resetRuntime();
+        mg_auto_stop_rec = false;
         solver.m_distance_constraints = snap_dist;
         solver.m_volume_constraints = snap_vol;
         solver.m_surface_triangles = snap_tris;
@@ -905,6 +923,9 @@ int main(int argc, char** argv) {
             }
             while (accumulator_sec >= fixed_dt_sec) {
                 timeline_events.evaluate(timeline_sim_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
+                if (motion_graph.m_enabled && biomech_binding.m_active && active_ragdoll.m_active) {
+                    motion_graph.evaluate(fixed_dt_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
+                }
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
                     if (drive_mode && vehicle_drive.m_entity_id == scene.m_selected_id) {
@@ -970,6 +991,14 @@ int main(int argc, char** argv) {
                     );
                     anim_cursor = static_cast<int32_t>(anim_clip.frameCount()) - 1;
                     anim_time_sec += fixed_dt_sec;
+                    if (mg_auto_stop_rec && motion_graph.m_enabled && motion_graph.m_finished) {
+                        anim_recording = false;
+                        is_playing = false;
+                        mg_auto_stop_rec = false;
+                        mg_status_msg = "Grafo grabado (" + std::to_string(anim_clip.frameCount()) + " frames). Exporta en Timeline (.glb/.jton).";
+                        export_status_msg = mg_status_msg;
+                        break;
+                    }
                 }
                 capture_recorder.recordPhysicsStep(physics_steps, 5, particles, rigid_bodies);
             }
@@ -3116,6 +3145,421 @@ int main(int argc, char** argv) {
         }
         ImGui::End();
         ImGui::PopStyleVar();
+
+        // Tab contiguo a Viewport: Grafo de Estados / Motion Graph (Hito 19)
+        if (!mg_dock_synced) {
+            if (ImGuiWindow* vp_win = ImGui::FindWindowByName("Viewport")) {
+                if (vp_win->DockId != 0) {
+                    ImGui::SetNextWindowDockID(vp_win->DockId, ImGuiCond_FirstUseEver);
+                    mg_dock_synced = true;
+                }
+            }
+        }
+        if (ImGui::Begin("Motion Graph")) {
+            ImGui::Checkbox("Enable Graph", &motion_graph.m_enabled);
+            ImGui::SameLine();
+            if (ImGui::Button("Play & Record Graph")) {
+                if (!biomech_binding.m_active) {
+                    loadAnatomicalHumanShowcase();
+                }
+                if (has_play_snapshot) {
+                    restorePlaySnapshot();
+                } else {
+                    capturePlaySnapshot();
+                }
+                motion_graph.m_enabled = true;
+                motion_graph.resetRuntime();
+                anim_clip.clear();
+                playback_flesh_deltas.clear();
+                anim_time_sec = 0.0f;
+                anim_cursor = 0;
+                anim_playing_back = false;
+                anim_recording = true;
+                mg_auto_stop_rec = true;
+                is_playing = true;
+                mg_status_msg = "Grabando secuencia del grafo...";
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120.0f);
+            ImGui::Combo("##MgPreset", &mg_add_preset_idx,
+                "Stand\0Walk\0Jog\0Sneak\0Guard Walk\0Wave\0Turn 90\0Shove Hit\0Limp Ragdoll\0");
+            ImGui::SameLine();
+            if (ImGui::Button("+ Add State")) {
+                const float x_off = 60.0f + static_cast<float>(motion_graph.m_states.size() % 4) * 215.0f;
+                const float y_off = 70.0f + static_cast<float>(motion_graph.m_states.size() / 4) * 125.0f;
+                mg_selected_state_id = motion_graph.addState(vg::vg_makeMotionPreset(mg_add_preset_idx, {x_off, y_off}));
+                mg_selected_tr_idx = -1;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Save")) {
+                std::filesystem::create_directories("assets");
+                if (vg::vg_saveMotionGraphJson("assets/motion_graph.vggraph", motion_graph)) {
+                    mg_status_msg = "Guardado: assets/motion_graph.vggraph";
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Load")) {
+                if (vg::vg_loadMotionGraphJson("assets/motion_graph.vggraph", motion_graph)) {
+                    mg_selected_state_id = motion_graph.m_entry_state_id;
+                    mg_selected_tr_idx = -1;
+                    mg_status_msg = "Cargado: assets/motion_graph.vggraph";
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset")) {
+                motion_graph.buildDefaultShowcaseGraph();
+                mg_selected_state_id = motion_graph.m_entry_state_id;
+                mg_selected_tr_idx = -1;
+                mg_status_msg = "Grafo restaurado por defecto";
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("| Seq: %.1fs | %zu states, %zu trans",
+                motion_graph.totalSequenceDurationSec(),
+                motion_graph.m_states.size(),
+                motion_graph.m_transitions.size());
+            if (!mg_status_msg.empty()) {
+                ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.65f, 1.0f), "%s", mg_status_msg.c_str());
+            }
+            ImGui::Separator();
+
+            const float total_w = ImGui::GetContentRegionAvail().x;
+            const float canvas_w = std::max(260.0f, total_w * 0.66f);
+
+            // Izquierda: Lienzo nodal interactivo (ImDrawList)
+            ImGui::BeginChild("MgCanvas", ImVec2(canvas_w, 0.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            {
+                const ImVec2 canvas_p0 = ImGui::GetCursorScreenPos();
+                const ImVec2 canvas_sz = ImGui::GetContentRegionAvail();
+                const ImVec2 canvas_p1(canvas_p0.x + canvas_sz.x, canvas_p0.y + canvas_sz.y);
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+
+                dl->AddRectFilled(canvas_p0, canvas_p1, IM_COL32(24, 27, 34, 255));
+                const float grid_step = 36.0f;
+                for (float x = std::fmod(mg_canvas_pan.x, grid_step); x < canvas_sz.x; x += grid_step) {
+                    dl->AddLine(ImVec2(canvas_p0.x + x, canvas_p0.y), ImVec2(canvas_p0.x + x, canvas_p1.y), IM_COL32(42, 47, 58, 160));
+                }
+                for (float y = std::fmod(mg_canvas_pan.y, grid_step); y < canvas_sz.y; y += grid_step) {
+                    dl->AddLine(ImVec2(canvas_p0.x, canvas_p0.y + y), ImVec2(canvas_p1.x, canvas_p0.y + y), IM_COL32(42, 47, 58, 160));
+                }
+
+                const ImVec2 origin(canvas_p0.x + mg_canvas_pan.x, canvas_p0.y + mg_canvas_pan.y);
+                const ImVec2 node_sz(172.0f, 74.0f);
+
+                auto nodeInPort = [&](const vg::VG_MotionState& st) -> ImVec2 {
+                    return ImVec2(origin.x + st.m_editor_pos.x, origin.y + st.m_editor_pos.y + node_sz.y * 0.5f);
+                };
+                auto nodeOutPort = [&](const vg::VG_MotionState& st) -> ImVec2 {
+                    return ImVec2(origin.x + st.m_editor_pos.x + node_sz.x, origin.y + st.m_editor_pos.y + node_sz.y * 0.5f);
+                };
+
+                // Pan con botón derecho o medio sobre el fondo
+                if (ImGui::IsWindowHovered() && (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle))) {
+                    const ImVec2 delta = ImGui::GetIO().MouseDelta;
+                    mg_canvas_pan.x += delta.x;
+                    mg_canvas_pan.y += delta.y;
+                }
+
+                // 1. Dibujar transiciones (curvas Bézier con flecha y etiqueta de blend)
+                const ImVec2 mouse_pos = ImGui::GetIO().MousePos;
+                for (vg::VG_Size ti = 0; ti < motion_graph.m_transitions.size(); ++ti) {
+                    const vg::VG_MotionTransition& tr = motion_graph.m_transitions[ti];
+                    const vg::VG_MotionState* from_st = motion_graph.findState(tr.m_from_id);
+                    const vg::VG_MotionState* to_st = motion_graph.findState(tr.m_to_id);
+                    if (from_st == nullptr || to_st == nullptr) continue;
+
+                    const ImVec2 p1 = nodeOutPort(*from_st);
+                    const ImVec2 p2 = nodeInPort(*to_st);
+                    const float cp = std::max(45.0f, std::abs(p2.x - p1.x) * 0.45f);
+                    const ImVec2 c1(p1.x + cp, p1.y);
+                    const ImVec2 c2(p2.x - cp, p2.y);
+
+                    const bool is_sel = (static_cast<int32_t>(ti) == mg_selected_tr_idx);
+                    const ImU32 col = is_sel ? IM_COL32(255, 215, 70, 255)
+                        : (tr.m_condition == vg::VG_MotionCondition::AfterDuration ? IM_COL32(115, 195, 255, 220)
+                          : (tr.m_condition == vg::VG_MotionCondition::Manual ? IM_COL32(180, 140, 255, 220) : IM_COL32(255, 130, 90, 220)));
+                    dl->AddBezierCubic(p1, c1, c2, p2, col, is_sel ? 3.5f : 2.2f);
+
+                    // Flecha en p2
+                    const ImVec2 dir_v(p2.x - c2.x, p2.y - c2.y);
+                    const float dlen = std::max(1e-4f, std::sqrt(dir_v.x * dir_v.x + dir_v.y * dir_v.y));
+                    const ImVec2 u(dir_v.x / dlen, dir_v.y / dlen);
+                    const ImVec2 perp(-u.y, u.x);
+                    dl->AddTriangleFilled(
+                        p2,
+                        ImVec2(p2.x - u.x * 11.0f + perp.x * 5.0f, p2.y - u.y * 11.0f + perp.y * 5.0f),
+                        ImVec2(p2.x - u.x * 11.0f - perp.x * 5.0f, p2.y - u.y * 11.0f - perp.y * 5.0f),
+                        col
+                    );
+
+                    const ImVec2 mid(0.5f * (p1.x + p2.x), 0.5f * (p1.y + p2.y) - 10.0f);
+                    char lbl[32];
+                    std::snprintf(lbl, sizeof(lbl), "%.2fs", tr.m_blend_sec);
+                    dl->AddText(mid, IM_COL32(220, 230, 245, 230), lbl);
+
+                    // Selección de transición haciendo clic cerca del punto medio
+                    const float dxm = mouse_pos.x - mid.x;
+                    const float dym = mouse_pos.y - mid.y;
+                    if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && (dxm * dxm + dym * dym) < 225.0f) {
+                        mg_selected_tr_idx = static_cast<int32_t>(ti);
+                    }
+                }
+
+                // Línea temporal mientras se arrastra una nueva conexión desde un puerto de salida
+                if (mg_linking_from_id != 0) {
+                    if (const vg::VG_MotionState* from_st = motion_graph.findState(mg_linking_from_id)) {
+                        const ImVec2 p1 = nodeOutPort(*from_st);
+                        dl->AddBezierCubic(p1, ImVec2(p1.x + 50.0f, p1.y), ImVec2(mouse_pos.x - 50.0f, mouse_pos.y), mouse_pos, IM_COL32(255, 235, 100, 230), 2.5f);
+                    }
+                }
+
+                // 2. Dibujar e interactuar con los nodos de estado
+                for (vg::VG_Size si = 0; si < motion_graph.m_states.size(); ++si) {
+                    vg::VG_MotionState& st = motion_graph.m_states[si];
+                    const ImVec2 np0(origin.x + st.m_editor_pos.x, origin.y + st.m_editor_pos.y);
+                    const ImVec2 np1(np0.x + node_sz.x, np0.y + node_sz.y);
+
+                    const bool is_sel = (st.m_id == mg_selected_state_id);
+                    const bool is_entry = (st.m_id == motion_graph.m_entry_state_id);
+                    const bool is_active = motion_graph.m_enabled && (st.m_id == motion_graph.m_current_state_id);
+
+                    const ImU32 hdr_col = (st.m_behavior == vg::VG_RagdollBehavior::WalkCycle) ? IM_COL32(42, 105, 175, 255)
+                        : (st.m_behavior == vg::VG_RagdollBehavior::StandBalance) ? IM_COL32(46, 130, 82, 255)
+                        : (st.m_behavior == vg::VG_RagdollBehavior::ImpactBrace) ? IM_COL32(185, 105, 35, 255)
+                        : IM_COL32(165, 52, 58, 255);
+                    const ImU32 border_col = is_active ? IM_COL32(70, 245, 255, 255)
+                        : (is_sel ? IM_COL32(255, 215, 70, 255)
+                          : (is_entry ? IM_COL32(120, 230, 145, 230) : IM_COL32(85, 92, 110, 220)));
+
+                    dl->AddRectFilled(np0, np1, IM_COL32(36, 40, 50, 245), 6.0f);
+                    dl->AddRectFilled(np0, ImVec2(np1.x, np0.y + 22.0f), hdr_col, 6.0f, ImDrawFlags_RoundCornersTop);
+                    dl->AddRect(np0, np1, border_col, 6.0f, 0, (is_active || is_sel) ? 2.5f : 1.3f);
+
+                    // Cabecera + info del nodo
+                    char title_buf[80];
+                    std::snprintf(title_buf, sizeof(title_buf), "%s%s", is_entry ? "[*] " : "", st.m_name.c_str());
+                    dl->AddText(ImVec2(np0.x + 8.0f, np0.y + 4.0f), IM_COL32(248, 250, 255, 255), title_buf);
+
+                    const char* bname = (st.m_behavior == vg::VG_RagdollBehavior::WalkCycle) ? "Walk"
+                        : (st.m_behavior == vg::VG_RagdollBehavior::StandBalance) ? "Stand"
+                        : (st.m_behavior == vg::VG_RagdollBehavior::ImpactBrace) ? "Brace" : "Passive";
+                    char sub_buf[80];
+                    if (st.m_loop) {
+                        std::snprintf(sub_buf, sizeof(sub_buf), "%s | LOOP | %.2fm/s", bname, st.m_walk_speed_mps);
+                    } else {
+                        std::snprintf(sub_buf, sizeof(sub_buf), "%s | %.1fs | %.2fm/s", bname, st.m_duration_sec, st.m_walk_speed_mps);
+                    }
+                    dl->AddText(ImVec2(np0.x + 8.0f, np0.y + 28.0f), IM_COL32(195, 205, 222, 240), sub_buf);
+
+                    if (st.m_pose_mods.m_crouch_m > 0.01f || st.m_pose_mods.m_upper_body_override > 0.05f || glm::length(st.m_entry_impulse) > 0.1f) {
+                        char mod_buf[64];
+                        std::snprintf(mod_buf, sizeof(mod_buf), "Crouch:%.2f UB:%.0f%%",
+                            st.m_pose_mods.m_crouch_m, st.m_pose_mods.m_upper_body_override * 100.0f);
+                        dl->AddText(ImVec2(np0.x + 8.0f, np0.y + 46.0f), IM_COL32(150, 215, 195, 220), mod_buf);
+                    }
+
+                    // Barra de progreso en vivo sobre el estado activo
+                    if (is_active && st.m_duration_sec > 1e-3f) {
+                        const float prog = std::clamp(motion_graph.m_state_time_sec / st.m_duration_sec, 0.0f, 1.0f);
+                        dl->AddRectFilled(ImVec2(np0.x + 4.0f, np1.y - 7.0f), ImVec2(np1.x - 4.0f, np1.y - 3.0f), IM_COL32(20, 24, 30, 220), 2.0f);
+                        dl->AddRectFilled(ImVec2(np0.x + 4.0f, np1.y - 7.0f), ImVec2(np0.x + 4.0f + (node_sz.x - 8.0f) * prog, np1.y - 3.0f), IM_COL32(70, 245, 255, 255), 2.0f);
+                    }
+
+                    // Puertos de entrada (izq) y salida (der)
+                    const ImVec2 in_p = nodeInPort(st);
+                    const ImVec2 out_p = nodeOutPort(st);
+                    dl->AddCircleFilled(in_p, 6.0f, IM_COL32(140, 210, 255, 255));
+                    dl->AddCircleFilled(out_p, 6.0f, IM_COL32(255, 195, 85, 255));
+
+                    // Botón invisible para puerto de salida (iniciar conexión)
+                    ImGui::PushID(static_cast<int>(st.m_id) + 50000);
+                    ImGui::SetCursorScreenPos(ImVec2(out_p.x - 8.0f, out_p.y - 8.0f));
+                    ImGui::InvisibleButton("out_port", ImVec2(16.0f, 16.0f));
+                    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
+                        mg_linking_from_id = st.m_id;
+                    }
+
+                    // Botón invisible del cuerpo del nodo (seleccionar + arrastrar + recibir conexión)
+                    ImGui::SetCursorScreenPos(np0);
+                    ImGui::InvisibleButton("node_body", ImVec2(node_sz.x - 10.0f, node_sz.y));
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                        mg_selected_state_id = st.m_id;
+                        mg_selected_tr_idx = -1;
+                    }
+                    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left) && mg_linking_from_id == 0) {
+                        const ImVec2 d = ImGui::GetIO().MouseDelta;
+                        st.m_editor_pos.x += d.x;
+                        st.m_editor_pos.y += d.y;
+                    }
+                    if (mg_linking_from_id != 0 && mg_linking_from_id != st.m_id &&
+                        ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                        ImGui::IsMouseHoveringRect(np0, np1)) {
+                        motion_graph.addTransition(mg_linking_from_id, st.m_id, vg::VG_MotionCondition::AfterDuration, 0.30f);
+                        mg_linking_from_id = 0;
+                    }
+                    ImGui::PopID();
+                }
+
+                if (mg_linking_from_id != 0 && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                    mg_linking_from_id = 0;
+                }
+
+                dl->AddText(ImVec2(canvas_p0.x + 10.0f, canvas_p1.y - 20.0f), IM_COL32(150, 160, 178, 210),
+                    "Arrastra nodos para ordenar | Arrastra puerto naranja -> otro nodo para conectar | Clic der. para mover lienzo");
+            }
+            ImGui::EndChild();
+
+            ImGui::SameLine();
+
+            // Derecha: Inspector del Estado / Transición + Compositor de nuevos movimientos
+            ImGui::BeginChild("MgInspector", ImVec2(0.0f, 0.0f), true);
+            ImGui::PushItemWidth(-FLT_MIN);
+            if (vg::VG_MotionState* sel = motion_graph.findState(mg_selected_state_id)) {
+                ImGui::Text("State #%u", sel->m_id);
+                char name_buf[64];
+                std::snprintf(name_buf, sizeof(name_buf), "%s", sel->m_name.c_str());
+                ImGui::TextDisabled("Name");
+                if (ImGui::InputText("##MgStateName", name_buf, sizeof(name_buf))) {
+                    sel->m_name = name_buf;
+                }
+
+                int beh_i = static_cast<int>(sel->m_behavior);
+                ImGui::TextDisabled("Base Behavior");
+                if (ImGui::Combo("##MgBeh", &beh_i, "Passive (Limp)\0Stand Balance\0Walk Cycle\0Impact Brace\0")) {
+                    sel->m_behavior = static_cast<vg::VG_RagdollBehavior>(beh_i);
+                }
+
+                ImGui::TextDisabled("Duration (sec)");
+                ImGui::DragFloat("##MgDur", &sel->m_duration_sec, 0.05f, 0.1f, 30.0f, "%.2fs");
+                ImGui::Checkbox("Loop State", &sel->m_loop);
+
+                ImGui::TextDisabled("Walk Speed (m/s)");
+                ImGui::SliderFloat("##MgSpd", &sel->m_walk_speed_mps, -2.0f, 2.2f, "%.2f");
+                ImGui::TextDisabled("Facing Yaw (deg)");
+                ImGui::SliderFloat("##MgYaw", &sel->m_facing_yaw_deg, -180.0f, 180.0f, "%.0f deg");
+                ImGui::TextDisabled("Motor Strength");
+                ImGui::SliderFloat("##MgStr", &sel->m_motor_strength, 0.0f, 2.0f, "%.2f");
+
+                if (ImGui::CollapsingHeader("Pose Modifiers (Custom Motion)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    auto& pm = sel->m_pose_mods;
+                    ImGui::TextDisabled("Crouch Depth (m)");
+                    ImGui::SliderFloat("##MgCrouch", &pm.m_crouch_m, 0.0f, 0.30f, "%.2f m");
+                    ImGui::TextDisabled("Stride Scale");
+                    ImGui::SliderFloat("##MgStride", &pm.m_stride_scale, 0.4f, 1.5f, "%.2fx");
+                    ImGui::TextDisabled("Cadence Scale");
+                    ImGui::SliderFloat("##MgCadence", &pm.m_cadence_scale, 0.5f, 1.6f, "%.2fx");
+                    ImGui::TextDisabled("Torso Pitch / Roll (rad)");
+                    ImGui::SliderFloat("##MgTP", &pm.m_torso_pitch_rad, -0.5f, 0.7f, "Pitch %.2f");
+                    ImGui::SliderFloat("##MgTR", &pm.m_torso_roll_rad, -0.4f, 0.4f, "Roll %.2f");
+                    ImGui::TextDisabled("Head Yaw (rad)");
+                    ImGui::SliderFloat("##MgHY", &pm.m_head_yaw_rad, -0.8f, 0.8f, "%.2f");
+                    ImGui::TextDisabled("Upper-Body Override (0=Gait, 1=Custom)");
+                    ImGui::SliderFloat("##MgUBO", &pm.m_upper_body_override, 0.0f, 1.0f, "%.2f");
+                    ImGui::TextDisabled("Arm L / R Pitch (rad)");
+                    ImGui::SliderFloat("##MgALP", &pm.m_arm_l_pitch_rad, -2.5f, 1.0f, "L %.2f");
+                    ImGui::SliderFloat("##MgARP", &pm.m_arm_r_pitch_rad, -2.5f, 1.0f, "R %.2f");
+                    ImGui::TextDisabled("Elbow L / R Flex (rad)");
+                    ImGui::SliderFloat("##MgELF", &pm.m_elbow_l_flex_rad, 0.0f, 2.0f, "L %.2f");
+                    ImGui::SliderFloat("##MgERF", &pm.m_elbow_r_flex_rad, 0.0f, 2.0f, "R %.2f");
+                }
+
+                if (ImGui::CollapsingHeader("Entry Impulse & Gravity")) {
+                    ImGui::TextDisabled("Chest Entry Impulse (m/s)");
+                    ImGui::DragFloat3("##MgImp", &sel->m_entry_impulse.x, 0.1f, -10.0f, 10.0f, "%.2f");
+                    ImGui::Checkbox("Override Gravity", &sel->m_use_gravity_override);
+                    if (sel->m_use_gravity_override) {
+                        ImGui::TextDisabled("Gravity Y (m/s^2)");
+                        ImGui::SliderFloat("##MgGravY", &sel->m_gravity_override.y, -20.0f, 0.0f, "%.2f");
+                    }
+                }
+
+                // Crear un nuevo movimiento combinando este estado (piernas) + otro estado (torso/brazos)
+                if (ImGui::CollapsingHeader("Derive / Blend New Motion", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    ImGui::TextWrapped("Combina locomocion de '%s' con tren superior de otro estado:", sel->m_name.c_str());
+                    if (mg_blend_upper_idx >= static_cast<int>(motion_graph.m_states.size())) {
+                        mg_blend_upper_idx = 0;
+                    }
+                    const char* cur_up_name = (!motion_graph.m_states.empty())
+                        ? motion_graph.m_states[static_cast<vg::VG_Size>(mg_blend_upper_idx)].m_name.c_str()
+                        : "(none)";
+                    ImGui::TextDisabled("Upper-Body Source State");
+                    if (ImGui::BeginCombo("##MgBlendSrc", cur_up_name)) {
+                        for (vg::VG_Size k = 0; k < motion_graph.m_states.size(); ++k) {
+                            const bool s = (static_cast<int>(k) == mg_blend_upper_idx);
+                            if (ImGui::Selectable(motion_graph.m_states[k].m_name.c_str(), s)) {
+                                mg_blend_upper_idx = static_cast<int>(k);
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::TextDisabled("Upper-Body Blend Weight");
+                    ImGui::SliderFloat("##MgBlendW", &mg_blend_weight, 0.0f, 1.0f, "%.2f");
+                    if (ImGui::Button("Create Blended State")) {
+                        if (!motion_graph.m_states.empty()) {
+                            const vg::VG_Index up_id = motion_graph.m_states[static_cast<vg::VG_Size>(mg_blend_upper_idx)].m_id;
+                            const vg::VG_Index nid = motion_graph.createDerivedBlendedState(sel->m_id, up_id, mg_blend_weight);
+                            if (nid != 0) {
+                                mg_selected_state_id = nid;
+                                mg_status_msg = "Nuevo movimiento derivado creado.";
+                            }
+                        }
+                    }
+                }
+
+                ImGui::Separator();
+                if (ImGui::Button("Set Entry")) {
+                    motion_graph.m_entry_state_id = sel->m_id;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Duplicate")) {
+                    const vg::VG_Index nid = motion_graph.duplicateState(sel->m_id);
+                    if (nid != 0) mg_selected_state_id = nid;
+                }
+                ImGui::SameLine();
+                if (motion_graph.m_states.size() > 1 && ImGui::Button("Delete")) {
+                    const vg::VG_Index del_id = sel->m_id;
+                    motion_graph.removeState(del_id);
+                    mg_selected_state_id = motion_graph.m_entry_state_id;
+                    mg_selected_tr_idx = -1;
+                }
+
+                // Transiciones salientes del estado seleccionado
+                if (vg::VG_MotionState* sel2 = motion_graph.findState(mg_selected_state_id)) {
+                    ImGui::Separator();
+                    ImGui::Text("Outgoing Transitions");
+                    for (vg::VG_Size ti = 0; ti < motion_graph.m_transitions.size(); ++ti) {
+                        vg::VG_MotionTransition& tr = motion_graph.m_transitions[ti];
+                        if (tr.m_from_id != sel2->m_id) continue;
+                        const vg::VG_MotionState* dst = motion_graph.findState(tr.m_to_id);
+                        ImGui::PushID(static_cast<int>(ti) + 60000);
+                        ImGui::Text("-> %s", dst ? dst->m_name.c_str() : "?");
+                        int cond_i = static_cast<int>(tr.m_condition);
+                        if (ImGui::Combo("##TrCond", &cond_i, "After Duration\0On Balance Lost\0On Impact\0Manual\0")) {
+                            tr.m_condition = static_cast<vg::VG_MotionCondition>(cond_i);
+                        }
+                        ImGui::DragFloat("##TrBlend", &tr.m_blend_sec, 0.02f, 0.0f, 3.0f, "Blend %.2fs");
+                        if (tr.m_condition == vg::VG_MotionCondition::OnBalanceLost || tr.m_condition == vg::VG_MotionCondition::OnImpact) {
+                            ImGui::DragFloat("##TrThresh", &tr.m_threshold, 0.05f, 0.05f, 10.0f, "Thresh %.2f");
+                        }
+                        if (tr.m_condition == vg::VG_MotionCondition::Manual && ImGui::SmallButton("Trigger Now")) {
+                            motion_graph.triggerManual(tr.m_to_id);
+                        }
+                        if (ImGui::SmallButton("Remove Transition")) {
+                            motion_graph.removeTransition(ti);
+                            mg_selected_tr_idx = -1;
+                            ImGui::PopID();
+                            break;
+                        }
+                        ImGui::Separator();
+                        ImGui::PopID();
+                    }
+                }
+            } else {
+                ImGui::TextDisabled("Selecciona un nodo en el lienzo.");
+            }
+            ImGui::PopItemWidth();
+            ImGui::EndChild();
+        }
+        ImGui::End();
 
         rlImGuiEnd();
         if (trigger_single_shot) {
