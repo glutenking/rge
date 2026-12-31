@@ -4,6 +4,7 @@
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_entity.hpp"
 #include "vg/vg_flexbody.hpp"
+#include "vg/vg_glb_exporter.hpp"
 #include "vg/vg_gltf_loader.hpp"
 #include "vg/vg_job_system.hpp"
 #include "vg/vg_obj_loader.hpp"
@@ -2078,6 +2079,490 @@ void testLoadersAndIoEdgeCases() {
     check(ok, "loaders_and_io_edge_cases", "(OBJ, cyclic armature, non-uniform skinning, scene.json, clip, or cam track failed)");
 }
 
+void testBiomechClipRecordApplyAndJtonV2Roundtrip() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset) || asset.m_armature.empty()) {
+        check(false, "biomech_clip_record_apply_and_jton_v2_roundtrip", "(missing assets/anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_Scene sc;
+    vg::VG_ParticleSystem pts;
+    vg::VG_RigidBodySystem rb;
+    vg::VG_BiomechSystem bio;
+    vg::VG_BiomechRigBinding bind;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, rb, bio, bind, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    ctrl.init(rb, bind);
+    ctrl.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+    ctrl.m_walk_speed_mps = 1.25f;
+
+    std::vector<vg::VG_Mat4> global_pose, skin_mats;
+    std::vector<vg::VG_Vec3> skinned_pos, skinned_nrm, flesh_out;
+    bind.syncGlobalPoseFromRigids(rb, global_pose);
+    asset.m_armature.computeSkinMatrices(global_pose, skin_mats);
+    vg::vg_skinMeshCpu(asset.m_mesh, skin_mats, skinned_pos, skinned_nrm);
+
+    vg::VG_FleshLayer flesh;
+    flesh.initFromMesh(asset.m_mesh, asset.m_armature, skinned_pos);
+
+    vg::VG_AnimationClip clip;
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    const vg::VG_Real h = dt / 8.0f;
+    bool ok = true;
+    constexpr int kFrames = 20;
+
+    for (int f = 0; f < kFrames; ++f) {
+        if (f == 10 && !bio.m_ligaments.empty() && !bio.m_tendons.empty()) {
+            bio.m_ligaments[0].m_torn = 1;
+            bio.m_tendons[0].m_ruptured = 1;
+        }
+        for (int s = 0; s < 8; ++s) {
+            ctrl.step(rb, bio, bind, 0.0f, nullptr, h);
+            vg::vg_stepRigidBodiesWithConstraints(rb, {0.0f, -9.81f, 0.0f}, 0.0f, h, 1,
+                [&](vg::VG_RigidBodySystem& r, vg::VG_Real sub_h) {
+                    ctrl.solvePoseMotorsXPBD(r, bind, sub_h);
+                    bio.solve(r, sub_h);
+                });
+        }
+        bind.syncGlobalPoseFromRigids(rb, global_pose);
+        asset.m_armature.computeSkinMatrices(global_pose, skin_mats);
+        vg::vg_skinMeshCpu(asset.m_mesh, skin_mats, skinned_pos, skinned_nrm);
+        flesh.step(skinned_pos, skinned_nrm, dt, 0.0f, nullptr, bio.averageMuscleActivation(), flesh_out);
+
+        clip.recordFrame(
+            static_cast<vg::VG_Real>(f) * dt,
+            static_cast<uint64_t>(f),
+            sc, pts, rb,
+            &asset.m_armature, &bind, &bio, &ctrl, &flesh, &skinned_pos, true
+        );
+    }
+
+    const vg::VG_Size bone_count = asset.m_armature.boneCount();
+    if (!clip.hasBiomechFrames() || clip.biomechFrameCount() != kFrames ||
+        clip.m_biomech_meta.m_bone_names.size() != bone_count ||
+        clip.m_biomech_meta.m_muscle_names.size() != bio.m_muscles.size()) {
+        std::printf("  [diag] jton_v2 meta mismatch\n");
+        ok = false;
+    }
+
+    // Verificar reconstrucción FK global del último frame contra syncGlobalPoseFromRigids
+    {
+        const vg::VG_BiomechFrame& last_bf = clip.m_frames.back().m_biomech;
+        std::vector<vg::VG_Mat4> local_rec(bone_count, vg::VG_Mat4(1.0f));
+        std::vector<vg::VG_Mat4> global_rec;
+        for (vg::VG_Size b = 0; b < bone_count; ++b) {
+            const vg::VG_BonePoseKey& bk = last_bf.m_bones[b];
+            local_rec[b] =
+                glm::translate(vg::VG_Mat4(1.0f), bk.m_local_translation) *
+                glm::mat4_cast(bk.m_local_rotation) *
+                glm::scale(vg::VG_Mat4(1.0f), bk.m_local_scale);
+        }
+        asset.m_armature.computeGlobalTransforms(local_rec, global_rec);
+        float max_fk_err = 0.0f;
+        for (vg::VG_Size b = 0; b < bone_count; ++b) {
+            for (int col = 0; col < 4; ++col) {
+                for (int row = 0; row < 4; ++row) {
+                    max_fk_err = std::max(max_fk_err, std::abs(global_rec[b][col][row] - global_pose[b][col][row]));
+                }
+            }
+        }
+        if (max_fk_err > 1e-4f) {
+            std::printf("  [diag] jton_v2 FK reconstruction err=%.6f\n", max_fk_err);
+            ok = false;
+        }
+    }
+
+    // Roundtrip .jton v2
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const std::string jton_path = (tmp_dir / "vg_test_biomech_v2.jton").string();
+    const bool exported = clip.exportJson(jton_path, true, true);
+    vg::VG_AnimationClip loaded;
+    const bool imported = exported && loaded.importJson(jton_path);
+    std::filesystem::remove(jton_path);
+
+    if (!imported || !loaded.hasBiomechFrames() || loaded.frameCount() != kFrames ||
+        loaded.m_biomech_meta.m_bone_names.size() != bone_count ||
+        loaded.m_biomech_meta.m_muscle_names.size() != bio.m_muscles.size() ||
+        loaded.m_biomech_meta.m_tendon_names.size() != bio.m_tendons.size() ||
+        loaded.m_biomech_meta.m_ligament_count != bio.m_ligaments.size()) {
+        std::printf("  [diag] jton_v2 import meta mismatch (exp=%d imp=%d)\n", exported ? 1 : 0, imported ? 1 : 0);
+        ok = false;
+    }
+
+    if (imported) {
+        const vg::VG_BiomechFrame& orig_last = clip.m_frames.back().m_biomech;
+        const vg::VG_BiomechFrame& load_last = loaded.m_frames.back().m_biomech;
+        if (load_last.m_bones.size() != bone_count ||
+            load_last.m_flesh_deltas.size() != orig_last.m_flesh_deltas.size() ||
+            load_last.m_ragdoll_behavior != orig_last.m_ragdoll_behavior ||
+            std::abs(load_last.m_balance_health - orig_last.m_balance_health) > 1e-4f ||
+            (!load_last.m_ligament_torn.empty() && load_last.m_ligament_torn[0] != 1) ||
+            (!load_last.m_tendon_ruptured.empty() && load_last.m_tendon_ruptured[0] != 1)) {
+            std::printf("  [diag] jton_v2 state mismatch\n");
+            ok = false;
+        }
+        float max_err = 0.0f;
+        for (vg::VG_Size b = 0; b < std::min(orig_last.m_bones.size(), load_last.m_bones.size()); ++b) {
+            max_err = std::max(max_err, glm::length(orig_last.m_bones[b].m_local_translation - load_last.m_bones[b].m_local_translation));
+            max_err = std::max(max_err, glm::length(orig_last.m_bones[b].m_body_position - load_last.m_bones[b].m_body_position));
+            const float qdot = std::abs(glm::dot(orig_last.m_bones[b].m_local_rotation, load_last.m_bones[b].m_local_rotation));
+            max_err = std::max(max_err, 1.0f - qdot);
+        }
+        for (vg::VG_Size v = 0; v < std::min(orig_last.m_flesh_deltas.size(), load_last.m_flesh_deltas.size()); ++v) {
+            max_err = std::max(max_err, glm::length(orig_last.m_flesh_deltas[v] - load_last.m_flesh_deltas[v]));
+        }
+        if (max_err > 1e-4f) {
+            std::printf("  [diag] jton_v2 roundtrip max_err=%.6f\n", max_err);
+            ok = false;
+        }
+
+        // Aplicar último frame sobre un rig limpio
+        vg::VG_RigidBodySystem rb2;
+        vg::VG_BiomechSystem bio2;
+        vg::VG_BiomechRigBinding bind2;
+        vg::vg_buildBiomechRigFromArmature(asset.m_armature, rb2, bio2, bind2, {0.0f, 0.02f, 0.0f}, 1);
+        vg::VG_ActiveRagdollController ctrl2;
+        ctrl2.init(rb2, bind2);
+        std::vector<vg::VG_Vec3> out_deltas;
+        loaded.applyFrame(kFrames - 1, sc, pts, rb2, &bind2, &bio2, &ctrl2, &out_deltas);
+        for (vg::VG_Size b = 0; b < bone_count; ++b) {
+            const vg::VG_Index idx_a = bind.m_bone_to_rigid[b];
+            const vg::VG_Index idx_b = bind2.m_bone_to_rigid[b];
+            if (glm::length(rb.m_positions[idx_a] - rb2.m_positions[idx_b]) > 1e-4f) {
+                ok = false;
+            }
+        }
+        if (!bio2.m_ligaments.empty() && bio2.m_ligaments[0].m_torn != 1) ok = false;
+        if (!bio2.m_tendons.empty() && bio2.m_tendons[0].m_ruptured != 1) ok = false;
+        if (out_deltas.size() != orig_last.m_flesh_deltas.size()) ok = false;
+    }
+
+    // Retrocompatibilidad .jton v1 (sin bloque biomech)
+    const std::string v1_path = (tmp_dir / "vg_test_v1.jton").string();
+    {
+        std::ofstream f(v1_path);
+        f << "{\n  \"fps\": 60, \"frame_count\": 1, \"entities\": [{\"id\": 1, \"name\": \"Box\"}],\n"
+             "  \"frames\": [{\"time\": 0.0, \"step\": 0, \"keys\": [{\"id\": 1, \"pos\": [1,2,3], \"rot\": [0,0,0,1]}]}]\n}\n";
+    }
+    vg::VG_AnimationClip v1_clip;
+    const bool v1_ok = v1_clip.importJson(v1_path);
+    std::filesystem::remove(v1_path);
+    if (!v1_ok || v1_clip.frameCount() != 1 || v1_clip.hasBiomechFrames()) {
+        std::printf("  [diag] jton v1 back-compat failed\n");
+        ok = false;
+    }
+
+    // CSV biomecánico (cabecera + 20 * 17 filas)
+    const std::string csv_path = (tmp_dir / "vg_test_biomech.csv").string();
+    const bool csv_ok = clip.exportBiomechCsv(csv_path);
+    size_t lines = 0;
+    if (csv_ok) {
+        std::ifstream cf(csv_path);
+        std::string line;
+        while (std::getline(cf, line)) {
+            if (!line.empty()) ++lines;
+        }
+    }
+    std::filesystem::remove(csv_path);
+    if (!csv_ok || lines != 1u + static_cast<size_t>(kFrames) * bone_count) {
+        std::printf("  [diag] biomech CSV lines=%zu expected=%zu\n", lines, 1u + static_cast<size_t>(kFrames) * bone_count);
+        ok = false;
+    }
+
+    check(ok, "biomech_clip_record_apply_and_jton_v2_roundtrip", "(FK, jton v2 roundtrip, apply, v1 compat, or CSV failed)");
+}
+
+void testBiomechGlbExportAndRoundtrip() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset) || asset.m_armature.empty()) {
+        check(false, "biomech_glb_export_and_roundtrip", "(missing assets/anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_Scene sc;
+    vg::VG_ParticleSystem pts;
+    vg::VG_RigidBodySystem rb;
+    vg::VG_BiomechSystem bio;
+    vg::VG_BiomechRigBinding bind;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, rb, bio, bind, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    ctrl.init(rb, bind);
+    ctrl.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+    ctrl.m_walk_speed_mps = 1.25f;
+
+    vg::VG_AnimationClip clip;
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    const vg::VG_Real h = dt / 8.0f;
+    constexpr int kFrames = 20;
+    for (int f = 0; f < kFrames; ++f) {
+        for (int s = 0; s < 8; ++s) {
+            ctrl.step(rb, bio, bind, 0.0f, nullptr, h);
+            vg::vg_stepRigidBodiesWithConstraints(rb, {0.0f, -9.81f, 0.0f}, 0.0f, h, 1,
+                [&](vg::VG_RigidBodySystem& r, vg::VG_Real sub_h) {
+                    ctrl.solvePoseMotorsXPBD(r, bind, sub_h);
+                    bio.solve(r, sub_h);
+                });
+        }
+        clip.recordFrame(static_cast<vg::VG_Real>(f) * dt, static_cast<uint64_t>(f), sc, pts, rb, &asset.m_armature, &bind, &bio, &ctrl);
+    }
+
+    std::vector<vg::VG_Mat4> live_global, live_skin;
+    std::vector<vg::VG_Vec3> live_pos, live_nrm;
+    bind.syncGlobalPoseFromRigids(rb, live_global);
+    asset.m_armature.computeSkinMatrices(live_global, live_skin);
+    vg::vg_skinMeshCpu(asset.m_mesh, live_skin, live_pos, live_nrm);
+
+    const std::string tmp_glb = (std::filesystem::temp_directory_path() / "vg_test_biomech_export.glb").string();
+    const bool exported = vg::vg_exportBiomechGlb(tmp_glb, asset, clip);
+    bool ok = exported;
+
+    // Validar cabecera binaria GLB y alineación de chunks
+    if (exported) {
+        std::ifstream in(tmp_glb, std::ios::binary | std::ios::ate);
+        const auto file_size = static_cast<size_t>(in.tellg());
+        in.seekg(0);
+        std::vector<uint8_t> bytes(file_size);
+        in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(file_size));
+        in.close();
+
+        auto readU32 = [&](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(bytes[off]) |
+                   (static_cast<uint32_t>(bytes[off + 1]) << 8) |
+                   (static_cast<uint32_t>(bytes[off + 2]) << 16) |
+                   (static_cast<uint32_t>(bytes[off + 3]) << 24);
+        };
+        if (file_size < 28u) {
+            ok = false;
+        } else {
+            const uint32_t magic = readU32(0);
+            const uint32_t ver = readU32(4);
+            const uint32_t total = readU32(8);
+            const uint32_t json_len = readU32(12);
+            const uint32_t json_type = readU32(16);
+            const size_t bin_hdr = 20u + json_len;
+            if (magic != 0x46546C67u || ver != 2u || total != file_size ||
+                json_type != 0x4E4F534Au || (json_len & 3u) != 0u || bin_hdr + 8u > file_size) {
+                std::printf("  [diag] GLB header invalid\n");
+                ok = false;
+            } else {
+                const uint32_t bin_len = readU32(bin_hdr);
+                const uint32_t bin_type = readU32(bin_hdr + 4u);
+                if (bin_type != 0x004E4942u || (bin_len & 3u) != 0u || bin_hdr + 8u + bin_len != file_size) {
+                    std::printf("  [diag] GLB BIN chunk invalid\n");
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    // Recargar con vg_loadGlbAsset y verificar geometría, materiales, skin y animación
+    vg::VG_GlbAsset reloaded;
+    const bool reloaded_ok = ok && vg::vg_loadGlbAsset(tmp_glb, reloaded);
+    std::filesystem::remove(tmp_glb);
+
+    const vg::VG_Size bone_count = asset.m_armature.boneCount();
+    if (!reloaded_ok ||
+        reloaded.m_mesh.m_positions.size() != asset.m_mesh.m_positions.size() ||
+        reloaded.m_mesh.m_indices.size() != asset.m_mesh.m_indices.size() ||
+        reloaded.m_mesh.m_submeshes.size() != asset.m_mesh.m_submeshes.size() ||
+        reloaded.m_materials.size() != asset.m_materials.size() ||
+        reloaded.m_images.size() != asset.m_images.size() ||
+        reloaded.m_armature.boneCount() != bone_count ||
+        reloaded.m_animations.size() != 1u ||
+        reloaded.m_animations[0].m_channels.size() != bone_count * 2u) {
+        std::printf("  [diag] GLB reload mismatch ok=%d pos=%zu/%zu idx=%zu/%zu sub=%zu/%zu mat=%zu/%zu img=%zu/%zu bones=%zu/%zu anims=%zu ch=%zu/%zu\n",
+            reloaded_ok ? 1 : 0,
+            reloaded.m_mesh.m_positions.size(), asset.m_mesh.m_positions.size(),
+            reloaded.m_mesh.m_indices.size(), asset.m_mesh.m_indices.size(),
+            reloaded.m_mesh.m_submeshes.size(), asset.m_mesh.m_submeshes.size(),
+            reloaded.m_materials.size(), asset.m_materials.size(),
+            reloaded.m_images.size(), asset.m_images.size(),
+            reloaded.m_armature.boneCount(), bone_count,
+            reloaded.m_animations.size(),
+            reloaded.m_animations.empty() ? 0 : reloaded.m_animations[0].m_channels.size(),
+            bone_count * 2u);
+        ok = false;
+    }
+
+    if (reloaded_ok && ok) {
+        for (vg::VG_Size b = 0; b < bone_count; ++b) {
+            if (reloaded.m_armature.m_bones[b].m_name != asset.m_armature.m_bones[b].m_name ||
+                reloaded.m_armature.m_bones[b].m_parent_bone != asset.m_armature.m_bones[b].m_parent_bone) {
+                ok = false;
+            }
+        }
+
+        const vg::VG_GlbAnimation& anim = reloaded.m_animations[0];
+        const vg::VG_Size check_frames[3] = {0u, kFrames / 2u, kFrames - 1u};
+        std::vector<vg::VG_Mat4> last_local(bone_count, vg::VG_Mat4(1.0f));
+        for (vg::VG_Size b = 0; b < bone_count; ++b) {
+            last_local[b] = reloaded.m_armature.m_bones[b].m_rest_local_matrix;
+        }
+        std::vector<vg::VG_Vec3> lt_last(bone_count, vg::VG_Vec3(0.0f));
+        std::vector<vg::VG_Quat> lr_last(bone_count, vg::VG_Quat(1.0f, 0.0f, 0.0f, 0.0f));
+
+        for (const vg::VG_GlbAnimChannel& ch : anim.m_channels) {
+            if (ch.m_bone_index < 0 || static_cast<vg::VG_Size>(ch.m_bone_index) >= bone_count ||
+                ch.m_times_sec.size() != kFrames || ch.m_times_sec[0] != 0.0f) {
+                ok = false;
+                continue;
+            }
+            for (vg::VG_Size k = 1; k < ch.m_times_sec.size(); ++k) {
+                if (!(ch.m_times_sec[k] > ch.m_times_sec[k - 1])) ok = false;
+            }
+            const vg::VG_Size bi = static_cast<vg::VG_Size>(ch.m_bone_index);
+            if (ch.m_path == vg::VG_GlbAnimPath::Translation) {
+                for (vg::VG_Size cf : check_frames) {
+                    if (glm::length(ch.m_vec3_values[cf] - clip.m_frames[cf].m_biomech.m_bones[bi].m_local_translation) > 1e-4f) {
+                        ok = false;
+                    }
+                }
+                lt_last[bi] = ch.m_vec3_values.back();
+            } else if (ch.m_path == vg::VG_GlbAnimPath::Rotation) {
+                for (vg::VG_Size k = 1; k < ch.m_quat_values.size(); ++k) {
+                    if (glm::dot(ch.m_quat_values[k], ch.m_quat_values[k - 1]) < -1e-5f) {
+                        std::printf("  [diag] GLB quat hemisphere flip at bone=%zu frame=%zu\n", bi, k);
+                        ok = false;
+                    }
+                }
+                for (vg::VG_Size cf : check_frames) {
+                    const float qdot = std::abs(glm::dot(ch.m_quat_values[cf], clip.m_frames[cf].m_biomech.m_bones[bi].m_local_rotation));
+                    if (1.0f - qdot > 1e-4f) ok = false;
+                }
+                lr_last[bi] = ch.m_quat_values.back();
+            }
+        }
+
+        // Skinning del último frame reconstruido desde el GLB recargado vs malla live
+        for (vg::VG_Size b = 0; b < bone_count; ++b) {
+            last_local[b] = glm::translate(vg::VG_Mat4(1.0f), lt_last[b]) * glm::mat4_cast(lr_last[b]);
+        }
+        std::vector<vg::VG_Mat4> rec_global, rec_skin;
+        std::vector<vg::VG_Vec3> rec_pos, rec_nrm;
+        reloaded.m_armature.computeGlobalTransforms(last_local, rec_global);
+        reloaded.m_armature.computeSkinMatrices(rec_global, rec_skin);
+        vg::vg_skinMeshCpu(reloaded.m_mesh, rec_skin, rec_pos, rec_nrm);
+
+        float max_v_err = 0.0f;
+        for (vg::VG_Size v = 0; v < std::min(live_pos.size(), rec_pos.size()); ++v) {
+            max_v_err = std::max(max_v_err, glm::length(live_pos[v] - rec_pos[v]));
+        }
+        if (max_v_err > 1e-3f) {
+            std::printf("  [diag] GLB skin roundtrip max_v_err=%.6f\n", max_v_err);
+            ok = false;
+        }
+    }
+
+    check(ok, "biomech_glb_export_and_roundtrip", "(GLB header, reload, channels, quat continuity, or skinning mismatch)");
+}
+
+void testGlbExportEdgeCases() {
+    bool ok = true;
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+
+    // Construir asset mínimo con esqueleto de 2 huesos
+    vg::VG_GlbAsset asset;
+    asset.m_armature.m_name = "TestRig";
+    vg::VG_Bone b0{}, b1{};
+    b0.m_name = "Root"; b0.m_parent_bone = -1; b0.m_node_index = 1; b0.m_rest_local_matrix = vg::VG_Mat4(1.0f);
+    b1.m_name = "Child"; b1.m_parent_bone = 0; b1.m_node_index = 2; b1.m_rest_local_matrix = glm::translate(vg::VG_Mat4(1.0f), vg::VG_Vec3(0.0f, 1.0f, 0.0f));
+    asset.m_armature.m_bones = {b0, b1};
+    asset.m_armature.buildEvalOrder();
+
+    // 1. Clip vacío devuelve false sin crear archivo
+    const std::string empty_path = (tmp_dir / "vg_test_empty.glb").string();
+    std::filesystem::remove(empty_path);
+    vg::VG_AnimationClip empty_clip;
+    if (vg::vg_exportBiomechGlb(empty_path, asset, empty_clip) || std::filesystem::exists(empty_path)) {
+        ok = false;
+    }
+
+    // 2. Mismatch de boneCount devuelve false sin crear archivo
+    vg::VG_AnimationClip bad_clip;
+    bad_clip.m_biomech_meta.m_has_biomech = true;
+    vg::VG_AnimationFrame bf0{};
+    bf0.m_biomech.m_bones.resize(1);
+    bad_clip.m_frames.push_back(bf0);
+    if (vg::vg_exportBiomechGlb(empty_path, asset, bad_clip) || std::filesystem::exists(empty_path)) {
+        ok = false;
+    }
+
+    // 3. Skeleton-only (sin malla) exporta GLB válido sin crash
+    vg::VG_AnimationClip skel_clip;
+    skel_clip.m_biomech_meta.m_has_biomech = true;
+    vg::VG_AnimationFrame sf0{};
+    sf0.m_time_sec = 0.0f;
+    sf0.m_biomech.m_bones.resize(2);
+    skel_clip.m_frames.push_back(sf0);
+    const std::string skel_glb = (tmp_dir / "vg_test_skel_only.glb").string();
+    if (!vg::vg_exportBiomechGlb(skel_glb, asset, skel_clip)) {
+        ok = false;
+    } else {
+        {
+            std::ifstream in(skel_glb, std::ios::binary | std::ios::ate);
+            if (static_cast<size_t>(in.tellg()) < 28u) ok = false;
+        }
+        std::filesystem::remove(skel_glb);
+    }
+
+    // 4. Con malla + 1 único frame + timestamps duplicados + NaN/Inf sanitizados
+    asset.m_mesh.m_positions = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    asset.m_mesh.m_normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    asset.m_mesh.m_joint_indices = {vg::VG_UVec4(0), vg::VG_UVec4(1, 0, 0, 0), vg::VG_UVec4(1, 0, 0, 0)};
+    asset.m_mesh.m_joint_weights = {vg::VG_Vec4(1, 0, 0, 0), vg::VG_Vec4(1, 0, 0, 0), vg::VG_Vec4(1, 0, 0, 0)};
+    asset.m_mesh.m_indices = {0, 1, 2};
+    vg::VG_SubMesh sm{}; sm.m_index_offset = 0; sm.m_index_count = 3; sm.m_material_index = -1;
+    asset.m_mesh.m_submeshes = {sm};
+
+    const std::string one_glb = (tmp_dir / "vg_test_one_frame.glb").string();
+    vg::VG_GlbAsset reloaded_one;
+    if (!vg::vg_exportBiomechGlb(one_glb, asset, skel_clip) ||
+        !vg::vg_loadGlbAsset(one_glb, reloaded_one) ||
+        reloaded_one.m_animations.size() != 1u ||
+        reloaded_one.m_animations[0].m_channels.empty() ||
+        reloaded_one.m_animations[0].m_channels[0].m_times_sec.size() != 1u) {
+        ok = false;
+    }
+    std::filesystem::remove(one_glb);
+
+    // Duplicados + NaN/Inf
+    vg::VG_AnimationClip dup_clip;
+    dup_clip.m_biomech_meta.m_has_biomech = true;
+    vg::VG_AnimationFrame df0{}, df1{};
+    df0.m_time_sec = 1.0f;
+    df1.m_time_sec = 1.0f; // duplicado
+    df0.m_biomech.m_bones.resize(2);
+    df1.m_biomech.m_bones.resize(2);
+    df1.m_biomech.m_bones[0].m_local_translation.x = std::numeric_limits<vg::VG_Real>::quiet_NaN();
+    df1.m_biomech.m_bones[0].m_local_rotation.w = std::numeric_limits<vg::VG_Real>::infinity();
+    dup_clip.m_frames.push_back(df0);
+    dup_clip.m_frames.push_back(df1);
+
+    const std::string dup_glb = (tmp_dir / "vg_test_dup_nan.glb").string();
+    vg::VG_GlbAsset reloaded_dup;
+    if (!vg::vg_exportBiomechGlb(dup_glb, asset, dup_clip) ||
+        !vg::vg_loadGlbAsset(dup_glb, reloaded_dup) ||
+        reloaded_dup.m_animations.size() != 1u) {
+        ok = false;
+    } else {
+        for (const auto& ch : reloaded_dup.m_animations[0].m_channels) {
+            if (ch.m_times_sec.size() != 2u || !(ch.m_times_sec[1] > ch.m_times_sec[0])) ok = false;
+            for (const auto& v : ch.m_vec3_values) {
+                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) ok = false;
+            }
+            for (const auto& q : ch.m_quat_values) {
+                if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) ok = false;
+            }
+        }
+    }
+    std::filesystem::remove(dup_glb);
+
+    check(ok, "glb_export_edge_cases", "(empty, mismatch, skeleton-only, 1-frame, duplicate time, or NaN sanitization failed)");
+}
+
 } // namespace
 
 int main() {
@@ -2120,9 +2605,12 @@ int main() {
     testBiomechAndActiveRagdollEdgeCases();
     testVehicleAndFlexbodyEdgeCases();
     testLoadersAndIoEdgeCases();
+    testBiomechClipRecordApplyAndJtonV2Roundtrip();
+    testBiomechGlbExportAndRoundtrip();
+    testGlbExportEdgeCases();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (38/38)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (41/41)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

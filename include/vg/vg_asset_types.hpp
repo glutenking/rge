@@ -212,6 +212,27 @@ struct VG_Armature {
     }
 };
 
+enum class VG_GlbAnimPath : uint8_t {
+    Translation = 0,
+    Rotation    = 1,
+    Scale       = 2
+};
+
+struct VG_GlbAnimChannel {
+    VG_Index m_node_index = 0;
+    VG_SignedIndex m_bone_index = -1;
+    VG_GlbAnimPath m_path = VG_GlbAnimPath::Translation;
+    std::vector<VG_Real> m_times_sec;
+    std::vector<VG_Vec3> m_vec3_values;
+    std::vector<VG_Quat> m_quat_values;
+};
+
+struct VG_GlbAnimation {
+    std::string m_name;
+    VG_Real m_duration_sec = 0.0f;
+    std::vector<VG_GlbAnimChannel> m_channels;
+};
+
 struct VG_GlbAsset {
     std::string m_source_path;
     VG_SkinnedMesh m_mesh;
@@ -219,9 +240,11 @@ struct VG_GlbAsset {
     std::vector<VG_EmbeddedImage> m_images;
     std::vector<VG_GlbNode> m_nodes;
     VG_Armature m_armature;
+    std::vector<VG_GlbAnimation> m_animations;
 
     bool hasArmature() const { return !m_armature.empty(); }
     bool hasMaterials() const { return !m_materials.empty(); }
+    bool hasAnimations() const { return !m_animations.empty(); }
 
     void clear() {
         m_source_path.clear();
@@ -230,6 +253,7 @@ struct VG_GlbAsset {
         m_images.clear();
         m_nodes.clear();
         m_armature.clear();
+        m_animations.clear();
     }
 };
 

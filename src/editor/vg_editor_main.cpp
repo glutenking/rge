@@ -2,6 +2,7 @@
 #include "vg/vg_animation_clip.hpp"
 #include "vg/vg_biomechanics.hpp"
 #include "vg/vg_camera_track.hpp"
+#include "vg/vg_glb_exporter.hpp"
 #include "vg/vg_gltf_loader.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
@@ -429,8 +430,10 @@ int main(int argc, char** argv) {
     vg::VG_AnimationClip anim_clip;
     bool anim_recording = false;
     bool anim_playing_back = false;
+    bool anim_record_flesh = false;
     int32_t anim_cursor = 0;
     vg::VG_Real anim_time_sec = 0.0f;
+    std::vector<vg::VG_Vec3> playback_flesh_deltas;
     std::string export_status_msg;
     if (verify_flexbody) {
         buildFlexbodyCrashScene(scene, particles, solver, rigid_bodies);
@@ -870,6 +873,7 @@ int main(int argc, char** argv) {
         }
 
         if (is_playing && !anim_playing_back) {
+            playback_flesh_deltas.clear();
             vg::VG_VehicleInput v_input{};
             if (drive_mode && !io.WantTextInput) {
                 if (IsKeyDown(KEY_UP))    v_input.m_throttle += 1.0f;
@@ -934,7 +938,36 @@ int main(int argc, char** argv) {
                 timeline_sim_sec += fixed_dt_sec;
                 ++physics_steps;
                 if (anim_recording) {
-                    anim_clip.recordFrame(anim_time_sec, physics_steps, scene, particles, rigid_bodies);
+                    if (anim_record_flesh && biomech_binding.m_active && rig_preview.m_active &&
+                        rig_preview.m_asset.hasArmature() && biomech_flesh.m_enabled && !biomech_flesh.empty()) {
+                        biomech_binding.syncGlobalPoseFromRigids(rigid_bodies, rig_preview.m_global_pose);
+                        rig_preview.m_asset.m_armature.computeSkinMatrices(rig_preview.m_global_pose, rig_preview.m_skin_mats);
+                        vg::vg_skinMeshCpu(rig_preview.m_asset.m_mesh, rig_preview.m_skin_mats, rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
+                        biomech_flesh.step(
+                            rig_preview.m_skinned_pos,
+                            rig_preview.m_skinned_nrm,
+                            fixed_dt_sec,
+                            solver.m_ground_y_m,
+                            static_level_active ? &static_level_bvh : nullptr,
+                            biomech_system.averageMuscleActivation(),
+                            flesh_deformed_pos
+                        );
+                    }
+                    anim_clip.recordFrame(
+                        anim_time_sec,
+                        physics_steps,
+                        scene,
+                        particles,
+                        rigid_bodies,
+                        (biomech_binding.m_active && rig_preview.m_active && rig_preview.m_asset.hasArmature())
+                            ? &rig_preview.m_asset.m_armature : nullptr,
+                        biomech_binding.m_active ? &biomech_binding : nullptr,
+                        !biomech_system.empty() ? &biomech_system : nullptr,
+                        active_ragdoll.m_active ? &active_ragdoll : nullptr,
+                        (biomech_flesh.m_enabled && !biomech_flesh.empty()) ? &biomech_flesh : nullptr,
+                        !rig_preview.m_skinned_pos.empty() ? &rig_preview.m_skinned_pos : nullptr,
+                        anim_record_flesh
+                    );
                     anim_cursor = static_cast<int32_t>(anim_clip.frameCount()) - 1;
                     anim_time_sec += fixed_dt_sec;
                 }
@@ -956,7 +989,11 @@ int main(int argc, char** argv) {
             while (pb_accum >= fixed_dt_sec) {
                 pb_accum -= fixed_dt_sec;
                 anim_cursor = (anim_cursor + 1) % static_cast<int32_t>(anim_clip.frameCount());
-                anim_clip.applyFrame(static_cast<vg::VG_Size>(anim_cursor), scene, particles, rigid_bodies);
+                anim_clip.applyFrame(
+                    static_cast<vg::VG_Size>(anim_cursor),
+                    scene, particles, rigid_bodies,
+                    &biomech_binding, &biomech_system, &active_ragdoll, &playback_flesh_deltas
+                );
             }
         }
 
@@ -966,6 +1003,41 @@ int main(int argc, char** argv) {
             camera.target.y + cam_distance_m * std::sin(cam_pitch_rad),
             camera.target.z + cam_distance_m * std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
         };
+
+        // Evaluar secuencia PNG / cámara cinematográfica ANTES del skinning para evitar lag de 1 frame
+        if (seq_exporting) {
+            const float t_start = !cam_track.empty() ? cam_track.startTimeSec() : 0.0f;
+            const float t_eval = t_start +
+                static_cast<float>(seq_export_frame) / static_cast<float>(std::max(1, seq_export_fps));
+            cam_track_time_sec = t_eval;
+            if (!cam_track.empty()) {
+                vg::VG_CameraSample sample{};
+                if (cam_track.evaluate(t_eval, sample)) {
+                    applyCameraSample(sample);
+                }
+            }
+            if (anim_clip.frameCount() > 0) {
+                const vg::VG_Size fidx = anim_clip.findFrameForTime(t_eval);
+                anim_clip.applyFrame(
+                    fidx, scene, particles, rigid_bodies,
+                    &biomech_binding, &biomech_system, &active_ragdoll, &playback_flesh_deltas
+                );
+            }
+        } else if (cam_track_playing && !cam_track.empty()) {
+            cam_track_time_sec += frame_dt_sec;
+            if (cam_track_time_sec > cam_track.endTimeSec()) {
+                if (cam_track_loop && cam_track.durationSec() > 1e-4f) {
+                    cam_track_time_sec = cam_track.startTimeSec();
+                } else {
+                    cam_track_time_sec = cam_track.endTimeSec();
+                    cam_track_playing = false;
+                }
+            }
+            vg::VG_CameraSample sample{};
+            if (cam_track.evaluate(cam_track_time_sec, sample)) {
+                applyCameraSample(sample);
+            }
+        }
 
         // Renderizar escena 3D dentro del RenderTexture del Viewport
         scene.updateFlexbodies(particles);
@@ -986,6 +1058,12 @@ int main(int argc, char** argv) {
                     );
                     rig_preview.m_skinned_pos = flesh_deformed_pos;
                 } else {
+                    if (!playback_flesh_deltas.empty() &&
+                        playback_flesh_deltas.size() == rig_preview.m_skinned_pos.size()) {
+                        for (vg::VG_Size vi = 0; vi < rig_preview.m_skinned_pos.size(); ++vi) {
+                            rig_preview.m_skinned_pos[vi] += playback_flesh_deltas[vi];
+                        }
+                    }
                     biomech_flesh.m_positions = rig_preview.m_skinned_pos;
                     std::fill(biomech_flesh.m_velocities.begin(), biomech_flesh.m_velocities.end(), vg::VG_Vec3(0.0f));
                 }
@@ -994,38 +1072,6 @@ int main(int argc, char** argv) {
         }
         const vg::VG_Vec3 rig_render_offset = biomech_binding.m_active ? vg::VG_Vec3(0.0f) : rig_preview.m_offset;
         const bool skip_bone_boxes = biomech_binding.m_active && !show_biomech_hitboxes;
-
-        if (seq_exporting) {
-            const float t_eval = cam_track.startTimeSec() +
-                static_cast<float>(seq_export_frame) / static_cast<float>(std::max(1, seq_export_fps));
-            cam_track_time_sec = t_eval;
-            vg::VG_CameraSample sample{};
-            if (cam_track.evaluate(t_eval, sample)) {
-                applyCameraSample(sample);
-            }
-            if (anim_clip.frameCount() > 0) {
-                const vg::VG_Size fidx = std::min<vg::VG_Size>(
-                    anim_clip.frameCount() - 1,
-                    static_cast<vg::VG_Size>(std::max(0.0f, t_eval * 60.0f))
-                );
-                anim_clip.applyFrame(fidx, scene, particles, rigid_bodies);
-                scene.updateFlexbodies(particles);
-            }
-        } else if (cam_track_playing && !cam_track.empty()) {
-            cam_track_time_sec += frame_dt_sec;
-            if (cam_track_time_sec > cam_track.endTimeSec()) {
-                if (cam_track_loop && cam_track.durationSec() > 1e-4f) {
-                    cam_track_time_sec = cam_track.startTimeSec();
-                } else {
-                    cam_track_time_sec = cam_track.endTimeSec();
-                    cam_track_playing = false;
-                }
-            }
-            vg::VG_CameraSample sample{};
-            if (cam_track.evaluate(cam_track_time_sec, sample)) {
-                applyCameraSample(sample);
-            }
-        }
 
         const bool use_pbr = pbr_cfg.m_enabled && pbr_renderer.isInitialized();
         if (use_pbr && pbr_cfg.m_shadows_enabled) {
@@ -2309,8 +2355,14 @@ int main(int argc, char** argv) {
                 anim_recording = false;
                 anim_playing_back = false;
                 anim_clip.clear();
+                playback_flesh_deltas.clear();
                 anim_cursor = 0;
                 anim_time_sec = 0.0f;
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Flesh Deltas", &anim_record_flesh);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Graba los desplazamientos por vertice de VG_FleshLayer en cada frame (mayor uso de RAM y .jton).");
             }
             ImGui::SameLine();
                 if (ImGui::Button("Import .jton...")) {
@@ -2335,7 +2387,10 @@ int main(int argc, char** argv) {
                                     anim_playing_back = false;
                                     is_playing = false;
                                     anim_cursor = 0;
-                                    anim_clip.applyFrame(0, scene, particles, rigid_bodies);
+                                    anim_clip.applyFrame(
+                                        0, scene, particles, rigid_bodies,
+                                        &biomech_binding, &biomech_system, &active_ragdoll, &playback_flesh_deltas
+                                    );
                                     export_status_msg = "Importado: " + rel;
                                 } else {
                                     export_status_msg = "Error al leer: " + rel;
@@ -2350,9 +2405,17 @@ int main(int argc, char** argv) {
                     ImGui::EndPopup();
                 }
             ImGui::SameLine();
-            ImGui::Text("  |  Step: %llu  |  Frames: %zu",
-                static_cast<unsigned long long>(physics_steps),
-                anim_clip.frameCount());
+            if (anim_clip.hasBiomechFrames()) {
+                ImGui::Text("  |  Step: %llu  |  Frames: %zu  |  Biomech: %zu bones, %zu muscles",
+                    static_cast<unsigned long long>(physics_steps),
+                    anim_clip.frameCount(),
+                    anim_clip.m_biomech_meta.m_bone_names.size(),
+                    anim_clip.m_biomech_meta.m_muscle_names.size());
+            } else {
+                ImGui::Text("  |  Step: %llu  |  Frames: %zu",
+                    static_cast<unsigned long long>(physics_steps),
+                    anim_clip.frameCount());
+            }
 
             if (anim_clip.frameCount() > 0) {
                 const int32_t max_frame = static_cast<int32_t>(anim_clip.frameCount()) - 1;
@@ -2360,9 +2423,38 @@ int main(int argc, char** argv) {
                     anim_recording = false;
                     anim_playing_back = false;
                     is_playing = false;
-                    anim_clip.applyFrame(static_cast<vg::VG_Size>(anim_cursor), scene, particles, rigid_bodies);
+                    anim_clip.applyFrame(
+                        static_cast<vg::VG_Size>(anim_cursor),
+                        scene, particles, rigid_bodies,
+                        &biomech_binding, &biomech_system, &active_ragdoll, &playback_flesh_deltas
+                    );
                 }
 
+                const bool can_export_glb = rig_preview.m_active && rig_preview.m_asset.hasArmature() && anim_clip.hasBiomechFrames();
+                ImGui::BeginDisabled(!can_export_glb);
+                if (ImGui::Button("Export .glb (Animated)")) {
+                    namespace fs = std::filesystem;
+                    fs::create_directories("exports");
+                    char path_buf[128];
+                    for (int idx = 1; idx < 10000; ++idx) {
+                        std::snprintf(path_buf, sizeof(path_buf), "exports/clysm_biomech_%03d.glb", idx);
+                        if (!fs::exists(path_buf)) break;
+                    }
+                    if (vg::vg_exportBiomechGlb(path_buf, rig_preview.m_asset, anim_clip)) {
+                        const auto kb = fs::file_size(path_buf) / 1024u;
+                        export_status_msg = std::string("Exportado: ") + path_buf +
+                            " (" + std::to_string(kb) + " KB, " +
+                            std::to_string(rig_preview.m_asset.m_armature.boneCount()) + " bones, " +
+                            std::to_string(anim_clip.biomechFrameCount()) + " frames)";
+                    } else {
+                        export_status_msg = "Error al exportar .glb biomecanico";
+                    }
+                }
+                ImGui::EndDisabled();
+                if (!can_export_glb && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("Carga un personaje con Armature y graba al menos 1 frame biomecanico.");
+                }
+                ImGui::SameLine();
                 if (ImGui::Button("Export .jton (Clysm)")) {
                     namespace fs = std::filesystem;
                     fs::create_directories("exports");
@@ -2371,7 +2463,7 @@ int main(int argc, char** argv) {
                         std::snprintf(path_buf, sizeof(path_buf), "exports/clysm_anim_%03d.jton", idx);
                         if (!fs::exists(path_buf)) break;
                     }
-                    if (anim_clip.exportJson(path_buf, true)) {
+                    if (anim_clip.exportJson(path_buf, true, anim_record_flesh)) {
                         export_status_msg = std::string("Exportado: ") + path_buf;
                     }
                 }
@@ -2521,6 +2613,8 @@ int main(int argc, char** argv) {
                     }
                     ImGui::PopID();
                 }
+            }
+            if (!cam_track.empty() || anim_clip.frameCount() > 0) {
                 ImGui::SetNextItemWidth(70.0f);
                 ImGui::Combo("Seq FPS", &seq_export_fps_idx, "30\0" "60\0");
                 const int target_fps = (seq_export_fps_idx == 1) ? 60 : 30;
@@ -2538,7 +2632,8 @@ int main(int argc, char** argv) {
                         seq_export_dir = dir_buf;
                         seq_export_fps = target_fps;
                         seq_export_frame = 0;
-                        const float dur = std::max(cam_track.durationSec(), (anim_clip.frameCount() > 0) ? (static_cast<float>(anim_clip.frameCount()) / 60.0f) : 2.0f);
+                        float dur = std::max(cam_track.durationSec(), anim_clip.durationSec());
+                        if (dur <= 1e-4f) dur = 2.0f;
                         seq_export_total = std::max(1, static_cast<int>(std::ceil(dur * static_cast<float>(target_fps))));
                         seq_exporting = true;
                         cam_track_playing = false;
