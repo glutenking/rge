@@ -1,0 +1,22 @@
+{
+  "format": "vg_motion_graph",
+  "version": 1,
+  "entry_state_id": 1,
+  "states": [
+    {"id": 1, "name": "Walk 1 (Fwd)", "behavior": 2, "duration": 3, "loop": 0, "walk_speed": 1.2, "yaw_deg": 0, "strength": 1, "impulse": [0, 0, 0], "use_grav": 0, "grav": [0, -9.81, 0], "crouch": 0, "stride": 1, "cadence": 1, "torso_p": 0, "torso_r": 0, "head_y": 0, "arm_lp": 0, "arm_rp": 0, "arm_ls": 0, "arm_rs": 0, "elb_l": 0, "elb_r": 0, "ub_ov": 0, "pos": [40, 55, 0]},
+    {"id": 2, "name": "Walk 2 (L 90)", "behavior": 2, "duration": 3, "loop": 0, "walk_speed": 1.2, "yaw_deg": 90, "strength": 1, "impulse": [0, 0, 0], "use_grav": 0, "grav": [0, -9.81, 0], "crouch": 0, "stride": 1, "cadence": 1, "torso_p": 0, "torso_r": 0, "head_y": 0, "arm_lp": 0, "arm_rp": 0, "arm_ls": 0, "arm_rs": 0, "elb_l": 0, "elb_r": 0, "ub_ov": 0, "pos": [250, 55, 0]},
+    {"id": 3, "name": "Walk 3 (L 180)", "behavior": 2, "duration": 3, "loop": 0, "walk_speed": 1.2, "yaw_deg": 180, "strength": 1, "impulse": [0, 0, 0], "use_grav": 0, "grav": [0, -9.81, 0], "crouch": 0, "stride": 1, "cadence": 1, "torso_p": 0, "torso_r": 0, "head_y": 0, "arm_lp": 0, "arm_rp": 0, "arm_ls": 0, "arm_rs": 0, "elb_l": 0, "elb_r": 0, "ub_ov": 0, "pos": [460, 55, 0]},
+    {"id": 4, "name": "Walk 4 (L 270)", "behavior": 2, "duration": 3, "loop": 0, "walk_speed": 1.2, "yaw_deg": -90, "strength": 1, "impulse": [0, 0, 0], "use_grav": 0, "grav": [0, -9.81, 0], "crouch": 0, "stride": 1, "cadence": 1, "torso_p": 0, "torso_r": 0, "head_y": 0, "arm_lp": 0, "arm_rp": 0, "arm_ls": 0, "arm_rs": 0, "elb_l": 0, "elb_r": 0, "ub_ov": 0, "pos": [670, 55, 0]},
+    {"id": 5, "name": "Stop", "behavior": 1, "duration": 1, "loop": 0, "walk_speed": 0, "yaw_deg": -90, "strength": 1, "impulse": [0, 0, 0], "use_grav": 0, "grav": [0, -9.81, 0], "crouch": 0, "stride": 1, "cadence": 1, "torso_p": 0, "torso_r": 0, "head_y": 0, "arm_lp": 0, "arm_rp": 0, "arm_ls": 0, "arm_rs": 0, "elb_l": 0, "elb_r": 0, "ub_ov": 0, "pos": [140, 185, 0]},
+    {"id": 6, "name": "Crouch", "behavior": 1, "duration": 1, "loop": 0, "walk_speed": 0, "yaw_deg": -90, "strength": 1, "impulse": [0, 0, 0], "use_grav": 0, "grav": [0, -9.81, 0], "crouch": 0.2, "stride": 1, "cadence": 1, "torso_p": 0.22, "torso_r": 0, "head_y": 0, "arm_lp": 0, "arm_rp": 0, "arm_ls": 0, "arm_rs": 0, "elb_l": 0, "elb_r": 0, "ub_ov": 0, "pos": [360, 185, 0]},
+    {"id": 7, "name": "Crouch Walk", "behavior": 2, "duration": 3, "loop": 0, "walk_speed": 0.78, "yaw_deg": -90, "strength": 1, "impulse": [0, 0, 0], "use_grav": 0, "grav": [0, -9.81, 0], "crouch": 0.18, "stride": 0.78, "cadence": 0.9, "torso_p": 0.24, "torso_r": 0, "head_y": 0, "arm_lp": 0, "arm_rp": 0, "arm_ls": 0, "arm_rs": 0, "elb_l": 0, "elb_r": 0, "ub_ov": 0, "pos": [580, 185, 0]}
+  ],
+  "transitions": [
+    {"from": 1, "to": 2, "cond": 0, "blend": 0.45, "thresh": 0.45},
+    {"from": 2, "to": 3, "cond": 0, "blend": 0.45, "thresh": 0.45},
+    {"from": 3, "to": 4, "cond": 0, "blend": 0.45, "thresh": 0.45},
+    {"from": 4, "to": 5, "cond": 0, "blend": 0.35, "thresh": 0.45},
+    {"from": 5, "to": 6, "cond": 0, "blend": 0.4, "thresh": 0.45},
+    {"from": 6, "to": 7, "cond": 0, "blend": 0.3, "thresh": 0.45}
+  ]
+}

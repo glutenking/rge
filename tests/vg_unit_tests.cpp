@@ -2752,7 +2752,89 @@ void testMotionGraphTransitionsBlendAndJsonRoundtrip() {
 
 } // namespace
 
-int main() {
+int runExportSquarePatrolDemo() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset) || asset.m_armature.empty()) {
+        std::printf("[square-demo] Error: no se pudo cargar assets/anatomical_human.glb\n");
+        return 1;
+    }
+
+    vg::VG_Scene sc;
+    vg::VG_ParticleSystem pts;
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    ctrl.init(bodies, binding);
+
+    vg::VG_MotionGraph graph;
+    graph.buildSquarePatrolDemoGraph();
+    graph.m_enabled = true;
+    graph.resetRuntime();
+
+    std::filesystem::create_directories("assets");
+    std::filesystem::create_directories("exports");
+    vg::vg_saveMotionGraphJson("assets/square_patrol_demo.vggraph", graph);
+
+    vg::VG_AnimationClip clip;
+    vg::VG_CameraTrack cam_track;
+    vg::VG_Vec3 gravity{0.0f, -9.81f, 0.0f};
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    const vg::VG_Real h = dt / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    const vg::VG_Index rb_pelvis = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)];
+
+    vg::VG_Vec3 cam_target_smooth = bodies.m_positions[rb_pelvis] + vg::VG_Vec3(0.0f, 0.05f, 0.0f);
+    vg::VG_Vec3 cam_offset{2.2f, 1.45f, 2.6f};
+
+    for (int f = 0; f < 1200; ++f) {
+        const vg::VG_Real t_sec = static_cast<vg::VG_Real>(f) * dt;
+        graph.evaluate(dt, bodies, binding, ctrl, gravity);
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, h, gravity);
+            vg::vg_stepRigidBodiesWithConstraints(
+                bodies, gravity, 0.0f, h, 1,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real sub_h) {
+                    ctrl.solvePoseMotorsXPBD(rb, binding, sub_h);
+                    biomech.solve(rb, sub_h);
+                }
+            );
+        }
+        clip.recordFrame(t_sec, static_cast<uint64_t>(f), sc, pts, bodies, &asset.m_armature, &binding, &biomech, &ctrl);
+
+        const vg::VG_Vec3 p = bodies.m_positions[rb_pelvis] + vg::VG_Vec3(0.0f, 0.05f, 0.0f);
+        cam_target_smooth += (p - cam_target_smooth) * 0.14f;
+        if (f % 15 == 0 || graph.m_finished) {
+            vg::VG_CameraKeyframe kf{};
+            kf.m_time_sec = t_sec;
+            kf.m_target = cam_target_smooth;
+            kf.m_position = cam_target_smooth + cam_offset;
+            kf.m_fov_deg = 42.0f;
+            kf.m_roll_deg = 0.0f;
+            cam_track.addKeyframe(kf);
+        }
+        if (graph.m_finished) break;
+    }
+
+    vg::VG_GlbExportOptions opts{};
+    opts.m_clip_name = "SquarePatrolDemo";
+    const bool ok_jton = clip.exportJson("exports/square_patrol_demo.jton", true, false);
+    const bool ok_glb = vg::vg_exportBiomechGlb("exports/square_patrol_demo.glb", asset, clip, opts);
+    const bool ok_cam = vg::vg_saveCameraTrackJson("assets/square_patrol_camera.json", cam_track);
+
+    const vg::VG_Vec3 final_p = bodies.m_positions[rb_pelvis];
+    std::printf("[square-demo] frames=%zu dur=%.2fs final_pelvis=(%.2f, %.2f, %.2f) jton=%d glb=%d cam=%d\n",
+        clip.frameCount(), clip.durationSec(), final_p.x, final_p.y, final_p.z,
+        ok_jton ? 1 : 0, ok_glb ? 1 : 0, ok_cam ? 1 : 0);
+    return (ok_jton && ok_glb && ok_cam && clip.frameCount() > 900) ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
+        return runExportSquarePatrolDemo();
+    }
     std::printf("[motorvg] Ejecutando tests unitarios headless...\n");
     testRigidZeroDriftOnGround();
     testRigidOverlapNoExplosion();
