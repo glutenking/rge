@@ -7,6 +7,7 @@
 #include "vg/vg_glb_exporter.hpp"
 #include "vg/vg_gltf_loader.hpp"
 #include "vg/vg_job_system.hpp"
+#include "vg/vg_motion_graph.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -2652,6 +2653,103 @@ void testStanceFootNoSliding() {
     check(ok, "stance_foot_no_sliding", "(stance foot slipped too far or did not release on shove)");
 }
 
+void testMotionGraphTransitionsBlendAndJsonRoundtrip() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "motion_graph_transitions_blend_and_roundtrip", "(missing assets/anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_MotionGraph graph;
+    auto s_stand = vg::vg_makeMotionPreset(0, {40.0f, 60.0f});
+    s_stand.m_duration_sec = 0.4f;
+    auto s_walk = vg::vg_makeMotionPreset(1, {240.0f, 60.0f});
+    s_walk.m_duration_sec = 0.6f;
+    auto s_wave = vg::vg_makeMotionPreset(5, {440.0f, 60.0f});
+    s_wave.m_duration_sec = 0.5f;
+    auto s_shove = vg::vg_makeMotionPreset(7, {640.0f, 60.0f});
+    s_shove.m_duration_sec = 0.4f;
+
+    const vg::VG_Index id_stand = graph.addState(s_stand);
+    const vg::VG_Index id_walk  = graph.addState(s_walk);
+    const vg::VG_Index id_wave  = graph.addState(s_wave);
+    const vg::VG_Index id_shove = graph.addState(s_shove);
+    const vg::VG_Index id_walk_wave = graph.createDerivedBlendedState(id_walk, id_wave, 0.9f, "Walk+Wave");
+
+    bool ok = (id_walk_wave != 0);
+    if (const vg::VG_MotionState* ww = graph.findState(id_walk_wave)) {
+        if (ww->m_behavior != vg::VG_RagdollBehavior::WalkCycle ||
+            ww->m_pose_mods.m_upper_body_override < 0.85f ||
+            ww->m_pose_mods.m_arm_r_pitch_rad > -1.5f) {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+
+    graph.m_entry_state_id = id_stand;
+    graph.addTransition(id_stand, id_walk, vg::VG_MotionCondition::AfterDuration, 0.20f);
+    graph.addTransition(id_walk, id_walk_wave, vg::VG_MotionCondition::AfterDuration, 0.20f);
+    graph.addTransition(id_walk_wave, id_shove, vg::VG_MotionCondition::AfterDuration, 0.10f);
+
+    // Roundtrip JSON (.vggraph)
+    const std::string tmp_graph = (std::filesystem::temp_directory_path() / "vg_test_motion_graph.vggraph").string();
+    const bool saved = vg::vg_saveMotionGraphJson(tmp_graph, graph);
+    vg::VG_MotionGraph loaded;
+    const bool imported = saved && vg::vg_loadMotionGraphJson(tmp_graph, loaded);
+    std::filesystem::remove(tmp_graph);
+
+    if (!imported || loaded.m_states.size() != graph.m_states.size() ||
+        loaded.m_transitions.size() != graph.m_transitions.size() ||
+        loaded.m_entry_state_id != id_stand) {
+        ok = false;
+    }
+
+    // Ejecutar grafo cargado sobre el humano anatómico real hasta completar la secuencia
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    ctrl.init(bodies, binding);
+    loaded.m_enabled = true;
+    loaded.resetRuntime();
+
+    vg::VG_Vec3 gravity{0.0f, -9.81f, 0.0f};
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    const vg::VG_Real h = dt / 8.0f;
+    bool visited_walk = false, visited_blend = false, visited_shove = false;
+
+    for (int f = 0; f < 160; ++f) {
+        loaded.evaluate(dt, bodies, binding, ctrl, gravity);
+        if (loaded.m_current_state_id == id_walk) visited_walk = true;
+        if (loaded.m_current_state_id == id_walk_wave) visited_blend = true;
+        if (loaded.m_current_state_id == id_shove) visited_shove = true;
+        for (int s = 0; s < 8; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, h, gravity);
+            vg::vg_stepRigidBodiesWithConstraints(bodies, gravity, 0.0f, h, 1,
+                [&](vg::VG_RigidBodySystem& r, vg::VG_Real sub_h) {
+                    ctrl.solvePoseMotorsXPBD(r, binding, sub_h);
+                    biomech.solve(r, sub_h);
+                });
+        }
+        if (loaded.m_finished) break;
+    }
+
+    const vg::VG_Index rb_pelvis = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)];
+    if (!loaded.m_finished || !visited_walk || !visited_blend || !visited_shove ||
+        !std::isfinite(bodies.m_positions[rb_pelvis].z) || bodies.m_positions[rb_pelvis].z < 0.45f) {
+        std::printf("  [diag] mg: fin=%d vis=(%d,%d,%d) pz=%.2f\n",
+            loaded.m_finished ? 1 : 0, visited_walk ? 1 : 0, visited_blend ? 1 : 0, visited_shove ? 1 : 0,
+            bodies.m_positions[rb_pelvis].z);
+        ok = false;
+    }
+
+    check(ok, "motion_graph_transitions_blend_and_roundtrip", "(derived blend, transitions, JSON roundtrip, or physics execution failed)");
+}
+
 } // namespace
 
 int main() {
@@ -2698,9 +2796,10 @@ int main() {
     testBiomechGlbExportAndRoundtrip();
     testGlbExportEdgeCases();
     testStanceFootNoSliding();
+    testMotionGraphTransitionsBlendAndJsonRoundtrip();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (42/42)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (43/43)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
