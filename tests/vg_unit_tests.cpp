@@ -2829,6 +2829,49 @@ void testClysmBrisaImportColorsAndWalk() {
     check(ok, "clysm_brisa_import_colors_and_walk", "(brisa.glb COLOR_0, brisa.json springs, walk, or GLB export failed)");
 }
 
+void testSceneRemoveEntityReindexesCleanly() {
+    vg::VG_Scene sc;
+    vg::VG_ParticleSystem pts;
+    vg::VG_XpbdSolver solver;
+    vg::VG_RigidBodySystem rbs;
+
+    const vg::VG_Index id_r1 = sc.addRigidBox(rbs, "Box1", {-1.0f, 1.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, vg::vg_materialWood());
+    const vg::VG_Index id_r2 = sc.addRigidBox(rbs, "Box2", { 1.0f, 1.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, vg::vg_materialWood(), vg::VG_Quat(1,0,0,0), id_r1);
+    const vg::VG_Index id_s1 = sc.addSoftCube(pts, solver, "Soft1", {-2.0f, 1.5f, 0.0f}, 0.5f, vg::vg_materialRubber());
+    const vg::VG_Index id_s2 = sc.addSoftCube(pts, solver, "Soft2", { 2.0f, 1.5f, 0.0f}, 0.5f, vg::vg_materialRubber());
+
+    bool ok = (sc.m_entities.size() == 4u && rbs.size() == 2u && pts.size() == 16u);
+
+    // Borrar el padre rígido: Box2 debe re-emparentarse a raíz y reindexarse a rigid_index=0
+    if (!sc.removeEntity(id_r1, pts, solver, rbs)) ok = false;
+    if (sc.m_entities.size() != 3u || rbs.size() != 1u) ok = false;
+    if (const vg::VG_Entity* b2 = sc.findEntity(id_r2)) {
+        if (b2->m_parent_id != vg::VG_INVALID_ENTITY_ID || b2->m_rigid_index != 0) ok = false;
+    } else {
+        ok = false;
+    }
+
+    // Borrar el primer soft-cube: Soft2 debe reindexarse a particle_begin=0 y simular sin explosión
+    if (!sc.removeEntity(id_s1, pts, solver, rbs)) ok = false;
+    if (sc.m_entities.size() != 2u || pts.size() != 8u) ok = false;
+    if (const vg::VG_Entity* s2 = sc.findEntity(id_s2)) {
+        if (s2->m_particle_begin != 0u || s2->m_particle_count != 8u) ok = false;
+    } else {
+        ok = false;
+    }
+
+    for (int i = 0; i < 15; ++i) {
+        solver.step(pts, vg::VG_DEFAULT_FIXED_DT_SEC, 4);
+        vg::vg_stepRigidBodies(rbs, {0.0f, -9.81f, 0.0f}, 0.0f, vg::VG_DEFAULT_FIXED_DT_SEC, 4);
+    }
+    for (vg::VG_Size i = 0; i < pts.size(); ++i) {
+        if (!std::isfinite(pts.m_positions[i].y)) ok = false;
+    }
+    if (!std::isfinite(rbs.m_positions[0].y)) ok = false;
+
+    check(ok, "scene_remove_entity_reindexes_cleanly", "(rigid/soft deletion or SoA reindexing failed)");
+}
+
 } // namespace
 
 int runExportSquarePatrolDemo() {
@@ -2959,9 +3002,10 @@ int main(int argc, char** argv) {
     testStanceFootNoSliding();
     testMotionGraphTransitionsBlendAndJsonRoundtrip();
     testClysmBrisaImportColorsAndWalk();
+    testSceneRemoveEntityReindexesCleanly();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (44/44)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (45/45)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

@@ -270,7 +270,8 @@ void setupDefaultDockLayout(ImGuiID dockspace_id) {
 
 void drawHierarchyNode(
     vg::VG_Scene& scene,
-    vg::VG_Index entity_id
+    vg::VG_Index entity_id,
+    vg::VG_Index& out_delete_id
 ) {
     vg::VG_Entity* e = scene.findEntity(entity_id);
     if (e == nullptr) {
@@ -288,6 +289,7 @@ void drawHierarchyNode(
     ImGuiTreeNodeFlags flags =
         ImGuiTreeNodeFlags_OpenOnArrow |
         ImGuiTreeNodeFlags_SpanAvailWidth |
+        ImGuiTreeNodeFlags_AllowOverlap |
         ImGuiTreeNodeFlags_DefaultOpen;
     if (!has_children) {
         flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
@@ -300,6 +302,7 @@ void drawHierarchyNode(
     char label[160];
     std::snprintf(label, sizeof(label), "%s %s", tag, e->m_name.c_str());
 
+    ImGui::PushID(static_cast<int>(entity_id) + 30000);
     const bool open = ImGui::TreeNodeEx(
         reinterpret_cast<void*>(static_cast<uintptr_t>(entity_id)),
         flags,
@@ -309,11 +312,22 @@ void drawHierarchyNode(
     if (ImGui::IsItemClicked()) {
         scene.m_selected_id = entity_id;
     }
+    if (ImGui::BeginPopupContextItem("EntityCtx")) {
+        if (ImGui::MenuItem("Delete")) {
+            out_delete_id = entity_id;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine(std::max(10.0f, ImGui::GetContentRegionMax().x - 22.0f));
+    if (ImGui::SmallButton("x")) {
+        out_delete_id = entity_id;
+    }
+    ImGui::PopID();
 
     if (has_children && open) {
         for (const vg::VG_Entity& other : scene.m_entities) {
             if (other.m_parent_id == entity_id) {
-                drawHierarchyNode(scene, other.m_id);
+                drawHierarchyNode(scene, other.m_id, out_delete_id);
             }
         }
         ImGui::TreePop();
@@ -1139,7 +1153,7 @@ int main(int argc, char** argv) {
             }
             if (rig_preview.m_active) {
                 const vg::VG_AnatomyLayerSettings* filter = biomech_binding.m_active ? &anatomy_layers : nullptr;
-                if (rig_preview_gpu.m_has_anatomical_layers || !biomech_binding.m_active || anatomy_layers.m_skin_mode == 2) {
+                if (rig_preview_gpu.m_has_anatomical_layers || !biomech_binding.m_active || anatomy_layers.m_skin_mode != 0) {
                     pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, true, filter);
                 }
             }
@@ -1167,7 +1181,7 @@ int main(int argc, char** argv) {
             if (rig_preview.m_active) {
                 const vg::VG_AnatomyLayerSettings* filter = biomech_binding.m_active ? &anatomy_layers : nullptr;
                 const float mus_heat = biomech_binding.m_active ? biomech_system.averageMuscleActivation() : 0.0f;
-                if (rig_preview_gpu.m_has_anatomical_layers || !biomech_binding.m_active || anatomy_layers.m_skin_mode == 2) {
+                if (rig_preview_gpu.m_has_anatomical_layers || !biomech_binding.m_active || anatomy_layers.m_skin_mode != 0) {
                     pbr_renderer.drawAssetGpu(rig_preview_gpu, rig_preview.m_asset, rig_render_offset, false, filter, mus_heat);
                 }
                 if (biomech_binding.m_active && anatomy_layers.m_skin_mode == 1) {
@@ -1663,15 +1677,64 @@ int main(int argc, char** argv) {
             }
             ImGui::Separator();
 
+            vg::VG_Index pending_delete_id = vg::VG_INVALID_ENTITY_ID;
+            if (!io.WantTextInput && IsKeyPressed(KEY_DELETE) && scene.m_selected_id != vg::VG_INVALID_ENTITY_ID) {
+                pending_delete_id = scene.m_selected_id;
+            }
             for (const vg::VG_Entity& e : scene.m_entities) {
                 if (e.m_parent_id == vg::VG_INVALID_ENTITY_ID) {
-                    drawHierarchyNode(scene, e.m_id);
+                    drawHierarchyNode(scene, e.m_id, pending_delete_id);
+                }
+            }
+            if (pending_delete_id != vg::VG_INVALID_ENTITY_ID) {
+                resetGrab();
+                pinned_nodes.clear();
+                if (vehicle_drive.m_entity_id == pending_delete_id) {
+                    vehicle_drive = vg::VG_VehicleDriveState{};
+                    drive_mode = false;
+                }
+                vg::VG_SignedIndex rem_rb = -1;
+                if (scene.removeEntity(pending_delete_id, particles, solver, rigid_bodies, &rem_rb)) {
+                    if (rem_rb >= 0 && biomech_binding.m_active) {
+                        for (vg::VG_Index& b_rb : biomech_binding.m_bone_to_rigid) {
+                            if (static_cast<vg::VG_SignedIndex>(b_rb) > rem_rb) --b_rb;
+                        }
+                        for (auto& j : biomech_system.m_joints) {
+                            if (static_cast<vg::VG_SignedIndex>(j.m_body_a) > rem_rb) --j.m_body_a;
+                            if (static_cast<vg::VG_SignedIndex>(j.m_body_b) > rem_rb) --j.m_body_b;
+                        }
+                        for (auto& l : biomech_system.m_ligaments) {
+                            if (static_cast<vg::VG_SignedIndex>(l.m_body_a) > rem_rb) --l.m_body_a;
+                            if (static_cast<vg::VG_SignedIndex>(l.m_body_b) > rem_rb) --l.m_body_b;
+                        }
+                        for (auto& t : biomech_system.m_tendons) {
+                            if (static_cast<vg::VG_SignedIndex>(t.m_body_a) > rem_rb) --t.m_body_a;
+                            if (static_cast<vg::VG_SignedIndex>(t.m_body_b) > rem_rb) --t.m_body_b;
+                        }
+                        for (auto& m : biomech_system.m_muscles) {
+                            if (static_cast<vg::VG_SignedIndex>(m.m_body_a) > rem_rb) --m.m_body_a;
+                            if (static_cast<vg::VG_SignedIndex>(m.m_body_b) > rem_rb) --m.m_body_b;
+                        }
+                    }
+                    has_play_snapshot = false;
                 }
             }
             if (rig_preview.m_active) {
                 ImGui::Separator();
+                const std::string rig_disp_name = !rig_preview.m_asset.m_armature.m_name.empty()
+                    ? rig_preview.m_asset.m_armature.m_name
+                    : std::filesystem::path(rig_preview.m_asset.m_source_path).filename().string();
                 ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "[Rig] %s",
-                    rig_preview.m_asset.m_armature.m_name.empty() ? "Blender Character" : rig_preview.m_asset.m_armature.m_name.c_str());
+                    rig_disp_name.empty() ? "Character" : rig_disp_name.c_str());
+                ImGui::SameLine(std::max(10.0f, ImGui::GetContentRegionMax().x - 22.0f));
+                if (ImGui::SmallButton("x##DelRig")) {
+                    resetGrab();
+                    if (biomech_binding.m_active) {
+                        removeGroupedBoneRigids(biomech_binding.m_no_collide_group);
+                    }
+                    clearBiomechAndRigState();
+                    has_play_snapshot = false;
+                }
                 if (biomech_binding.m_active) {
                     ImGui::TextDisabled("  %zu bones | %zu muscles",
                         biomech_binding.m_bone_to_rigid.size(), biomech_system.m_muscles.size());
@@ -1680,6 +1743,10 @@ int main(int argc, char** argv) {
             if (static_level_active) {
                 ImGui::TextColored(ImVec4(0.55f, 0.95f, 0.65f, 1.0f), "[BVH] Static Level (%zu tris)",
                     static_level_bvh.triangleCount());
+                ImGui::SameLine(std::max(10.0f, ImGui::GetContentRegionMax().x - 22.0f));
+                if (ImGui::SmallButton("x##DelLevel")) {
+                    unloadStaticLevel();
+                }
             }
         }
         ImGui::End();
@@ -2369,6 +2436,15 @@ int main(int argc, char** argv) {
                                     rig_preview_gpu.updateDynamicVertices(rig_preview.m_skinned_pos, rig_preview.m_skinned_nrm);
                                     active_ragdoll.init(rigid_bodies, biomech_binding);
                                     active_ragdoll.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+                                    // Para personajes estándar / CLYSM (sin capas anatómicas internas), activar Solid PBR Skin
+                                    if (!rig_preview_gpu.m_has_anatomical_layers) {
+                                        anatomy_layers.m_skin_mode = 2;
+                                        anatomy_layers.m_show_bones = false;
+                                        anatomy_layers.m_show_muscles = false;
+                                        anatomy_layers.m_show_tendons = false;
+                                        anatomy_layers.m_show_ligaments = false;
+                                        anatomy_layers.m_show_physics_fibers = false;
+                                    }
                                     camera.position = {1.55f, 1.32f, 2.35f};
                                     camera.target = {0.0f, 0.88f, 0.0f};
                                     camera.up = {0.0f, 1.0f, 0.0f};
