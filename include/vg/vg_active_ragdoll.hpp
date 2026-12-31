@@ -504,9 +504,10 @@ public:
             const VG_Real err_y = desired_y - pelvis_pos.y;
             const VG_Real vy = bodies.m_linear_velocities[pelvis_rb].y;
 
+            const VG_Real crouch_lift_scale = (mod_crouch > 0.005f && err_y < -0.02f) ? 0.45f : 1.0f;
             const VG_Real ay_pelvis = std::clamp(
-                g_mag * 2.2f * anti_g_scale + (195.0f * err_y - 25.0f * vy) * eff_str,
-                -25.0f, 55.0f
+                g_mag * 2.2f * anti_g_scale * crouch_lift_scale + (195.0f * err_y - 25.0f * vy) * eff_str,
+                -35.0f, 55.0f
             );
             bodies.m_linear_velocities[pelvis_rb].y += ay_pelvis * safe_h;
 

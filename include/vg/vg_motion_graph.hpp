@@ -374,6 +374,55 @@ public:
         resetRuntime();
     }
 
+    // Demo de patrulla en cuadrado: 4x (caminar 3s + giro 90 deg izquierda), parar, agacharse y caminar agachado 3s.
+    void buildSquarePatrolDemoGraph() {
+        clear();
+        auto makeWalkLeg = [](const char* name, VG_Real yaw_deg, const VG_Vec2& pos) {
+            VG_MotionState st = vg_makeMotionPreset(1, pos);
+            st.m_name = name;
+            st.m_duration_sec = 3.0f;
+            st.m_walk_speed_mps = 1.20f;
+            st.m_facing_yaw_deg = yaw_deg;
+            return st;
+        };
+
+        const VG_Index s_w1 = addState(makeWalkLeg("Walk 1 (Fwd)",    0.0f,   {40.0f,  55.0f}));
+        const VG_Index s_w2 = addState(makeWalkLeg("Walk 2 (L 90)",   90.0f,  {250.0f, 55.0f}));
+        const VG_Index s_w3 = addState(makeWalkLeg("Walk 3 (L 180)",  180.0f, {460.0f, 55.0f}));
+        const VG_Index s_w4 = addState(makeWalkLeg("Walk 4 (L 270)", -90.0f,  {670.0f, 55.0f}));
+
+        VG_MotionState st_stop = vg_makeMotionPreset(0, {140.0f, 185.0f});
+        st_stop.m_name = "Stop";
+        st_stop.m_duration_sec = 1.0f;
+        st_stop.m_facing_yaw_deg = -90.0f;
+        const VG_Index s_stop = addState(std::move(st_stop));
+
+        VG_MotionState st_crouch = vg_makeMotionPreset(0, {360.0f, 185.0f});
+        st_crouch.m_name = "Crouch";
+        st_crouch.m_duration_sec = 1.0f;
+        st_crouch.m_facing_yaw_deg = -90.0f;
+        st_crouch.m_pose_mods.m_crouch_m = 0.20f;
+        st_crouch.m_pose_mods.m_torso_pitch_rad = 0.22f;
+        const VG_Index s_crouch = addState(std::move(st_crouch));
+
+        VG_MotionState st_sneak = vg_makeMotionPreset(3, {580.0f, 185.0f});
+        st_sneak.m_name = "Crouch Walk";
+        st_sneak.m_duration_sec = 3.0f;
+        st_sneak.m_walk_speed_mps = 0.78f;
+        st_sneak.m_facing_yaw_deg = -90.0f;
+        st_sneak.m_pose_mods.m_crouch_m = 0.18f;
+        const VG_Index s_sneak = addState(std::move(st_sneak));
+
+        m_entry_state_id = s_w1;
+        addTransition(s_w1,     s_w2,     VG_MotionCondition::AfterDuration, 0.45f);
+        addTransition(s_w2,     s_w3,     VG_MotionCondition::AfterDuration, 0.45f);
+        addTransition(s_w3,     s_w4,     VG_MotionCondition::AfterDuration, 0.45f);
+        addTransition(s_w4,     s_stop,   VG_MotionCondition::AfterDuration, 0.35f);
+        addTransition(s_stop,   s_crouch, VG_MotionCondition::AfterDuration, 0.40f);
+        addTransition(s_crouch, s_sneak,  VG_MotionCondition::AfterDuration, 0.30f);
+        resetRuntime();
+    }
+
     // Evalúa el grafo un paso dt_sec sin asignaciones dinámicas y aplica parámetros/blending a ctrl.
     void evaluate(
         VG_Real dt_sec,

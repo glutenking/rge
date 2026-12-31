@@ -1026,6 +1026,20 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Seguimiento suave del doll con la cámara (funciona tanto en [PLAY] como en Playback)
+        if (follow_camera && !drive_mode && !seq_exporting && !cam_track_playing &&
+            biomech_binding.m_active && active_ragdoll.m_pelvis_bone >= 0 &&
+            static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone) < biomech_binding.m_bone_to_rigid.size()) {
+            const vg::VG_Index prb = biomech_binding.m_bone_to_rigid[static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone)];
+            if (prb < rigid_bodies.size()) {
+                const vg::VG_Vec3 target_pos = rigid_bodies.m_positions[prb] + vg::VG_Vec3(0.0f, 0.05f, 0.0f);
+                const float blend = std::clamp(frame_dt_sec * 6.5f, 0.0f, 1.0f);
+                camera.target.x += (target_pos.x - camera.target.x) * blend;
+                camera.target.y += (target_pos.y - camera.target.y) * blend;
+                camera.target.z += (target_pos.z - camera.target.z) * blend;
+            }
+        }
+
         // Actualizar cámara orbital
         camera.position = {
             camera.target.x + cam_distance_m * std::cos(cam_pitch_rad) * std::sin(cam_yaw_rad),
@@ -3158,6 +3172,8 @@ int main(int argc, char** argv) {
         if (ImGui::Begin("Motion Graph")) {
             ImGui::Checkbox("Enable Graph", &motion_graph.m_enabled);
             ImGui::SameLine();
+            ImGui::Checkbox("Follow Doll", &follow_camera);
+            ImGui::SameLine();
             if (ImGui::Button("Play & Record Graph")) {
                 if (!biomech_binding.m_active) {
                     loadAnatomicalHumanShowcase();
@@ -3178,6 +3194,18 @@ int main(int argc, char** argv) {
                 mg_auto_stop_rec = true;
                 is_playing = true;
                 mg_status_msg = "Grabando secuencia del grafo...";
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Square Patrol Demo")) {
+                if (!biomech_binding.m_active) {
+                    loadAnatomicalHumanShowcase();
+                }
+                motion_graph.buildSquarePatrolDemoGraph();
+                motion_graph.m_enabled = true;
+                follow_camera = true;
+                mg_selected_state_id = motion_graph.m_entry_state_id;
+                mg_selected_tr_idx = -1;
+                mg_status_msg = "Demo Patrulla Cuadrada cargada (17s + Follow Doll). Pulsa 'Play & Record Graph'.";
             }
             ImGui::SameLine();
             ImGui::SetNextItemWidth(120.0f);
