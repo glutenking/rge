@@ -38,3 +38,4 @@ Todo símbolo propio del motor debe usar el prefijo **`VG`** (en mayúsculas o m
 4. **Mantener `vg_engine` / `core_physics` puro:** Prohibido incluir headers gráficos, de ventana o de sistema operativo dentro del núcleo físico (solo `GLM` está permitido como librería matemática).
 5. **Cambios atómicos:** Generar código mínimo, compilable y fácil de probar antes de añadir características extra.
 6. **Retroalimentación continua:** Si se descubre una decisión técnica, ajuste de build o aprendizaje relevante, documentarlo en `/docs/ai/WORKFLOW.md`.
+7. **Mantener `README.md` actualizado (Obligatorio):** Siempre que un cambio altere usos, controles, atajos, paneles, formatos de importación/exportación o comportamientos visibles para el usuario, actualizar también `README.md` en la misma rama.
