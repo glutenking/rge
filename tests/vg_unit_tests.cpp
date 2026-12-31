@@ -6,6 +6,7 @@
 #include "vg/vg_flexbody.hpp"
 #include "vg/vg_glb_exporter.hpp"
 #include "vg/vg_gltf_loader.hpp"
+#include "vg/vg_input.hpp"
 #include "vg/vg_job_system.hpp"
 #include "vg/vg_motion_graph.hpp"
 #include "vg/vg_obj_loader.hpp"
@@ -3085,6 +3086,105 @@ int runExportSquarePatrolDemo() {
     return (ok_jton && ok_glb && ok_cam && clip.frameCount() > 900) ? 0 : 1;
 }
 
+void testInputActionMapAndSerialization() {
+    vg::VG_InputMap input;
+    input.setContext(vg::VG_InputContext::OnFoot);
+
+    // 1. Defaults y transiciones pressed -> held -> released
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::W, true);
+    input.setKeyState(vg::VG_KeyCode::Right, true);
+    input.setKeyState(vg::VG_KeyCode::Space, true);
+    input.update();
+
+    const bool pressed_ok =
+        input.isDown(vg::VG_InputAction::MoveForward) &&
+        input.wasPressed(vg::VG_InputAction::MoveForward) &&
+        input.isDown(vg::VG_InputAction::MoveRight) &&
+        input.isDown(vg::VG_InputAction::PlayPause) &&
+        input.isDown(vg::VG_InputAction::Jump) &&
+        !input.isDown(vg::VG_InputAction::Throttle) && // Aislado por contexto Vehicle
+        !input.isDown(vg::VG_InputAction::ObjMoveForward); // Aislado por contexto Object
+
+    const vg::VG_Vec2 move_onfoot = input.getMoveAxis2D();
+    const bool axis_onfoot_ok = (std::fabs(move_onfoot.x - 1.0f) < 1e-5f) && (std::fabs(move_onfoot.y - 1.0f) < 1e-5f);
+
+    // Segundo frame manteniendo W y soltando Right
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::W, true);
+    input.update();
+    const bool held_release_ok =
+        input.isDown(vg::VG_InputAction::MoveForward) &&
+        !input.wasPressed(vg::VG_InputAction::MoveForward) &&
+        !input.isDown(vg::VG_InputAction::MoveRight) &&
+        input.wasReleased(vg::VG_InputAction::MoveRight);
+
+    // 2. Cambio de contexto a Vehicle y Object
+    input.setContext(vg::VG_InputContext::Vehicle);
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::A, true);
+    input.setKeyState(vg::VG_KeyCode::S, true);
+    input.update();
+    const vg::VG_Vec2 move_veh = input.getMoveAxis2D();
+    const bool vehicle_ok =
+        input.isDown(vg::VG_InputAction::SteerLeft) &&
+        input.isDown(vg::VG_InputAction::BrakeReverse) &&
+        !input.isDown(vg::VG_InputAction::MoveLeft) &&
+        (std::fabs(move_veh.x + 1.0f) < 1e-5f) &&
+        (std::fabs(move_veh.y + 1.0f) < 1e-5f);
+
+    input.setContext(vg::VG_InputContext::Object);
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::Q, true);
+    input.update();
+    const bool object_ok =
+        input.isDown(vg::VG_InputAction::ObjMoveUp) &&
+        (std::fabs(input.getAxis(vg::VG_InputAction::ObjMoveDown, vg::VG_InputAction::ObjMoveUp) - 1.0f) < 1e-5f);
+
+    // 3. Round-trip JSON + fallback ante archivo ausente o corrupto
+    const std::filesystem::path tmp_path = std::filesystem::temp_directory_path() / "vg_test_input_bindings.json";
+    const std::filesystem::path missing_path = std::filesystem::temp_directory_path() / "vg_test_missing_input_bindings.json";
+    const std::filesystem::path corrupt_path = std::filesystem::temp_directory_path() / "vg_test_corrupt_input_bindings.json";
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    std::filesystem::remove(missing_path, ec);
+    std::filesystem::remove(corrupt_path, ec);
+
+    input.setBinding(vg::VG_InputAction::Jump, vg::VG_KeyCode::E, vg::VG_KeyCode::Num1);
+    input.setBinding(vg::VG_InputAction::Horn, vg::VG_KeyCode::K, vg::VG_KeyCode::None);
+    const bool saved = input.saveToJson(tmp_path);
+
+    vg::VG_InputMap loaded;
+    const bool loaded_ok = loaded.loadFromJson(tmp_path);
+    const vg::VG_ActionBinding jump_b = loaded.getBinding(vg::VG_InputAction::Jump);
+    const vg::VG_ActionBinding horn_b = loaded.getBinding(vg::VG_InputAction::Horn);
+    const bool roundtrip_ok = saved && loaded_ok &&
+        jump_b.m_primary == vg::VG_KeyCode::E &&
+        jump_b.m_secondary == vg::VG_KeyCode::Num1 &&
+        horn_b.m_primary == vg::VG_KeyCode::K &&
+        horn_b.m_secondary == vg::VG_KeyCode::None;
+
+    const bool missing_fallback = !loaded.loadFromJson(missing_path) &&
+        loaded.getBinding(vg::VG_InputAction::Jump).m_primary == vg::VG_KeyCode::Space;
+
+    {
+        std::ofstream bad(corrupt_path, std::ios::binary | std::ios::trunc);
+        bad << "{ invalid json!!!";
+    }
+    const bool corrupt_fallback = !loaded.loadFromJson(corrupt_path) &&
+        loaded.getBinding(vg::VG_InputAction::Throttle).m_primary == vg::VG_KeyCode::W;
+
+    std::filesystem::remove(tmp_path, ec);
+    std::filesystem::remove(corrupt_path, ec);
+
+    check(
+        pressed_ok && axis_onfoot_ok && held_release_ok && vehicle_ok && object_ok &&
+        roundtrip_ok && missing_fallback && corrupt_fallback,
+        "input_action_map_and_serialization",
+        "(context isolation, axis resolution, or JSON roundtrip/fallback failed)"
+    );
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -3137,9 +3237,10 @@ int main(int argc, char** argv) {
     testSceneRemoveEntityReindexesCleanly();
     testBasicAnimPresetsAndPoseCapture();
     testMotionGraphRemoveAllAndRecover();
+    testInputActionMapAndSerialization();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (47/47)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (48/48)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

@@ -4,6 +4,7 @@
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_glb_exporter.hpp"
 #include "vg/vg_gltf_loader.hpp"
+#include "vg/vg_input.hpp"
 #include "vg/vg_motion_graph.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
@@ -16,6 +17,7 @@
 
 #include "debug_renderer/vg_capture_recorder.hpp"
 #include "debug_renderer/vg_debug_renderer.hpp"
+#include "editor/vg_raylib_input.hpp"
 #include "renderer/vg_pbr_renderer.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -443,6 +445,13 @@ int main(int argc, char** argv) {
     vg::VG_RigidBodySystem rigid_bodies;
     rigid_bodies.reserve(64);
     vg::VG_CaptureRecorder capture_recorder;
+    vg::VG_InputMap input_map;
+    const std::filesystem::path input_config_path = "config/input_bindings.json";
+    input_map.loadFromJson(input_config_path);
+    bool open_controls_modal = false;
+    int rebinding_action = -1;
+    bool rebinding_secondary = false;
+    std::string controls_status_msg;
     vg::VG_AnimationClip anim_clip;
     bool anim_recording = false;
     bool anim_playing_back = false;
@@ -979,6 +988,32 @@ int main(int argc, char** argv) {
 
     while (!WindowShouldClose()) {
         const vg::VG_Real frame_dt_sec = std::min(GetFrameTime(), 0.25f);
+        vg::vg_pollRaylibInput(input_map);
+
+        if (rebinding_action >= 0) {
+            const vg::VG_KeyCode captured = vg::vg_capturePressedRaylibKey();
+            if (captured != vg::VG_KeyCode::None) {
+                const auto target_action = static_cast<vg::VG_InputAction>(rebinding_action);
+                if (captured == vg::VG_KeyCode::Escape) {
+                    controls_status_msg = "Rebind canceled.";
+                } else if (captured == vg::VG_KeyCode::Backspace) {
+                    if (rebinding_secondary) {
+                        input_map.setSecondaryKey(target_action, vg::VG_KeyCode::None);
+                    } else {
+                        input_map.setPrimaryKey(target_action, vg::VG_KeyCode::None);
+                    }
+                    controls_status_msg = std::string("Cleared binding for ") + vg::vg_inputActionLabel(target_action) + ".";
+                } else {
+                    if (rebinding_secondary) {
+                        input_map.setSecondaryKey(target_action, captured);
+                    } else {
+                        input_map.setPrimaryKey(target_action, captured);
+                    }
+                    controls_status_msg = std::string("Bound ") + vg::vg_inputActionLabel(target_action) + " -> " + vg::vg_keyCodeName(captured) + ".";
+                }
+                rebinding_action = -1;
+            }
+        }
 
         if (IsKeyPressed(KEY_F9)) {
             const bool long_rec = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
@@ -1583,6 +1618,10 @@ int main(int argc, char** argv) {
             if (ImGui::Button("Anatomical Human")) {
                 loadAnatomicalHumanShowcase();
             }
+            if (ImGui::Button("Controls / Keybindings")) {
+                open_controls_modal = true;
+                controls_status_msg.clear();
+            }
             ImGui::Separator();
             if (ImGui::Button(is_playing ? "Pause" : "Play")) {
                 if (!is_playing && !has_play_snapshot) {
@@ -1678,6 +1717,102 @@ int main(int argc, char** argv) {
                 ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "  |  Speed: %.0f km/h [Arrows + B]", vehicle_drive.m_last_speed_kmh);
             }
             ImGui::EndMainMenuBar();
+        }
+
+        if (open_controls_modal) {
+            ImGui::OpenPopup("Controls / Keybindings");
+            open_controls_modal = false;
+        }
+        if (ImGui::BeginPopupModal("Controls / Keybindings", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (rebinding_action >= 0) {
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
+                    "Press any key for '%s' (%s)...  [Esc: Cancel | Backspace: Clear]",
+                    vg::vg_inputActionLabel(static_cast<vg::VG_InputAction>(rebinding_action)),
+                    rebinding_secondary ? "Secondary" : "Primary"
+                );
+            } else {
+                ImGui::TextDisabled("Click a binding button and press a key. File: %s", input_config_path.string().c_str());
+            }
+            if (!controls_status_msg.empty()) {
+                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.65f, 1.0f), "%s", controls_status_msg.c_str());
+            }
+            ImGui::Separator();
+
+            if (ImGui::BeginTabBar("InputContextTabs")) {
+                for (vg::VG_Size c = 0; c < vg::VG_INPUT_CONTEXT_COUNT; ++c) {
+                    const auto ctx = static_cast<vg::VG_InputContext>(c);
+                    if (ImGui::BeginTabItem(vg::vg_inputContextName(ctx))) {
+                        if (ImGui::BeginTable("BindingsTable", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+                            ImGui::TableSetupColumn("Action");
+                            ImGui::TableSetupColumn("Primary");
+                            ImGui::TableSetupColumn("Secondary");
+                            ImGui::TableHeadersRow();
+                            for (vg::VG_Size a = 0; a < vg::VG_INPUT_ACTION_COUNT; ++a) {
+                                const auto action = static_cast<vg::VG_InputAction>(a);
+                                if (vg::vg_inputActionContext(action) != ctx) {
+                                    continue;
+                                }
+                                const vg::VG_ActionBinding binding = input_map.getBinding(action);
+                                ImGui::TableNextRow();
+                                ImGui::TableNextColumn();
+                                ImGui::TextUnformatted(vg::vg_inputActionLabel(action));
+
+                                ImGui::TableNextColumn();
+                                const bool waiting_p = (rebinding_action == static_cast<int>(a) && !rebinding_secondary);
+                                std::string btn_p = waiting_p ? "[Press Key...]" : std::string(vg::vg_keyCodeName(binding.m_primary));
+                                btn_p += "##p_" + std::to_string(a);
+                                if (ImGui::Button(btn_p.c_str(), ImVec2(130.0f, 0.0f))) {
+                                    rebinding_action = static_cast<int>(a);
+                                    rebinding_secondary = false;
+                                }
+
+                                ImGui::TableNextColumn();
+                                const bool waiting_s = (rebinding_action == static_cast<int>(a) && rebinding_secondary);
+                                std::string btn_s = waiting_s ? "[Press Key...]" : std::string(vg::vg_keyCodeName(binding.m_secondary));
+                                btn_s += "##s_" + std::to_string(a);
+                                if (ImGui::Button(btn_s.c_str(), ImVec2(130.0f, 0.0f))) {
+                                    rebinding_action = static_cast<int>(a);
+                                    rebinding_secondary = true;
+                                }
+                            }
+                            ImGui::EndTable();
+                        }
+                        ImGui::EndTabItem();
+                    }
+                }
+                ImGui::EndTabBar();
+            }
+
+            ImGui::Separator();
+            if (ImGui::Button("Save")) {
+                if (input_map.saveToJson(input_config_path)) {
+                    controls_status_msg = "Saved to config/input_bindings.json";
+                } else {
+                    controls_status_msg = "ERROR: Failed to save config/input_bindings.json";
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reload")) {
+                if (input_map.loadFromJson(input_config_path)) {
+                    controls_status_msg = "Loaded from config/input_bindings.json";
+                } else {
+                    controls_status_msg = "File missing/invalid; restored defaults.";
+                }
+                rebinding_action = -1;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Defaults")) {
+                input_map.resetToDefaults();
+                rebinding_action = -1;
+                controls_status_msg = "Restored default bindings.";
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Close")) {
+                rebinding_action = -1;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
         }
 
         const ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
