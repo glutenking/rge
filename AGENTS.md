@@ -1,6 +1,6 @@
 # AGENTS.md — Instrucciones para Asistentes de IA (motorvg)
 
-> **Regla de oro para agentes (Antigravity):** Este archivo es el punto de entrada obligatorio. Antes de generar o modificar código, consulta **únicamente** el documento necesario en `/docs/ai/` para ahorrar contexto y tokens.
+> **Regla de oro para agentes (Antigravity):** Este archivo es el punto de entrada obligatorio. Antes de generar o modificar código, consulta **únicamente** el documento necesario en `/docs/ai/` y respeta las exclusiones de la Sección 4 para ahorrar contexto y tokens.
 
 ## 1. Mapa de Documentación (`/docs/ai/`)
 - **`/docs/ai/CONTEXT.md`** — Visión del motor, stack tecnológico (C++20, XPBD, DOD/SoA) y reglas estrictas de arquitectura. *(Leer siempre al iniciar una tarea nueva).*
@@ -39,4 +39,14 @@ Todo símbolo propio del motor debe usar el prefijo **`VG`** (en mayúsculas o m
 5. **Cambios atómicos:** Generar código mínimo, compilable y fácil de probar antes de añadir características extra.
 6. **Retroalimentación continua:** Si se descubre una decisión técnica, ajuste de build o aprendizaje relevante, documentarlo en `/docs/ai/WORKFLOW.md`.
 7. **Mantener `README.md` actualizado (Obligatorio):** Siempre que un cambio altere usos, controles, atajos, paneles, formatos de importación/exportación o comportamientos visibles para el usuario, actualizar también `README.md` en la misma rama.
-8. **Abre un chat nuevo en cuanto termines una rama/feature o cuando el uso de contexto supere el 60%:** Si una tarea es muy larga y llegas al 60% de contexto sin terminarla, antes de cerrar el chat: `Resúmeme en 5 líneas qué está hecho, qué falta y qué archivos se tocaron para pegarlo en un chat nuevo`
+8. **Abre un chat nuevo en cuanto termines una rama/feature o cuando el uso de contexto supere el 60%:** Si una tarea es muy larga y llegas al 60% de contexto sin terminarla, antes de cerrar el chat: `Resúmeme en 5 líneas qué está hecho, qué falta y qué archivos se tocaron para pegarlo en un chat nuevo`.
+
+## 4. Ahorro de Tokens y Exclusiones (Estrictas)
+1. **Exclusiones absolutas (PROHIBIDO leer, indexar o buscar dentro):**
+   - **Contexto empaquetado y config local:** `repomix-output.md`, `repomix.config.json`, `imgui.ini`, `.git/`.
+   - **Salidas y dependencias:** `build/`, `_deps/`, `captures/`, `exports/`.
+   - **Assets pesados y binarios (`assets/` o cualquier ruta):** `.glb`, `.gltf`, `.obj`, `.bin`, `.jton`, `.csv`, `.png`, `.jpg`, `.jpeg`, `.tga`, `.wav`, `.exe`, `.pdb`, `.lib`. *(Archivos de texto pequeños como `.json`, `.vgskel`, `.vggraph` o `.vgprefab` solo se leen si el prompt los cita explícitamente).*
+2. **Lectura bajo demanda (*Lazy Loading*):** Leer únicamente los archivos nombrados en el prompt y los headers estrictamente necesarios para compilar. Evitar búsquedas globales (`grep`/search) si la ruta ya se conoce.
+3. **Plan previo (>2 archivos):** Si una tarea modifica o crea más de 2 archivos, entregar primero un plan de máximo 5 viñetas (archivos y cambio exacto) y esperar `OK` antes de editar.
+4. **Tope de reintentos y logs filtrados:** Máximo 2 intentos autónomos de compilación o test. Si persiste el fallo, detenerse y mostrar solo las líneas `error:` relevantes (ignorar warnings de librerías externas como Raylib o ImGui en `_deps/`).
+5. **Respuestas compactas:** Explicaciones telegráficas en español sin saludos ni relleno; código, comentarios y commits en inglés. Nunca volcar archivos completos en el chat: mostrar solo el diff o las funciones tocadas.

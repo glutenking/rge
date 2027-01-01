@@ -3,5 +3,8 @@ build/
 captures/
 exports/
 
+imgui.ini
+
 ## Archivos ignorados por GIT
 repomix.config.json
+repomix-output.md
