@@ -13,7 +13,7 @@ Motor de videojuegos y estudio de simulación **physics-first** en **C++20** (XP
 | `vg_engine` | Librería estática | Núcleo físico y biomecánico puro en C++20 + GLM (XPBD, cuerpos rígidos, BVH, biomecánica, Active Ragdoll, Motion Graph, cargadores `.obj`/`.glb` y exportadores `.glb`/`.jton`/CSV). Sin dependencias gráficas. |
 | `vg_editor` | Ejecutable | **Clysm Physics Studio** (Raylib + Dear ImGui docking + ImGuizmo): editor visual 3D PBR, *Hierarchy*, *Inspector*, *Assets*, *Timeline*, *Motion Graph* y exportación de animaciones. |
 | `vg_sandbox` | Ejecutable | Banco de pruebas ligero de escenas físicas (`[1]`–`[6]`). |
-| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **48/48** tests). |
+| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **54/54** tests). |
 
 ---
 
@@ -206,9 +206,9 @@ motorvg/
 │   ├── physics/           # Solver XPBD
 │   ├── renderer/          # Renderizador PBR + Normal Maps + SSS + Shadow Mapping + COLOR_0
 │   ├── debug_renderer/    # Render de depuración Raylib y grabadora de capturas
-│   ├── editor/            # vg_editor (Clysm Physics Studio)
+│   ├── editor/            # vg_editor (Clysm Physics Studio + vg_panel_*.hpp)
 │   └── main.cpp           # vg_sandbox
-├── tests/                 # Suite de tests headless (48/48 ctest)
+├── tests/                 # Suite de tests headless (54/54 ctest)
 ├── exports/               # Salida de animaciones exportadas (.glb, .jton, .csv, secuencias PNG) [gitignored]
 └── captures/              # Capturas y sesiones de depuración [F9]/[F10] [gitignored]
 ```
