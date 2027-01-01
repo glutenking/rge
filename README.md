@@ -75,6 +75,7 @@ ctest --test-dir build -C Release --output-on-failure
 | **Grabar clip visual de depuración** | **`F9`** (4 s), **`Shift + F9`** (10 s) en `captures/session_NNN/` |
 | **Captura instantánea PNG** | **`F10`** o botón **`Captura [F10]`** |
 | **Remapear teclas (`VG_InputMap`)** | Botón **`Controls / Keybindings`** en la barra superior (guarda en `config/input_bindings.json`, contextos `Global` / `OnFoot` / `Vehicle` / `Object`) |
+| **Importar assets por Drag & Drop** | Arrastrar archivos **`.glb` / `.gltf` / `.obj`** sobre la ventana de `vg_editor` (o botón **`Import Asset...`** en *Assets*) → copia/convierte en **`assets/imported/`** con ajustes de escala/orientación y refresco automático |
 
 El editor arranca en modo **`[EDIT]`** para colocar objetos y ajustar poses. Al pulsar **`Play`** se guarda un *snapshot* automático; **`Stop/Restore`** devuelve la escena exactamente a como estaba antes de simular.
 
@@ -95,16 +96,21 @@ En el panel izquierdo (**Hierarchy**) puedes crear y gestionar los objetos de la
 
 ---
 
-### 4.3 Importar Modelos, Niveles y Personajes (Blender / CLYSM)
+### 4.3 Importar Modelos, Niveles y Personajes (Blender / Mixamo / CLYSM)
 
-Coloca tus archivos dentro de la carpeta **`assets/`** para que aparezcan en el panel **Assets** (abajo).
+Puedes **arrastrar y soltar (*Drag & Drop*)** archivos **`.glb`**, **`.gltf`** o **`.obj`** directamente sobre la ventana de `vg_editor` (o pulsar **`Import Asset...`** en el panel **Assets**):
+- **Destino automático:** se copian/empaquetan en **`assets/imported/`** y el panel **Assets** se refresca automáticamente mostrando los assets importados arriba (**`[NEW]`**).
+- **Ajustes de escala y orientación:** presets de escala (`1.0 m`, `0.01 cm -> m` para FBX/Mixamo, `0.1`, `10`, `100` o valor libre), conversión de ejes (`Y-Up` estándar glTF, `Z-Up -> Y-Up (-90° X)`, `Invertir Frente (+180° Y)`, rotación XYZ adicional), `Apoyar base en suelo (Y = 0)` y empaquetado automático de `.gltf` (con `.bin` y texturas externas) a `.glb` binario autocontenido, con previsualización en vivo de dimensiones finales en metros.
+- **Modo `Auto-Drop`:** activa la casilla **`Auto-Drop`** en el panel **Assets** para que futuros *Drag & Drop* se importen instantáneamente sin abrir el diálogo.
+
+También puedes colocar archivos directamente en **`assets/`** o **`assets/imported/`** y pulsar **`Refresh`**.
 
 | Tipo de archivo | Botones disponibles | Qué hace |
 | :--- | :--- | :--- |
-| **`.glb` con `Armature`** (Blender / CLYSM) | **`Spawn`** / **`Rig`** | Carga el personaje con materiales PBR o colores de vértice **`COLOR_0`**, construye el esqueleto biomecánico físico, activa **Active Ragdoll** y aplica automáticamente el perfil companion **`<nombre>.json`** si existe (ej. `brisa.json` con `springs` para pelo, falda y bufanda). |
-| **`.glb` / `.obj` sin esqueleto** | **`Spawn`** | Lo crea como *SoftBody* (mallas de ≤ 2 000 vértices). |
-| **`.glb` / `.obj`** | **`Flexbody`** | Genera un esqueleto Node-Beam deformable alrededor de la malla visual (coches, estructuras). |
-| **`.glb`** | **`Level`** | Lo carga como escenario estático acelerado con colisión **BVH**. |
+| **`.glb` / `.gltf` con `Armature`** (Blender / CLYSM) | **`Spawn`** / **`Rig`** | Carga el personaje con materiales PBR o colores de vértice **`COLOR_0`**, construye el esqueleto biomecánico físico, activa **Active Ragdoll** y aplica automáticamente el perfil companion **`<nombre>.json`** si existe (ej. `brisa.json` con `springs` para pelo, falda y bufanda). |
+| **`.glb` / `.gltf` / `.obj` sin esqueleto** | **`Spawn`** | Lo crea como *SoftBody* (mallas de ≤ 2 000 vértices). |
+| **`.glb` / `.gltf` / `.obj`** | **`Flexbody`** | Genera un esqueleto Node-Beam deformable alrededor de la malla visual (coches, estructuras). |
+| **`.glb` / `.gltf`** | **`Level`** | Lo carga como escenario estático acelerado con colisión **BVH**. |
 | **`.vgskel`** | **`Spawn`** | Carga un esqueleto deformable en formato JBeam ligero. |
 | **`.json`** *(escena)* | **`Load`** | Carga una escena guardada. Los `.json` con el mismo nombre que un `.glb` se marcan como **`[CLYSM] ... (auto con Rig)`** y se aplican solos al pulsar `Rig`/`Spawn`. |
 

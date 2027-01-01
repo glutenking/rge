@@ -1,5 +1,6 @@
 #include "vg/vg_active_ragdoll.hpp"
 #include "vg/vg_animation_clip.hpp"
+#include "vg/vg_asset_importer.hpp"
 #include "vg/vg_biomechanics.hpp"
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_entity.hpp"
@@ -3230,6 +3231,160 @@ void testVehicleInputFromMapAndContextIsolation() {
     );
 }
 
+void testAssetImporterGltfObjAndRigScaleOrientation() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp_root = fs::temp_directory_path(ec) / "vg_test_asset_importer_hito22";
+    fs::remove_all(tmp_root, ec);
+    fs::create_directories(tmp_root / "src", ec);
+    fs::create_directories(tmp_root / "imported", ec);
+
+    // 1. OBJ en centimetros Z-Up (z de 20 a 220 cm -> 2.0 m de alto tras Z-Up->Y-Up y escala 0.01 + snap Y=0)
+    const fs::path src_obj = tmp_root / "src" / "pillar zup.obj";
+    {
+        std::ofstream f(src_obj);
+        f << "# OBJ Z-Up en cm\n";
+        f << "v 0.0 0.0 20.0\n";
+        f << "v 100.0 0.0 20.0\n";
+        f << "v 0.0 50.0 220.0\n";
+        f << "vn 0.0 0.0 1.0\n";
+        f << "f 1//1 2//1 3//1\n";
+    }
+    vg::VG_AssetImportOptions obj_opts{};
+    obj_opts.m_dest_dir = (tmp_root / "imported").generic_string();
+    obj_opts.m_uniform_scale = 0.01f;
+    obj_opts.m_up_axis = vg::VG_AssetUpAxis::ZUpToYUp;
+    obj_opts.m_snap_to_ground = true;
+    vg::VG_AssetImportResult obj_res{};
+    const bool obj_imp_ok = vg::vg_importAssetFile(src_obj.generic_string(), obj_opts, obj_res);
+    const vg::VG_Vec3 obj_dim = obj_res.dimensions();
+    const bool obj_geom_ok =
+        obj_imp_ok &&
+        obj_res.m_vertex_count == 3u &&
+        obj_res.m_triangle_count == 1u &&
+        std::abs(obj_res.m_aabb_min.y) < 1e-4f &&
+        std::abs(obj_dim.y - 2.0f) < 1e-3f &&
+        std::abs(obj_dim.x - 1.0f) < 1e-3f;
+
+    // 2. glTF (.gltf JSON + buffer .bin externo) -> cargado con vg_loadGlbAsset e importado como .glb empaquetado
+    const fs::path src_bin = tmp_root / "src" / "tri_ext.bin";
+    const fs::path src_gltf = tmp_root / "src" / "tri_ext.gltf";
+    {
+        const float verts[9] = {
+            0.0f, 0.0f, 0.0f,
+            2.0f, 0.0f, 0.0f,
+            0.0f, 3.0f, 0.0f
+        };
+        const uint16_t idxs[3] = {0u, 1u, 2u};
+        std::ofstream bf(src_bin, std::ios::binary);
+        bf.write(reinterpret_cast<const char*>(verts), sizeof(verts));
+        bf.write(reinterpret_cast<const char*>(idxs), sizeof(idxs));
+        const char pad[2] = {0, 0};
+        bf.write(pad, 2);
+    }
+    {
+        std::ofstream gf(src_gltf);
+        gf << "{\n"
+           << "  \"asset\": {\"version\": \"2.0\"},\n"
+           << "  \"scene\": 0,\n"
+           << "  \"scenes\": [{\"nodes\": [0]}],\n"
+           << "  \"nodes\": [{\"name\": \"TriNode\", \"mesh\": 0}],\n"
+           << "  \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": 0}, \"indices\": 1, \"mode\": 4}]}],\n"
+           << "  \"buffers\": [{\"uri\": \"tri_ext.bin\", \"byteLength\": 44}],\n"
+           << "  \"bufferViews\": [\n"
+           << "    {\"buffer\": 0, \"byteOffset\": 0, \"byteLength\": 36},\n"
+           << "    {\"buffer\": 0, \"byteOffset\": 36, \"byteLength\": 6}\n"
+           << "  ],\n"
+           << "  \"accessors\": [\n"
+           << "    {\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\"},\n"
+           << "    {\"bufferView\": 1, \"componentType\": 5123, \"count\": 3, \"type\": \"SCALAR\"}\n"
+           << "  ]\n"
+           << "}\n";
+    }
+    vg::VG_ObjMesh gltf_direct_mesh;
+    const bool gltf_direct_ok = vg::vg_loadMesh(src_gltf.generic_string(), gltf_direct_mesh) &&
+                                gltf_direct_mesh.m_vertices.size() == 3u;
+
+    vg::VG_AssetImportOptions gltf_opts{};
+    gltf_opts.m_dest_dir = (tmp_root / "imported").generic_string();
+    gltf_opts.m_uniform_scale = 0.5f;
+    gltf_opts.m_pack_gltf_to_glb = true;
+    vg::VG_AssetImportResult gltf_res{};
+    const bool gltf_imp_ok = vg::vg_importAssetFile(src_gltf.generic_string(), gltf_opts, gltf_res);
+    vg::VG_GlbAsset packed_reloaded;
+    const bool gltf_pack_ok =
+        gltf_imp_ok &&
+        vg::vg_lowercaseAssetExt(gltf_res.m_imported_path) == ".glb" &&
+        vg::vg_loadGlbAsset(gltf_res.m_imported_path, packed_reloaded) &&
+        packed_reloaded.m_mesh.m_positions.size() == 3u &&
+        std::abs(gltf_res.dimensions().y - 1.5f) < 1e-4f;
+
+    // 3. Rigged GLB con escala (0.5x) + FlipForward180Y conserva skinning exacto y escala unitaria osea
+    bool rig_transform_ok = false;
+    vg::VG_GlbAsset orig_rig;
+    if (vg::vg_loadGlbAsset("assets/humanoid_rig.glb", orig_rig) && orig_rig.hasArmature()) {
+        std::vector<vg::VG_Mat4> orig_loc, orig_glob, orig_skin;
+        std::vector<vg::VG_Vec3> orig_sk_pos, orig_sk_nrm;
+        orig_rig.m_armature.fillRestLocalPose(orig_loc);
+        orig_rig.m_armature.computeGlobalTransforms(orig_loc, orig_glob);
+        orig_rig.m_armature.computeSkinMatrices(orig_glob, orig_skin);
+        vg::vg_skinMeshCpu(orig_rig.m_mesh, orig_skin, orig_sk_pos, orig_sk_nrm);
+
+        vg::VG_AssetImportOptions rig_opts{};
+        rig_opts.m_dest_dir = (tmp_root / "imported").generic_string();
+        rig_opts.m_uniform_scale = 0.5f;
+        rig_opts.m_up_axis = vg::VG_AssetUpAxis::FlipForward180Y;
+        vg::VG_AssetImportResult rig_res{};
+        if (vg::vg_importAssetFile("assets/humanoid_rig.glb", rig_opts, rig_res)) {
+            vg::VG_GlbAsset imp_rig;
+            if (vg::vg_loadGlbAsset(rig_res.m_imported_path, imp_rig) &&
+                imp_rig.m_armature.boneCount() == orig_rig.m_armature.boneCount() &&
+                imp_rig.m_mesh.m_positions.size() == orig_sk_pos.size()) {
+                std::vector<vg::VG_Mat4> imp_loc, imp_glob, imp_skin;
+                std::vector<vg::VG_Vec3> imp_sk_pos, imp_sk_nrm;
+                imp_rig.m_armature.fillRestLocalPose(imp_loc);
+                imp_rig.m_armature.computeGlobalTransforms(imp_loc, imp_glob);
+                imp_rig.m_armature.computeSkinMatrices(imp_glob, imp_skin);
+                vg::vg_skinMeshCpu(imp_rig.m_mesh, imp_skin, imp_sk_pos, imp_sk_nrm);
+
+                const glm::mat3 r3(rig_opts.computeRotationMatrix());
+                vg::VG_Real max_err = 0.0f;
+                for (vg::VG_Size i = 0; i < imp_sk_pos.size(); ++i) {
+                    const vg::VG_Vec3 expected = r3 * (orig_sk_pos[i] * 0.5f);
+                    max_err = std::max(max_err, glm::length(imp_sk_pos[i] - expected));
+                }
+                bool unit_bone_scales = true;
+                for (const vg::VG_Bone& b : imp_rig.m_armature.m_bones) {
+                    if (glm::length(b.m_rest_local_scale - vg::VG_Vec3(1.0f)) > 1e-3f) {
+                        unit_bone_scales = false;
+                        break;
+                    }
+                }
+                rig_transform_ok = (max_err < 1e-3f) && unit_bone_scales;
+            }
+        }
+    }
+
+    // 4. Deduplicacion sin sobrescritura y rechazo de extension no soportada
+    gltf_opts.m_overwrite_existing = false;
+    vg::VG_AssetImportResult dup_res{};
+    const bool dedup_ok =
+        vg::vg_importAssetFile(src_gltf.generic_string(), gltf_opts, dup_res) &&
+        dup_res.m_imported_path != gltf_res.m_imported_path &&
+        fs::exists(dup_res.m_imported_path, ec);
+
+    vg::VG_AssetImportResult bad_res{};
+    const bool reject_ok = !vg::vg_importAssetFile((tmp_root / "src" / "unsupported.fbx").generic_string(), gltf_opts, bad_res);
+
+    fs::remove_all(tmp_root, ec);
+
+    check(
+        obj_geom_ok && gltf_direct_ok && gltf_pack_ok && rig_transform_ok && dedup_ok && reject_ok,
+        "asset_importer_gltf_obj_and_rig_scale_orientation",
+        "(OBJ Z-up/cm import, external .gltf->.glb pack, rigged skinning similarity transform, or deduplication failed)"
+    );
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -3284,9 +3439,10 @@ int main(int argc, char** argv) {
     testMotionGraphRemoveAllAndRecover();
     testInputActionMapAndSerialization();
     testVehicleInputFromMapAndContextIsolation();
+    testAssetImporterGltfObjAndRigScaleOrientation();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (49/49)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (50/50)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

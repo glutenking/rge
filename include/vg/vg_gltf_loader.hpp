@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <unordered_map>
@@ -354,6 +355,188 @@ inline bool readGlbChunks(
     return !out_json.empty() && out_bin_ptr != nullptr && out_bin_len > 0;
 }
 
+inline bool decodeBase64(const std::string& b64, std::vector<uint8_t>& out_bytes) {
+    out_bytes.clear();
+    out_bytes.reserve((b64.size() * 3u) / 4u);
+    uint32_t accum = 0;
+    int bits = 0;
+    for (unsigned char ch : b64) {
+        if (std::isspace(ch)) continue;
+        if (ch == '=') break;
+        int val = -1;
+        if (ch >= 'A' && ch <= 'Z') val = static_cast<int>(ch - 'A');
+        else if (ch >= 'a' && ch <= 'z') val = static_cast<int>(ch - 'a') + 26;
+        else if (ch >= '0' && ch <= '9') val = static_cast<int>(ch - '0') + 52;
+        else if (ch == '+' || ch == '-') val = 62;
+        else if (ch == '/' || ch == '_') val = 63;
+        else return false;
+
+        accum = (accum << 6) | static_cast<uint32_t>(val);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out_bytes.push_back(static_cast<uint8_t>((accum >> bits) & 0xFFu));
+        }
+    }
+    return true;
+}
+
+inline std::string decodePercentUri(const std::string& uri) {
+    std::string out;
+    out.reserve(uri.size());
+    for (size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%' && i + 2 < uri.size() &&
+            std::isxdigit(static_cast<unsigned char>(uri[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(uri[i + 2]))) {
+            char hex[3] = {uri[i + 1], uri[i + 2], '\0'};
+            out.push_back(static_cast<char>(std::strtoul(hex, nullptr, 16)));
+            i += 2;
+        } else {
+            out.push_back(uri[i]);
+        }
+    }
+    return out;
+}
+
+inline std::string inferImageMimeFromUri(const std::string& uri) {
+    std::string ext = std::filesystem::path(uri).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".webp") return "image/webp";
+    return "image/png";
+}
+
+inline bool resolveUriBytes(
+    const std::string& uri,
+    const std::filesystem::path& base_dir,
+    std::vector<uint8_t>& out_bytes,
+    std::string* out_mime = nullptr
+) {
+    out_bytes.clear();
+    if (uri.empty()) return false;
+
+    if (uri.compare(0, 5, "data:") == 0) {
+        const size_t comma = uri.find(',');
+        if (comma == std::string::npos) return false;
+        const std::string header = uri.substr(5, comma - 5);
+        const size_t semi = header.find(';');
+        if (out_mime != nullptr && out_mime->empty()) {
+            *out_mime = (semi == std::string::npos) ? header : header.substr(0, semi);
+        }
+        if (header.find("base64") == std::string::npos) {
+            return false;
+        }
+        return decodeBase64(uri.substr(comma + 1), out_bytes);
+    }
+
+    const std::string decoded = decodePercentUri(uri);
+    const std::filesystem::path rel_p = std::filesystem::path(decoded).lexically_normal();
+    if (rel_p.empty() || rel_p.is_absolute()) {
+        return false;
+    }
+    const std::string rel_str = rel_p.generic_string();
+    if (rel_str == ".." || rel_str.compare(0, 3, "../") == 0) {
+        return false;
+    }
+
+    const std::filesystem::path full_p = base_dir.empty() ? rel_p : (base_dir / rel_p);
+    std::ifstream in(full_p, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return false;
+    const std::streamsize sz = in.tellg();
+    if (sz <= 0) return false;
+    in.seekg(0, std::ios::beg);
+    out_bytes.resize(static_cast<VG_Size>(sz));
+    if (!in.read(reinterpret_cast<char*>(out_bytes.data()), sz)) {
+        out_bytes.clear();
+        return false;
+    }
+    if (out_mime != nullptr && out_mime->empty()) {
+        *out_mime = inferImageMimeFromUri(decoded);
+    }
+    return true;
+}
+
+inline bool loadGlbOrGltfData(
+    const std::string& path,
+    std::vector<uint8_t>& out_storage,
+    std::string& out_json,
+    const uint8_t*& out_bin_ptr,
+    std::vector<VG_Size>& out_buf_offsets,
+    std::vector<VG_Size>& out_buf_lengths,
+    std::filesystem::path& out_base_dir
+) {
+    out_storage.clear();
+    out_json.clear();
+    out_bin_ptr = nullptr;
+    out_buf_offsets.clear();
+    out_buf_lengths.clear();
+    out_base_dir = std::filesystem::path(path).parent_path();
+
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return false;
+    const std::streamsize file_size = in.tellg();
+    if (file_size < 16) return false;
+    in.seekg(0, std::ios::beg);
+
+    std::vector<uint8_t> raw(static_cast<VG_Size>(file_size));
+    if (!in.read(reinterpret_cast<char*>(raw.data()), file_size)) return false;
+
+    // Camino rápido: binario .glb (magic "glTF" = 0x46546C67)
+    if (raw.size() >= 4u && readU32LE(raw.data()) == 0x46546C67u) {
+        const uint8_t* glb_bin = nullptr;
+        VG_Size glb_bin_len = 0;
+        if (!readGlbChunks(path, out_storage, out_json, glb_bin, glb_bin_len)) {
+            return false;
+        }
+        out_bin_ptr = glb_bin;
+        out_buf_offsets.push_back(0u);
+        out_buf_lengths.push_back(glb_bin_len);
+        return true;
+    }
+
+    // Camino JSON .gltf (con buffers externos .bin o data:...;base64,...)
+    size_t start_off = 0;
+    if (raw.size() >= 3u && raw[0] == 0xEFu && raw[1] == 0xBBu && raw[2] == 0xBFu) {
+        start_off = 3u; // UTF-8 BOM
+    }
+    out_json.assign(reinterpret_cast<const char*>(raw.data() + start_off), raw.size() - start_off);
+
+    std::string asset_sec;
+    if (!extractSectionTopLevel(out_json, "asset", '{', '}', asset_sec)) {
+        return false;
+    }
+
+    std::string bufs_sec;
+    if (extractSectionTopLevel(out_json, "buffers", '[', ']', bufs_sec)) {
+        for (const std::string& bobj : splitTopLevelObjects(bufs_sec)) {
+            const std::string uri = extractStringTopLevel(bobj, "uri", "");
+            const VG_Size decl_len = static_cast<VG_Size>(std::max<int64_t>(0, extractIntTopLevel(bobj, "byteLength", 0)));
+            std::vector<uint8_t> chunk;
+            if (!resolveUriBytes(uri, out_base_dir, chunk, nullptr)) {
+                return false;
+            }
+            if (decl_len > 0 && chunk.size() < decl_len) {
+                return false;
+            }
+            while ((out_storage.size() & 3u) != 0u) {
+                out_storage.push_back(0u);
+            }
+            const VG_Size off = out_storage.size();
+            out_storage.insert(out_storage.end(), chunk.begin(), chunk.end());
+            out_buf_offsets.push_back(off);
+            out_buf_lengths.push_back(chunk.size());
+        }
+    }
+
+    if (out_storage.empty()) {
+        return false;
+    }
+    out_bin_ptr = out_storage.data();
+    return true;
+}
+
 inline int32_t resolveTextureImage(
     const std::string& parent_obj,
     const char* tex_key,
@@ -380,8 +563,10 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
     std::vector<uint8_t> data;
     std::string json_text;
     const uint8_t* bin_ptr = nullptr;
-    VG_Size bin_len = 0;
-    if (!detail::glb_io::readGlbChunks(path, data, json_text, bin_ptr, bin_len)) {
+    std::vector<VG_Size> buf_offsets;
+    std::vector<VG_Size> buf_lengths;
+    std::filesystem::path asset_base_dir;
+    if (!detail::glb_io::loadGlbOrGltfData(path, data, json_text, bin_ptr, buf_offsets, buf_lengths, asset_base_dir)) {
         return false;
     }
 
@@ -404,12 +589,14 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
     auto validBv = [&](int32_t bv_idx, VG_Size acc_offset, VG_Size count, VG_Size elem_size, VG_Size& out_base, VG_Size& out_stride) -> bool {
         if (bv_idx < 0 || static_cast<VG_Size>(bv_idx) >= buffer_views.size()) return false;
         const auto& bv = buffer_views[static_cast<VG_Size>(bv_idx)];
-        if (bv.m_buffer != 0) return false;
-        if (bv.m_byte_offset > bin_len || bv.m_byte_length > bin_len - bv.m_byte_offset) return false;
+        if (bv.m_buffer < 0 || static_cast<VG_Size>(bv.m_buffer) >= buf_lengths.size()) return false;
+        const VG_Size blen = buf_lengths[static_cast<VG_Size>(bv.m_buffer)];
+        const VG_Size boff = buf_offsets[static_cast<VG_Size>(bv.m_buffer)];
+        if (bv.m_byte_offset > blen || bv.m_byte_length > blen - bv.m_byte_offset) return false;
         if (bv.m_byte_stride != 0 && bv.m_byte_stride < elem_size) return false;
         const VG_Size stride = (bv.m_byte_stride != 0) ? bv.m_byte_stride : elem_size;
         if (!detail::glb_io::checkRange(acc_offset, count, stride, elem_size, bv.m_byte_length)) return false;
-        out_base = bv.m_byte_offset + acc_offset;
+        out_base = boff + bv.m_byte_offset + acc_offset;
         out_stride = stride;
         return true;
     };
@@ -431,7 +618,7 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
         }
     }
 
-    // 3. Imágenes embebidas
+    // 3. Imágenes embebidas o externas (.gltf data URI / archivo relativo)
     std::string img_sec;
     if (detail::glb_io::extractSectionTopLevel(json_text, "images", '[', ']', img_sec)) {
         for (const std::string& obj : detail::glb_io::splitTopLevelObjects(img_sec)) {
@@ -441,11 +628,23 @@ inline bool vg_loadGlbAsset(const std::string& path, VG_GlbAsset& out_asset) {
             const int64_t bv_idx = detail::glb_io::extractIntTopLevel(obj, "bufferView", -1);
             if (bv_idx >= 0 && static_cast<VG_Size>(bv_idx) < buffer_views.size()) {
                 const auto& bv = buffer_views[static_cast<VG_Size>(bv_idx)];
-                if (bv.m_buffer == 0 && bv.m_byte_offset <= bin_len && bv.m_byte_length <= bin_len - bv.m_byte_offset) {
-                    img.m_bytes.assign(
-                        bin_ptr + bv.m_byte_offset,
-                        bin_ptr + bv.m_byte_offset + bv.m_byte_length
-                    );
+                if (bv.m_buffer >= 0 && static_cast<VG_Size>(bv.m_buffer) < buf_lengths.size()) {
+                    const VG_Size blen = buf_lengths[static_cast<VG_Size>(bv.m_buffer)];
+                    const VG_Size boff = buf_offsets[static_cast<VG_Size>(bv.m_buffer)];
+                    if (bv.m_byte_offset <= blen && bv.m_byte_length <= blen - bv.m_byte_offset) {
+                        img.m_bytes.assign(
+                            bin_ptr + boff + bv.m_byte_offset,
+                            bin_ptr + boff + bv.m_byte_offset + bv.m_byte_length
+                        );
+                    }
+                }
+            } else {
+                const std::string uri = detail::glb_io::extractStringTopLevel(obj, "uri", "");
+                if (!uri.empty()) {
+                    detail::glb_io::resolveUriBytes(uri, asset_base_dir, img.m_bytes, &img.m_mime_type);
+                    if (img.m_name.empty() && uri.compare(0, 5, "data:") != 0) {
+                        img.m_name = std::filesystem::path(detail::glb_io::decodePercentUri(uri)).stem().string();
+                    }
                 }
             }
             out_asset.m_images.push_back(std::move(img));
@@ -1241,16 +1440,14 @@ inline bool vg_loadGlb(const std::string& path, VG_ObjMesh& out_mesh) {
     return !out_mesh.m_vertices.empty() && out_mesh.m_indices.size() >= 3;
 }
 
-// Dispatcher unificado: soporta .glb (glTF 2.0 binario) y .obj (Wavefront).
+// Dispatcher unificado: soporta .glb, .gltf (glTF 2.0) y .obj (Wavefront).
 inline bool vg_loadMesh(const std::string& path, VG_ObjMesh& out_mesh) {
-    if (path.size() >= 4) {
-        std::string tail = path.substr(path.size() - 4);
-        std::transform(tail.begin(), tail.end(), tail.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        if (tail == ".glb") {
-            return vg_loadGlb(path, out_mesh);
-        }
+    std::string ext = std::filesystem::path(path).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (ext == ".glb" || ext == ".gltf") {
+        return vg_loadGlb(path, out_mesh);
     }
     return vg_loadObj(path, out_mesh);
 }

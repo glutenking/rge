@@ -102,5 +102,5 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 - [x] `feat/entity-possession-playtest`: modo `[POSSESS]` en `vg_editor` que aísla el foco (bloquea gizmos `W/E/R`), añade cámara de seguimiento con colisión BVH y permite controlar en vivo personajes (`VG_ActiveRagdollController` / `VG_MotionGraph`), vehículos (`vg_vehicle.hpp`) y objetos físicos mediante `VG_InputMap`.
 
 ## Hito 22: Pipeline de Importación de Assets (Blender / Estándar)
-- [ ] `feat/asset-importer-dragdrop`: soporte Drag & Drop de `.glb`/`.gltf`/`.obj` en `vg_editor` con copia a `assets/imported/`, ajustes de escala/orientación y refresco automático del panel Assets.
+- [x] `feat/asset-importer-dragdrop`: soporte Drag & Drop de `.glb`/`.gltf`/`.obj` en `vg_editor` con copia a `assets/imported/`, ajustes de escala/orientación y refresco automático del panel Assets.
 - [ ] `feat/rig-retargeting-prefabs`: tabla de alias de huesos en `vg_buildBiomechRigFromArmature()` para rigs estándar de Blender Rigify y Mixamo, y guardado/carga de entidades configuradas (`.vgprefab`).
