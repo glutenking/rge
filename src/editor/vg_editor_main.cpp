@@ -467,6 +467,10 @@ int main(int argc, char** argv) {
     bool anim_recording = false;
     bool anim_playing_back = false;
     bool anim_record_flesh = false;
+    bool anim_record_cam_track = false;
+    float anim_cam_sample_accum_sec = 0.0f;
+    int32_t anim_trim_in = 0;
+    int32_t anim_trim_out = 0;
     int32_t anim_cursor = 0;
     vg::VG_Real anim_time_sec = 0.0f;
     std::vector<vg::VG_Vec3> playback_flesh_deltas;
@@ -998,6 +1002,68 @@ int main(int argc, char** argv) {
         if (possess_active) {
             input_map.setContext(possess_context);
         }
+        auto pushCamKeyframe = [&](float t_sec) {
+            vg::VG_CameraKeyframe kf{};
+            kf.m_time_sec = t_sec;
+            kf.m_position = {camera.position.x, camera.position.y, camera.position.z};
+            kf.m_target = {camera.target.x, camera.target.y, camera.target.z};
+            kf.m_fov_deg = camera.fovy;
+            kf.m_roll_deg = 0.0f;
+            cam_track.addKeyframe(kf);
+        };
+        auto startClipRecording = [&]() {
+            anim_clip.clear();
+            playback_flesh_deltas.clear();
+            anim_time_sec = 0.0f;
+            anim_cursor = 0;
+            anim_trim_in = 0;
+            anim_trim_out = 0;
+            anim_playing_back = false;
+            is_playing = true;
+            anim_recording = true;
+            if (anim_record_cam_track) {
+                cam_track.clear();
+                anim_cam_sample_accum_sec = 0.0f;
+                pushCamKeyframe(0.0f);
+            }
+        };
+        auto stopClipRecording = [&]() {
+            anim_recording = false;
+            const int32_t frames = static_cast<int32_t>(anim_clip.frameCount());
+            anim_trim_in = 0;
+            anim_trim_out = std::max(0, frames - 1);
+            if (anim_record_cam_track) {
+                pushCamKeyframe(anim_time_sec);
+            }
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "Clip grabado: %d frames, %.2fs", frames, static_cast<double>(anim_time_sec));
+            export_status_msg = msg;
+        };
+        auto toggleClipRecording = [&]() {
+            if (anim_recording) {
+                stopClipRecording();
+            } else {
+                startClipRecording();
+            }
+        };
+        auto startPossessAndRecord = [&]() {
+            if (anim_recording && possess_active) {
+                stopClipRecording();
+                return;
+            }
+            if (!possess_active) {
+                if (rig_preview.m_active && biomech_binding.m_active) {
+                    enterPossess(vg::VG_InputContext::OnFoot, vg::VG_INVALID_ENTITY_ID);
+                } else if (const vg::VG_Entity* sel_ent = scene.findEntity(scene.m_selected_id)) {
+                    const bool is_vehicle = vehicle_drive.m_entity_id == sel_ent->m_id;
+                    enterPossess(is_vehicle ? vg::VG_InputContext::Vehicle : vg::VG_InputContext::Object, sel_ent->m_id);
+                } else {
+                    loadAnatomicalHumanShowcase();
+                    enterPossess(vg::VG_InputContext::OnFoot, vg::VG_INVALID_ENTITY_ID);
+                }
+            }
+            startClipRecording();
+        };
         vg::vg_pollRaylibInput(input_map);
 
         vg::VG_AssetsPanelCallbacks assets_callbacks{};
@@ -1097,6 +1163,11 @@ int main(int argc, char** argv) {
         }
 
         vg::vg_updateControlsRebind(controls_panel, input_map);
+
+        if (controls_panel.m_rebinding_action < 0 && !io.WantTextInput &&
+            input_map.wasPressed(vg::VG_InputAction::RecordToggle)) {
+            toggleClipRecording();
+        }
 
         if (IsKeyPressed(KEY_F9)) {
             const bool long_rec = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
@@ -1308,6 +1379,13 @@ int main(int argc, char** argv) {
                             biomech_system.averageMuscleActivation(),
                             flesh_deformed_pos
                         );
+                    }
+                    if (anim_record_cam_track) {
+                        anim_cam_sample_accum_sec += fixed_dt_sec;
+                        if (anim_cam_sample_accum_sec >= 0.25f) {
+                            anim_cam_sample_accum_sec -= 0.25f;
+                            pushCamKeyframe(anim_time_sec);
+                        }
                     }
                     anim_clip.recordFrame(
                         anim_time_sec,
@@ -1926,6 +2004,9 @@ int main(int argc, char** argv) {
             if (capture_recorder.isRecording()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "  [REC]");
             }
+            if (anim_recording) {
+                ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.25f, 1.0f), "  [REC CLIP]");
+            }
             if (possess_active) {
                 ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f), "  [POSSESS: %s]", vg::vg_inputContextName(possess_context));
                 ImGui::SameLine();
@@ -2235,7 +2316,14 @@ int main(int argc, char** argv) {
                 seq_export_total,
                 seq_export_dir,
                 applyCameraSample,
-                syncOrbitFromCamera
+                syncOrbitFromCamera,
+                anim_record_cam_track,
+                anim_trim_in,
+                anim_trim_out,
+                possess_active,
+                std::string(vg::vg_keyCodeName(input_map.getBinding(vg::VG_InputAction::RecordToggle).m_primary)),
+                toggleClipRecording,
+                startPossessAndRecord
             };
             vg::vg_drawTimelinePanel(timeline_ctx);
         }
@@ -2256,6 +2344,21 @@ int main(int argc, char** argv) {
             vp_screen_pos = ImGui::GetCursorScreenPos();
             vp_screen_size = avail;
             rlImGuiImageRenderTextureFit(&viewport_rt, true);
+
+            if (anim_recording) {
+                ImDrawList* rec_dl = ImGui::GetWindowDrawList();
+                const std::string rec_key = std::string(vg::vg_keyCodeName(input_map.getBinding(vg::VG_InputAction::RecordToggle).m_primary));
+                char rec_buf[160];
+                std::snprintf(rec_buf, sizeof(rec_buf), "%sREC | %.1fs | %zu frames | [%s] Stop",
+                    possess_active ? "[POSSESS] " : "",
+                    static_cast<double>(anim_time_sec), static_cast<size_t>(anim_clip.frameCount()), rec_key.c_str());
+                const ImVec2 txt_sz = ImGui::CalcTextSize(rec_buf);
+                const ImVec2 p0(vp_screen_pos.x + 10.0f, vp_screen_pos.y + 10.0f);
+                const ImVec2 p1(p0.x + txt_sz.x + 34.0f, p0.y + txt_sz.y + 10.0f);
+                rec_dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 150), 4.0f);
+                rec_dl->AddCircleFilled(ImVec2(p0.x + 14.0f, (p0.y + p1.y) * 0.5f), 6.0f, IM_COL32(235, 40, 40, 255));
+                rec_dl->AddText(ImVec2(p0.x + 28.0f, p0.y + 5.0f), IM_COL32(255, 90, 90, 255), rec_buf);
+            }
 
             // Gizmo 3D (ImGuizmo) sobre la entidad seleccionada (desactivado en [POSSESS])
             bool gizmo_blocking = false;

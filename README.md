@@ -13,7 +13,7 @@ Motor de videojuegos y estudio de simulación **physics-first** en **C++20** (XP
 | `vg_engine` | Librería estática | Núcleo físico y biomecánico puro en C++20 + GLM (XPBD, cuerpos rígidos, BVH, biomecánica, Active Ragdoll, Motion Graph, cargadores `.obj`/`.glb` y exportadores `.glb`/`.jton`/CSV). Sin dependencias gráficas. |
 | `vg_editor` | Ejecutable | **Clysm Physics Studio** (Raylib + Dear ImGui docking + ImGuizmo): editor visual 3D PBR, *Hierarchy*, *Inspector*, *Assets*, *Timeline*, *Motion Graph* y exportación de animaciones. |
 | `vg_sandbox` | Ejecutable | Banco de pruebas ligero de escenas físicas (`[1]`–`[6]`). |
-| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **54/54** tests). |
+| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **56/56** tests). |
 
 ---
 
@@ -182,11 +182,14 @@ En el panel inferior **Timeline**:
 
 1. Pulsa **`Rec Keyframes`** (o **`Play & Record Graph`** desde *Motion Graph*).
    - *(Opcional)* Marca **`Flesh Deltas`** antes de grabar si quieres incluir los desplazamientos de tejido blando por vértice en `.jton`.
+   - *(Opcional)* Marca **`Rec Cam Track`** para muestrear la cámara cada 0.25 s en la pista *Cinematic Camera*.
+   - Atajo global **`RecordToggle [F8]`** (remapeable en *Controls*): inicia/detiene la grabación, también dentro de `[POSSESS]`. **`Possess & Record`** entra en posesión (personaje, entidad seleccionada o humano anatómico) y graba; con HUD rojo **`REC`** en el *Viewport* e indicador `[REC CLIP]` en la barra superior.
 2. Pulsa **`Stop Rec`** cuando quieras terminar (puedes revisar con **`Playback`** o el slider **`Scrub Frame`**).
 3. Exporta con un clic:
    - **`Export .glb (Animated)`** → `exports/clysm_biomech_NNN.glb` (malla + materiales/colores `COLOR_0` + esqueleto + animación listos para **Godot / Blender / Clysm**).
    - **`Export .jton (Clysm)`** → `exports/clysm_anim_NNN.jton` (formato JSON v2 con huesos locales/rígidos, activaciones/tensiones musculares, rotura de ligamentos/tendones, estado de *Active Ragdoll* y deltas opcionales de carne).
    - **`Export CSV`** → `exports/clysm_anim.csv` (tabla de trayectorias de entidades o huesos).
+   - **`Trim Clip In/Out`**: con un clip grabado, ajusta **`Set In`/`Set Out`** (o los campos `In`/`Out`) y pulsa **`Trim Clip`** para recortarlo antes de exportar.
    - **`Export HQ PNG Sequence`** → `exports/cinematic_NNN/frame_0000.png...` (a 30 o 60 FPS, siguiendo tu pista de **Cinematic Camera** si tiene keyframes o la cámara actual).
 
 ---
@@ -208,7 +211,7 @@ motorvg/
 │   ├── debug_renderer/    # Render de depuración Raylib y grabadora de capturas
 │   ├── editor/            # vg_editor (Clysm Physics Studio + vg_panel_*.hpp)
 │   └── main.cpp           # vg_sandbox
-├── tests/                 # Suite de tests headless (54/54 ctest)
+├── tests/                 # Suite de tests headless (56/56 ctest)
 ├── exports/               # Salida de animaciones exportadas (.glb, .jton, .csv, secuencias PNG) [gitignored]
 └── captures/              # Capturas y sesiones de depuración [F9]/[F10] [gitignored]
 ```

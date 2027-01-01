@@ -70,22 +70,29 @@ struct VG_TimelinePanelContext {
 
     std::function<void(const VG_CameraSample&)> m_apply_camera_sample;
     std::function<void()> m_sync_orbit_from_camera;
+
+    bool& m_anim_record_cam_track;
+    int32_t& m_anim_trim_in;
+    int32_t& m_anim_trim_out;
+    bool m_possess_active = false;
+    std::string m_record_hotkey_label;
+    std::function<void()> m_toggle_recording;
+    std::function<void()> m_possess_and_record;
 };
 
 inline void vg_drawTimelinePanel(VG_TimelinePanelContext& ctx) {
     if (ImGui::Begin("Timeline")) {
-        if (ImGui::Button(ctx.m_anim_recording ? "Stop Rec" : "Rec Keyframes")) {
-            if (!ctx.m_anim_recording) {
-                ctx.m_anim_clip.clear();
-                ctx.m_anim_time_sec = 0.0f;
-                ctx.m_anim_cursor = 0;
-                ctx.m_anim_playing_back = false;
-                ctx.m_is_playing = true;
-                ctx.m_anim_recording = true;
-            } else {
-                ctx.m_anim_recording = false;
-            }
+        const std::string rec_label = std::string(ctx.m_anim_recording ? "Stop Rec [" : "Rec Keyframes [") + ctx.m_record_hotkey_label + "]";
+        if (ImGui::Button(rec_label.c_str())) {
+            if (ctx.m_toggle_recording) ctx.m_toggle_recording();
         }
+        ImGui::SameLine();
+        const bool possess_rec_on = ctx.m_possess_active && ctx.m_anim_recording;
+        if (possess_rec_on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.15f, 1.0f));
+        if (ImGui::Button("Possess & Record")) {
+            if (ctx.m_possess_and_record) ctx.m_possess_and_record();
+        }
+        if (possess_rec_on) ImGui::PopStyleColor();
         ImGui::SameLine();
         if (ImGui::Button(ctx.m_anim_playing_back ? "Stop Playback" : "Playback")) {
             if (ctx.m_anim_clip.frameCount() > 0) {
@@ -107,6 +114,8 @@ inline void vg_drawTimelinePanel(VG_TimelinePanelContext& ctx) {
         }
         ImGui::SameLine();
         ImGui::Checkbox("Flesh Deltas", &ctx.m_anim_record_flesh);
+        ImGui::SameLine();
+        ImGui::Checkbox("Rec Cam Track", &ctx.m_anim_record_cam_track);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Graba los desplazamientos por vertice de VG_FleshLayer en cada frame (mayor uso de RAM y .jton).");
         }
@@ -176,6 +185,37 @@ inline void vg_drawTimelinePanel(VG_TimelinePanelContext& ctx) {
                     &ctx.m_biomech_binding, &ctx.m_biomech_system,
                     &ctx.m_active_ragdoll, &ctx.m_playback_flesh_deltas
                 );
+            }
+
+            ctx.m_anim_trim_in = std::clamp(ctx.m_anim_trim_in, 0, max_frame);
+            ctx.m_anim_trim_out = std::clamp(ctx.m_anim_trim_out, 0, max_frame);
+            if (ImGui::SmallButton("Set In")) ctx.m_anim_trim_in = std::clamp(ctx.m_anim_cursor, 0, max_frame);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Set Out")) ctx.m_anim_trim_out = std::clamp(ctx.m_anim_cursor, 0, max_frame);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(70.0f);
+            ImGui::DragInt("In", &ctx.m_anim_trim_in, 1.0f, 0, max_frame);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(70.0f);
+            ImGui::DragInt("Out", &ctx.m_anim_trim_out, 1.0f, 0, max_frame);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Trim Clip")) {
+                const int32_t t_in = std::clamp(ctx.m_anim_trim_in, 0, max_frame);
+                const int32_t t_out = std::clamp(ctx.m_anim_trim_out, 0, max_frame);
+                if (ctx.m_anim_clip.trim(static_cast<VG_Size>(t_in), static_cast<VG_Size>(t_out))) {
+                    const int32_t new_max = static_cast<int32_t>(ctx.m_anim_clip.frameCount()) - 1;
+                    ctx.m_anim_cursor = 0;
+                    ctx.m_anim_trim_in = 0;
+                    ctx.m_anim_trim_out = std::max(0, new_max);
+                    ctx.m_anim_clip.applyFrame(
+                        0, ctx.m_scene, ctx.m_particles, ctx.m_rigid_bodies,
+                        &ctx.m_biomech_binding, &ctx.m_biomech_system,
+                        &ctx.m_active_ragdoll, &ctx.m_playback_flesh_deltas
+                    );
+                    ctx.m_export_status_msg = "Clip recortado: " + std::to_string(new_max + 1) + " frames";
+                } else {
+                    ctx.m_export_status_msg = "Recorte invalido (In > Out)";
+                }
             }
 
             const bool can_export_glb = ctx.m_rig_preview_active && ctx.m_rig_preview_asset.hasArmature() && ctx.m_anim_clip.hasBiomechFrames();

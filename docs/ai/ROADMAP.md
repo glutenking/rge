@@ -108,8 +108,8 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 ## Hito 23: Consolidación y Modularización del Editor (Completado)
 - [x] `refactor/editor-panels`: extraer los paneles ImGui de `vg_editor_main.cpp` a headers dedicados en `src/editor/` (`vg_panel_controls.hpp`, `vg_panel_assets.hpp`, `vg_panel_timeline.hpp`, `vg_panel_motion_graph.hpp`, `vg_panel_inspector.hpp`) sin alterar funcionalidad ni tocar `vg_engine`.
 
-## Hito 24: Captura Física en Vivo ([POSSESS] -> Timeline para Clysm)
-- [ ] `feat/possess-to-timeline`: acción remapeable `RecordToggle` en `VG_InputMap`, recorte `VG_AnimationClip::trim()` con renormalización temporal, grabación directa desde `[POSSESS]` con HUD REC, controles In/Out en Timeline y muestreo opcional de `VG_CameraTrack`.
+## Hito 24: Captura Física en Vivo ([POSSESS] -> Timeline para Clysm) (Completado)
+- [x] `feat/possess-to-timeline`: acción remapeable `RecordToggle` en `VG_InputMap`, recorte `VG_AnimationClip::trim()` con renormalización temporal, grabación directa desde `[POSSESS]` con HUD REC, controles In/Out en Timeline y muestreo opcional de `VG_CameraTrack`.
 
 ## Hito 25: Interacciones de Gameplay y Soporte Gamepad
 - [ ] `feat/gameplay-interactions`: agarrar/lanzar objetos físicos en `[POSSESS]`, volúmenes trigger de colisión y soporte Gamepad en `VG_InputMap`.
