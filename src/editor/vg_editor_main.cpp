@@ -21,6 +21,7 @@
 #include "debug_renderer/vg_debug_renderer.hpp"
 #include "editor/vg_panel_assets.hpp"
 #include "editor/vg_panel_controls.hpp"
+#include "editor/vg_panel_timeline.hpp"
 #include "editor/vg_raylib_input.hpp"
 #include "renderer/vg_pbr_renderer.hpp"
 
@@ -2887,334 +2888,49 @@ int main(int argc, char** argv) {
         vg::vg_drawAssetsPanel(assets_panel, assets_callbacks);
 
         // Panel Timeline + Exportación de animaciones físicas para Clysm
-        if (ImGui::Begin("Timeline")) {
-            if (ImGui::Button(anim_recording ? "Stop Rec" : "Rec Keyframes")) {
-                if (!anim_recording) {
-                    anim_clip.clear();
-                    anim_time_sec = 0.0f;
-                    anim_cursor = 0;
-                    anim_playing_back = false;
-                    is_playing = true;
-                    anim_recording = true;
-                } else {
-                    anim_recording = false;
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button(anim_playing_back ? "Stop Playback" : "Playback")) {
-                if (anim_clip.frameCount() > 0) {
-                    anim_recording = false;
-                    anim_playing_back = !anim_playing_back;
-                    if (anim_playing_back) {
-                        is_playing = false;
-                    }
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Clear Clip")) {
-                anim_recording = false;
-                anim_playing_back = false;
-                anim_clip.clear();
-                playback_flesh_deltas.clear();
-                anim_cursor = 0;
-                anim_time_sec = 0.0f;
-            }
-            ImGui::SameLine();
-            ImGui::Checkbox("Flesh Deltas", &anim_record_flesh);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Graba los desplazamientos por vertice de VG_FleshLayer en cada frame (mayor uso de RAM y .jton).");
-            }
-            ImGui::SameLine();
-                if (ImGui::Button("Import .jton...")) {
-                    ImGui::OpenPopup("ImportJtonPopup");
-                }
-                if (ImGui::BeginPopup("ImportJtonPopup")) {
-                    namespace fs = std::filesystem;
-                    ImGui::TextDisabled("Selecciona un clip .jton en exports/");
-                    ImGui::Separator();
-                    bool found_any = false;
-                    if (fs::exists("exports") && fs::is_directory("exports")) {
-                        for (const auto& entry : fs::directory_iterator("exports")) {
-                            if (!entry.is_regular_file()) continue;
-                            const std::string ext = entry.path().extension().string();
-                            if (ext != ".jton" && ext != ".json") continue;
-                            found_any = true;
-                            const std::string rel = entry.path().generic_string();
-                            const std::string fname = entry.path().filename().string();
-                            if (ImGui::Selectable(fname.c_str())) {
-                                if (anim_clip.importJson(rel)) {
-                                    anim_recording = false;
-                                    anim_playing_back = false;
-                                    is_playing = false;
-                                    anim_cursor = 0;
-                                    anim_clip.applyFrame(
-                                        0, scene, particles, rigid_bodies,
-                                        &biomech_binding, &biomech_system, &active_ragdoll, &playback_flesh_deltas
-                                    );
-                                    export_status_msg = "Importado: " + rel;
-                                } else {
-                                    export_status_msg = "Error al leer: " + rel;
-                                }
-                                ImGui::CloseCurrentPopup();
-                            }
-                        }
-                    }
-                    if (!found_any) {
-                        ImGui::TextDisabled("No hay archivos .jton en exports/");
-                    }
-                    ImGui::EndPopup();
-                }
-            ImGui::SameLine();
-            if (anim_clip.hasBiomechFrames()) {
-                ImGui::Text("  |  Step: %llu  |  Frames: %zu  |  Biomech: %zu bones, %zu muscles",
-                    static_cast<unsigned long long>(physics_steps),
-                    anim_clip.frameCount(),
-                    anim_clip.m_biomech_meta.m_bone_names.size(),
-                    anim_clip.m_biomech_meta.m_muscle_names.size());
-            } else {
-                ImGui::Text("  |  Step: %llu  |  Frames: %zu",
-                    static_cast<unsigned long long>(physics_steps),
-                    anim_clip.frameCount());
-            }
-
-            if (anim_clip.frameCount() > 0) {
-                const int32_t max_frame = static_cast<int32_t>(anim_clip.frameCount()) - 1;
-                if (ImGui::SliderInt("Scrub Frame", &anim_cursor, 0, max_frame)) {
-                    anim_recording = false;
-                    anim_playing_back = false;
-                    is_playing = false;
-                    anim_clip.applyFrame(
-                        static_cast<vg::VG_Size>(anim_cursor),
-                        scene, particles, rigid_bodies,
-                        &biomech_binding, &biomech_system, &active_ragdoll, &playback_flesh_deltas
-                    );
-                }
-
-                const bool can_export_glb = rig_preview.m_active && rig_preview.m_asset.hasArmature() && anim_clip.hasBiomechFrames();
-                ImGui::BeginDisabled(!can_export_glb);
-                if (ImGui::Button("Export .glb (Animated)")) {
-                    namespace fs = std::filesystem;
-                    fs::create_directories("exports");
-                    char path_buf[128];
-                    for (int idx = 1; idx < 10000; ++idx) {
-                        std::snprintf(path_buf, sizeof(path_buf), "exports/clysm_biomech_%03d.glb", idx);
-                        if (!fs::exists(path_buf)) break;
-                    }
-                    if (vg::vg_exportBiomechGlb(path_buf, rig_preview.m_asset, anim_clip)) {
-                        const auto kb = fs::file_size(path_buf) / 1024u;
-                        export_status_msg = std::string("Exportado: ") + path_buf +
-                            " (" + std::to_string(kb) + " KB, " +
-                            std::to_string(rig_preview.m_asset.m_armature.boneCount()) + " bones, " +
-                            std::to_string(anim_clip.biomechFrameCount()) + " frames)";
-                    } else {
-                        export_status_msg = "Error al exportar .glb biomecanico";
-                    }
-                }
-                ImGui::EndDisabled();
-                if (!can_export_glb && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                    ImGui::SetTooltip("Carga un personaje con Armature y graba al menos 1 frame biomecanico.");
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Export .jton (Clysm)")) {
-                    namespace fs = std::filesystem;
-                    fs::create_directories("exports");
-                    char path_buf[128];
-                    for (int idx = 1; idx < 10000; ++idx) {
-                        std::snprintf(path_buf, sizeof(path_buf), "exports/clysm_anim_%03d.jton", idx);
-                        if (!fs::exists(path_buf)) break;
-                    }
-                    if (anim_clip.exportJson(path_buf, true, anim_record_flesh)) {
-                        export_status_msg = std::string("Exportado: ") + path_buf;
-                    }
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Export CSV")) {
-                    std::filesystem::create_directories("exports");
-                    if (anim_clip.exportCsv("exports/clysm_anim.csv")) {
-                        export_status_msg = "Exportado: exports/clysm_anim.csv";
-                    }
-                }
-                if (!export_status_msg.empty()) {
-                    ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s", export_status_msg.c_str());
-                }
-            } else {
-                ImGui::TextDisabled("Pulsa 'Rec Keyframes' para grabar la simulacion en RAM.");
-            }
-
-            ImGui::Separator();
-            ImGui::Text("Choreography Events (t=%.2fs | %zu events)", timeline_sim_sec, timeline_events.m_events.size());
-            ImGui::SetNextItemWidth(75.0f);
-            ImGui::DragFloat("Ev Time", &new_event_time_sec, 0.1f, 0.0f, 60.0f, "%.1fs");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("+ Walk")) {
-                timeline_events.addEvent({new_event_time_sec, vg::VG_TimelineEventType::RagdollBehavior, vg::VG_Vec3(0.0f), vg::VG_RagdollBehavior::WalkCycle, 0});
-                new_event_time_sec += 1.5f;
-            }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("+ Shove")) {
-                timeline_events.addEvent({new_event_time_sec, vg::VG_TimelineEventType::RagdollChestImpulse, vg::VG_Vec3(4.2f, 0.3f, 1.2f), vg::VG_RagdollBehavior::ImpactBrace, 0});
-                new_event_time_sec += 1.5f;
-            }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("+ Ragdoll")) {
-                timeline_events.addEvent({new_event_time_sec, vg::VG_TimelineEventType::RagdollBehavior, vg::VG_Vec3(0.0f), vg::VG_RagdollBehavior::Passive, 0});
-                new_event_time_sec += 1.5f;
-            }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("+ Low-G")) {
-                timeline_events.addEvent({new_event_time_sec, vg::VG_TimelineEventType::GravityChange, vg::VG_Vec3(0.0f, -2.5f, 0.0f), vg::VG_RagdollBehavior::StandBalance, 0});
-                new_event_time_sec += 1.5f;
-            }
-            if (!timeline_events.m_events.empty()) {
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Clear Evs")) {
-                    timeline_events.clear();
-                }
-                for (vg::VG_Size ei = 0; ei < timeline_events.m_events.size(); ++ei) {
-                    const auto& ev = timeline_events.m_events[ei];
-                    const char* ename = (ev.m_type == vg::VG_TimelineEventType::RagdollChestImpulse) ? "Shove"
-                                      : (ev.m_type == vg::VG_TimelineEventType::GravityChange) ? "Gravity"
-                                      : (ev.m_target_behavior == vg::VG_RagdollBehavior::WalkCycle ? "Walk"
-                                        : (ev.m_target_behavior == vg::VG_RagdollBehavior::ImpactBrace ? "Brace"
-                                          : (ev.m_target_behavior == vg::VG_RagdollBehavior::Passive ? "Limp" : "Stand")));
-                    ImGui::PushID(static_cast<int>(ei) + 8400);
-                    ImGui::Text("%s@%.1fs%s", ename, ev.m_time_sec, ev.m_fired ? "*" : "");
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("x")) {
-                        timeline_events.m_events.erase(timeline_events.m_events.begin() + static_cast<std::ptrdiff_t>(ei));
-                        ImGui::PopID();
-                        break;
-                    }
-                    if (ei + 1 < timeline_events.m_events.size()) ImGui::SameLine();
-                    ImGui::PopID();
-                }
-            }
-
-            ImGui::Separator();
-            ImGui::Text("Cinematic Camera (%zu keyframes | %.2fs)", cam_track.keyframeCount(), cam_track.durationSec());
-            ImGui::SetNextItemWidth(75.0f);
-            ImGui::DragFloat("KF Time (s)", &cam_new_kf_time_sec, 0.1f, 0.0f, 120.0f, "%.1fs");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(65.0f);
-            ImGui::DragFloat("Roll", &cam_new_kf_roll_deg, 0.5f, -45.0f, 45.0f, "%.0f deg");
-            ImGui::SameLine();
-            if (ImGui::Button("+ Cam Keyframe")) {
-                vg::VG_CameraKeyframe kf{};
-                kf.m_time_sec = std::max(0.0f, cam_new_kf_time_sec);
-                kf.m_position = {camera.position.x, camera.position.y, camera.position.z};
-                kf.m_target = {camera.target.x, camera.target.y, camera.target.z};
-                kf.m_fov_deg = camera.fovy;
-                kf.m_roll_deg = cam_new_kf_roll_deg;
-                cam_track.addKeyframe(kf);
-                cam_new_kf_time_sec += 2.0f;
-                cam_status_msg = "Keyframe anadido en t=" + std::to_string(kf.m_time_sec).substr(0, 4) + "s";
-            }
-            ImGui::SameLine();
-            if (ImGui::Button(cam_track_playing ? "Stop Cam" : "Play Cam")) {
-                if (!cam_track.empty()) {
-                    cam_track_playing = !cam_track_playing;
-                    if (cam_track_playing && cam_track_time_sec >= cam_track.endTimeSec()) {
-                        cam_track_time_sec = cam_track.startTimeSec();
-                    }
-                }
-            }
-            ImGui::SameLine();
-            ImGui::Checkbox("Loop", &cam_track_loop);
-            ImGui::SameLine();
-            ImGui::Checkbox("Show Path", &show_cam_track);
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Save Cam")) {
-                std::filesystem::create_directories("assets");
-                if (vg::vg_saveCameraTrackJson("assets/camera_track.json", cam_track)) {
-                    cam_status_msg = "Guardado: assets/camera_track.json";
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Load Cam")) {
-                if (vg::vg_loadCameraTrackJson("assets/camera_track.json", cam_track)) {
-                    cam_track_time_sec = cam_track.startTimeSec();
-                    cam_status_msg = "Cargado: assets/camera_track.json";
-                }
-            }
-
-            if (!cam_track.empty()) {
-                if (cam_track.durationSec() > 1e-4f) {
-                    if (ImGui::SliderFloat("Cam Time", &cam_track_time_sec, cam_track.startTimeSec(), cam_track.endTimeSec(), "%.2fs")) {
-                        cam_track_playing = false;
-                        vg::VG_CameraSample s{};
-                        if (cam_track.evaluate(cam_track_time_sec, s)) {
-                            applyCameraSample(s);
-                            syncOrbitFromCamera();
-                        }
-                    }
-                }
-                for (vg::VG_Size ki = 0; ki < cam_track.m_keyframes.size(); ++ki) {
-                    ImGui::PushID(static_cast<int>(ki) + 7000);
-                    char klabel[48];
-                    std::snprintf(klabel, sizeof(klabel), "KF%zu (%.1fs)", ki, cam_track.m_keyframes[ki].m_time_sec);
-                    if (ImGui::SmallButton(klabel)) {
-                        cam_track_playing = false;
-                        cam_track_time_sec = cam_track.m_keyframes[ki].m_time_sec;
-                        vg::VG_CameraSample s{};
-                        if (cam_track.evaluate(cam_track_time_sec, s)) {
-                            applyCameraSample(s);
-                            syncOrbitFromCamera();
-                        }
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("x")) {
-                        cam_track.removeKeyframe(ki);
-                        ImGui::PopID();
-                        break;
-                    }
-                    if (ki + 1 < cam_track.m_keyframes.size()) {
-                        ImGui::SameLine();
-                    }
-                    ImGui::PopID();
-                }
-            }
-            if (!cam_track.empty() || anim_clip.frameCount() > 0) {
-                ImGui::SetNextItemWidth(70.0f);
-                ImGui::Combo("Seq FPS", &seq_export_fps_idx, "30\0" "60\0");
-                const int target_fps = (seq_export_fps_idx == 1) ? 60 : 30;
-                ImGui::SameLine();
-                if (!seq_exporting) {
-                    if (ImGui::Button("Export HQ PNG Sequence")) {
-                        namespace fs = std::filesystem;
-                        fs::create_directories("exports");
-                        char dir_buf[128];
-                        for (int idx = 1; idx < 10000; ++idx) {
-                            std::snprintf(dir_buf, sizeof(dir_buf), "exports/cinematic_%03d", idx);
-                            if (!fs::exists(dir_buf)) break;
-                        }
-                        fs::create_directories(dir_buf);
-                        seq_export_dir = dir_buf;
-                        seq_export_fps = target_fps;
-                        seq_export_frame = 0;
-                        float dur = std::max(cam_track.durationSec(), anim_clip.durationSec());
-                        if (dur <= 1e-4f) dur = 2.0f;
-                        seq_export_total = std::max(1, static_cast<int>(std::ceil(dur * static_cast<float>(target_fps))));
-                        seq_exporting = true;
-                        cam_track_playing = false;
-                        is_playing = false;
-                        anim_playing_back = false;
-                    }
-                } else {
-                    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Exportando %d/%d...", seq_export_frame, seq_export_total);
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Cancel")) {
-                        seq_exporting = false;
-                        cam_status_msg = "Exportacion cancelada";
-                    }
-                }
-                if (!cam_status_msg.empty()) {
-                    ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "%s", cam_status_msg.c_str());
-                }
-            }
+        {
+            vg::VG_TimelinePanelContext timeline_ctx{
+                scene,
+                particles,
+                rigid_bodies,
+                biomech_binding,
+                biomech_system,
+                active_ragdoll,
+                rig_preview.m_asset,
+                rig_preview.m_active,
+                anim_clip,
+                anim_recording,
+                anim_playing_back,
+                anim_record_flesh,
+                anim_cursor,
+                anim_time_sec,
+                playback_flesh_deltas,
+                is_playing,
+                physics_steps,
+                export_status_msg,
+                timeline_events,
+                timeline_sim_sec,
+                new_event_time_sec,
+                camera,
+                cam_track,
+                cam_track_playing,
+                cam_track_loop,
+                show_cam_track,
+                cam_track_time_sec,
+                cam_new_kf_time_sec,
+                cam_new_kf_roll_deg,
+                cam_status_msg,
+                seq_exporting,
+                seq_export_fps_idx,
+                seq_export_fps,
+                seq_export_frame,
+                seq_export_total,
+                seq_export_dir,
+                applyCameraSample,
+                syncOrbitFromCamera
+            };
+            vg::vg_drawTimelinePanel(timeline_ctx);
         }
-        ImGui::End();
 
         // Panel Viewport 3D embebido en RenderTexture
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
