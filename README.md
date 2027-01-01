@@ -116,6 +116,13 @@ También puedes colocar archivos directamente en **`assets/`** o **`assets/impor
 
 Ejemplo incluido: **`assets/brisa.glb`** + **`assets/brisa.json`** (pulsa **`Rig`** o **`Spawn`** en `brisa.glb`).
 
+#### Prefabs (`.vgprefab`)
+
+Un *prefab* guarda una entidad ya configurada (material XPBD completo, flags, geometría, rutas de malla/esqueleto, contexto de entrada) o un personaje con rig (ruta `.glb`/`.gltf` + parámetros de `VG_ActiveRagdollController`) en **`assets/prefabs/<nombre>.vgprefab`** (JSON, independiente de locale):
+- **`Save Prefab`** (Inspector de la entidad seleccionada): guarda la entidad (caja rígida, soft-body, malla blanda, *beam frame* o esqueleto; los esqueletos sin `.vgskel` se exportan a `assets/prefabs/`).
+- **`Save Rig Prefab`** (Inspector *Blender GLB Rig & PBR*): guarda el personaje activo con su `.glb`, comportamiento del ragdoll, velocidad de marcha y fuerza muscular.
+- Panel **Assets** → sección **`Prefabs (assets/prefabs/)`** con etiqueta **`[PREFAB]`** y botón **`Spawn`**: instancia la entidad física en la escena o recarga el `CharacterRig` aplicando los parámetros guardados. Un `.vgprefab` corrupto o sin `kind`/`name` se rechaza sin tocar la escena.
+
 ---
 
 ### 4.4 Humano Anatómico y Capas PBR

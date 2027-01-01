@@ -18,7 +18,7 @@ Motor de videojuegos en **C++20** con enfoque **physics-first** inspirado en arq
 - **`vg_engine`** *(librería estática)*: núcleo físico y biomecánico puro en C++20 (XPBD, cuerpos rígidos, colisiones, BVH de niveles, biomecánica, Active Ragdoll, pistas de cámara, eventos de Timeline, cargadores `.obj`/`.glb` con *Armature*, materiales PBR y animaciones, y exportador binario `.glb` animado + `.jton` v2). **Prohibido** depender de Raylib, Dear ImGui o cualquier librería gráfica/de ventana.
 - **`vg_editor`** *(ejecutable)*: estudio visual estilo Unity/RAGE basado en **Raylib + Dear ImGui (docking)** con *Viewport 3D* PBR embebido en `RenderTexture`, *Hierarchy*, *Inspector*, *Assets*, *Timeline* cinematográfico (exportación `.glb` animado, `.jton` v2 biomecánico, CSV y secuencias PNG HQ) y showcase de Humano Anatómico 3D.
 - **`vg_sandbox`** *(ejecutable ligero)*: banco de pruebas rápido de escenas físicas (`[1]`–`[6]`).
-- **`vg_unit_tests`** *(ejecutable headless)*: suite de tests automáticos ejecutables vía `ctest` (46 tests activos).
+- **`vg_unit_tests`** *(ejecutable headless)*: suite de tests automáticos ejecutables vía `ctest` (54 tests activos).
 
 ## Reglas Estrictas de Código
 1. **Separación de Núcleo:** El módulo `core_physics` / `vg_engine` **NO** puede depender de ninguna librería gráfica ni de ventana. Debe compilar como librería estática pura.
@@ -42,5 +42,5 @@ motorvg/
 │   ├── debug_renderer/    # Renderizado de depuración Raylib y captura visual
 │   ├── editor/            # vg_editor (Raylib + Dear ImGui docking + ImGuizmo)
 │   └── main.cpp           # Punto de entrada de vg_sandbox
-└── tests/                 # Tests unitarios headless (46/46 ctest)
+└── tests/                 # Tests unitarios headless (54/54 ctest)
 ```

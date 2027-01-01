@@ -9,6 +9,7 @@
 #include "vg/vg_motion_graph.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
+#include "vg/vg_prefab.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
 #include "vg/vg_scene_io.hpp"
@@ -586,6 +587,7 @@ int main(int argc, char** argv) {
         std::string m_ext;
         bool m_is_imported = false;
         bool m_is_clysm_companion = false;
+        bool m_is_prefab = false;
     };
     std::vector<VG_EditorAssetEntry> asset_browser_entries;
     vg::VG_AssetImportOptions asset_import_opts{};
@@ -604,8 +606,9 @@ int main(int argc, char** argv) {
         asset_browser_entries.clear();
         std::error_code ec;
         fs::create_directories("assets/imported", ec);
+        fs::create_directories("assets/prefabs", ec);
 
-        auto scanFolder = [&](const fs::path& dir_p, bool is_imported_dir) {
+        auto scanFolder = [&](const fs::path& dir_p, bool is_imported_dir, bool is_prefab_dir = false) {
             if (!fs::exists(dir_p, ec) || !fs::is_directory(dir_p, ec)) return;
             std::vector<fs::path> found;
             for (const auto& entry : fs::directory_iterator(dir_p, ec)) {
@@ -618,7 +621,9 @@ int main(int argc, char** argv) {
             });
             for (const fs::path& p : found) {
                 const std::string ext = vg::vg_lowercaseAssetExt(p.string());
-                if (ext != ".glb" && ext != ".gltf" && ext != ".obj" && ext != ".vgskel" && ext != ".json") {
+                if (is_prefab_dir) {
+                    if (ext != ".vgprefab") continue;
+                } else if (ext != ".glb" && ext != ".gltf" && ext != ".obj" && ext != ".vgskel" && ext != ".json") {
                     continue;
                 }
                 VG_EditorAssetEntry item{};
@@ -626,6 +631,7 @@ int main(int argc, char** argv) {
                 item.m_filename = p.filename().string();
                 item.m_ext = ext;
                 item.m_is_imported = is_imported_dir;
+                item.m_is_prefab = is_prefab_dir;
                 if (ext == ".json") {
                     fs::path sib_glb = p;
                     sib_glb.replace_extension(".glb");
@@ -637,10 +643,28 @@ int main(int argc, char** argv) {
             }
         };
 
+        scanFolder("assets/prefabs", false, true);
         scanFolder("assets/imported", true);
         scanFolder("assets", false);
     };
     refreshAssetBrowserList();
+
+    auto prefabSlug = [](const std::string& name) {
+        std::string slug;
+        for (const char ch : name) {
+            const unsigned char uc = static_cast<unsigned char>(ch);
+            if (std::isalnum(uc)) slug.push_back(static_cast<char>(std::tolower(uc)));
+            else if (!slug.empty() && slug.back() != '_') slug.push_back('_');
+        }
+        while (!slug.empty() && slug.back() == '_') slug.pop_back();
+        return slug.empty() ? std::string("prefab") : slug;
+    };
+    auto savePrefabToAssets = [&](const vg::VG_Prefab& pf) {
+        const std::string path = "assets/prefabs/" + prefabSlug(pf.m_name) + ".vgprefab";
+        asset_import_status_ok = vg::vg_savePrefabJson(path, pf);
+        asset_import_status_msg = asset_import_status_ok ? "Prefab guardado: " + path : "Error al guardar prefab: " + path;
+        refreshAssetBrowserList();
+    };
     vg::VG_VehicleDriveState vehicle_drive;
     bool skeleton_edit_mode = false;
     int32_t skel_tool = 0; // 0=Select/Move, 1=Add Node, 2=Connect, 3=Delete Beam
@@ -2607,6 +2631,20 @@ int main(int argc, char** argv) {
                     if (changed) {
                         applyEntityMaterial();
                     }
+                    if (ImGui::Button("Save Prefab")) {
+                        vg::VG_Prefab pf = vg::vg_makePrefabFromEntity(*sel);
+                        if (pf.m_kind == vg::VG_PrefabKind::Skeleton && pf.m_skeleton_path.empty()) {
+                            pf.m_skeleton_path = "assets/prefabs/" + prefabSlug(pf.m_name) + ".vgskel";
+                            const vg::VG_Skeleton exported = vg::vg_extractSkeletonFromEntity(
+                                sel->m_name, sel->m_mesh_path, particles, solver,
+                                sel->m_particle_begin, sel->m_particle_count,
+                                sel->m_dist_begin, sel->m_dist_count, sel->m_body_id
+                            );
+                            std::filesystem::create_directories("assets/prefabs");
+                            vg::vg_saveSkeletonJson(pf.m_skeleton_path, exported);
+                        }
+                        savePrefabToAssets(pf);
+                    }
                 }
 
                 // --- Skeleton Editor (Node-Beam) ---
@@ -2799,6 +2837,18 @@ int main(int argc, char** argv) {
                 ImGui::Checkbox("Show Armature Bones", &rig_preview.m_show_bones);
                 ImGui::TextDisabled("Preview Offset");
                 ImGui::DragFloat3("##RigOffset", &rig_preview.m_offset.x, 0.05f);
+                if (ImGui::Button("Save Rig Prefab")) {
+                    vg::VG_Prefab pf;
+                    pf.m_kind = vg::VG_PrefabKind::CharacterRig;
+                    pf.m_name = std::filesystem::path(rig_preview.m_asset.m_source_path).stem().string();
+                    if (pf.m_name.empty()) pf.m_name = "Character";
+                    pf.m_mesh_path = rig_preview.m_asset.m_source_path;
+                    pf.m_input_context = vg::VG_InputContext::OnFoot;
+                    pf.m_ragdoll_behavior = active_ragdoll.m_behavior;
+                    pf.m_walk_speed_mps = active_ragdoll.m_walk_speed_mps;
+                    pf.m_motor_strength = active_ragdoll.m_motor_strength;
+                    savePrefabToAssets(pf);
+                }
 
                 if (rig_preview.m_asset.hasArmature()) {
                     ImGui::Separator();
@@ -3058,13 +3108,44 @@ int main(int argc, char** argv) {
             }
             ImGui::Separator();
 
+            auto spawnPrefabAsset = [&](const std::string& rel) {
+                vg::VG_Prefab pf;
+                if (!vg::vg_loadPrefabJson(rel, pf)) {
+                    asset_import_status_ok = false;
+                    asset_import_status_msg = "Prefab invalido o corrupto: " + rel;
+                    return;
+                }
+                if (pf.m_kind == vg::VG_PrefabKind::CharacterRig) {
+                    loadCharacterRig(pf.m_mesh_path);
+                    if (rig_preview.m_active && active_ragdoll.m_active) {
+                        active_ragdoll.m_behavior = pf.m_ragdoll_behavior;
+                        active_ragdoll.m_walk_speed_mps = pf.m_walk_speed_mps;
+                        active_ragdoll.m_motor_strength = pf.m_motor_strength;
+                    }
+                    asset_import_status_ok = rig_preview.m_active;
+                    asset_import_status_msg = rig_preview.m_active ? "Rig prefab instanciado: " + pf.m_name : "No se pudo cargar el rig: " + pf.m_mesh_path;
+                    return;
+                }
+                resetGrab();
+                const vg::VG_Index new_id = vg::vg_spawnPrefabInScene(pf, {0.0f, 1.5f, 0.0f}, scene, particles, solver, rigid_bodies);
+                asset_import_status_ok = (new_id != vg::VG_INVALID_ENTITY_ID);
+                asset_import_status_msg = asset_import_status_ok ? "Prefab instanciado: " + pf.m_name : "No se pudo instanciar prefab (assets faltantes): " + rel;
+                if (asset_import_status_ok) scene.m_selected_id = new_id;
+            };
+
             auto renderAssetRow = [&](const VG_EditorAssetEntry& item) {
                 const std::string& ext = item.m_ext;
                 const std::string& rel = item.m_rel_path;
                 const std::string& fname = item.m_filename;
 
                 ImGui::PushID(rel.c_str());
-                if (ext == ".obj" || ext == ".glb" || ext == ".gltf") {
+                if (item.m_is_prefab) {
+                    ImGui::Text("[PREFAB] %s", fname.c_str());
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Spawn")) {
+                        spawnPrefabAsset(rel);
+                    }
+                } else if (ext == ".obj" || ext == ".glb" || ext == ".gltf") {
                     const char* badge = (ext == ".glb") ? "[GLB]" : ((ext == ".gltf") ? "[GLTF]" : "[OBJ]");
                     if (!last_imported_asset_path.empty() && rel == last_imported_asset_path) {
                         ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.60f, 1.0f), "[NEW] %s %s", badge, fname.c_str());
@@ -3128,15 +3209,23 @@ int main(int argc, char** argv) {
 
             vg::VG_Size imported_count = 0;
             vg::VG_Size builtin_count = 0;
+            vg::VG_Size prefab_count = 0;
             for (const auto& item : asset_browser_entries) {
-                if (item.m_is_imported) ++imported_count;
+                if (item.m_is_prefab) ++prefab_count;
+                else if (item.m_is_imported) ++imported_count;
                 else ++builtin_count;
             }
+
+            ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.40f, 1.0f), "Prefabs (assets/prefabs/ — %zu)", prefab_count);
+            for (const auto& item : asset_browser_entries) {
+                if (item.m_is_prefab) renderAssetRow(item);
+            }
+            ImGui::Separator();
 
             if (imported_count > 0) {
                 ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Imported (assets/imported/ — %zu)", imported_count);
                 for (const auto& item : asset_browser_entries) {
-                    if (item.m_is_imported) renderAssetRow(item);
+                    if (item.m_is_imported && !item.m_is_prefab) renderAssetRow(item);
                 }
                 ImGui::Separator();
             }
@@ -3144,7 +3233,7 @@ int main(int argc, char** argv) {
             if (builtin_count > 0) {
                 ImGui::TextDisabled("Built-in Assets (assets/ — %zu)", builtin_count);
                 for (const auto& item : asset_browser_entries) {
-                    if (!item.m_is_imported) renderAssetRow(item);
+                    if (!item.m_is_imported && !item.m_is_prefab) renderAssetRow(item);
                 }
             } else if (imported_count == 0) {
                 ImGui::TextDisabled("No hay assets en assets/ ni assets/imported/. Arrastra un .glb, .gltf u .obj.");

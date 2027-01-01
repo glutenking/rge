@@ -12,6 +12,7 @@
 #include "vg/vg_motion_graph.hpp"
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_particle_system.hpp"
+#include "vg/vg_prefab.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
 #include "vg/vg_scene_io.hpp"
@@ -3385,6 +3386,346 @@ void testAssetImporterGltfObjAndRigScaleOrientation() {
     );
 }
 
+static vg::VG_SignedIndex addSyntheticBone(
+    vg::VG_Armature& arm,
+    const char* name,
+    vg::VG_SignedIndex parent,
+    const vg::VG_Vec3& world_pos,
+    vg::VG_Real length_m
+) {
+    vg::VG_Bone b{};
+    b.m_name = name;
+    b.m_parent_bone = parent;
+    b.m_node_index = static_cast<vg::VG_Index>(arm.m_bones.size());
+    const vg::VG_Vec3 parent_pos = (parent >= 0 && static_cast<vg::VG_Size>(parent) < arm.m_bones.size())
+        ? arm.m_bones[static_cast<vg::VG_Size>(parent)].m_rest_world_head
+        : vg::VG_Vec3(0.0f);
+    b.m_rest_local_translation = world_pos - parent_pos;
+    b.m_rest_local_matrix = glm::translate(vg::VG_Mat4(1.0f), b.m_rest_local_translation);
+    b.m_inverse_bind_matrix = glm::translate(vg::VG_Mat4(1.0f), -world_pos);
+    b.m_rest_world_head = world_pos;
+    b.m_length_m = length_m;
+    arm.m_bones.push_back(b);
+    return static_cast<vg::VG_SignedIndex>(arm.m_bones.size() - 1);
+}
+
+static bool validateSyntheticHumanoidRetargeting(
+    const vg::VG_Armature& arm,
+    const char* tag
+) {
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(32);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    const bool built = vg::vg_buildBiomechRigFromArmature(arm, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    auto hasMuscle = [&](const char* exact_name) -> bool {
+        for (const vg::VG_MuscleFiberConstraint& m : biomech.m_muscles) {
+            if (m.m_name == exact_name) return true;
+        }
+        return false;
+    };
+    auto hasTendon = [&](const char* exact_name) -> bool {
+        for (const vg::VG_TendonConstraint& t : biomech.m_tendons) {
+            if (t.m_name == exact_name) return true;
+        }
+        return false;
+    };
+
+    const bool muscles_ok =
+        hasMuscle("Biceps_L") && hasMuscle("Biceps_R") &&
+        hasMuscle("Deltoid_L") && hasMuscle("Deltoid_R") &&
+        hasMuscle("ForearmFlexor_L") && hasMuscle("ForearmFlexor_R") &&
+        hasMuscle("HipFlexor_L") && hasMuscle("HipFlexor_R") &&
+        hasMuscle("Hamstring_L") && hasMuscle("Hamstring_R") &&
+        hasMuscle("Gastrocnemius_L") && hasMuscle("Gastrocnemius_R");
+    const bool tendons_ok =
+        hasTendon("BicepsDistalTendon_L") && hasTendon("BicepsDistalTendon_R") &&
+        hasTendon("PatellarTendon_L") && hasTendon("PatellarTendon_R") &&
+        hasTendon("AchillesTendon_L") && hasTendon("AchillesTendon_R") &&
+        hasTendon("NuchalTendon");
+
+    vg::VG_ActiveRagdollController ctrl;
+    const bool init_ok = ctrl.init(bodies, binding);
+
+    auto hasRole = [&](vg::VG_BoneRole role) -> bool {
+        return std::find(ctrl.m_roles.begin(), ctrl.m_roles.end(), role) != ctrl.m_roles.end();
+    };
+    const bool roles_ok =
+        ctrl.m_pelvis_bone >= 0 &&
+        ctrl.m_chest_bone >= 0 &&
+        ctrl.m_head_bone >= 0 &&
+        ctrl.m_foot_l_bone >= 0 &&
+        ctrl.m_foot_r_bone >= 0 &&
+        hasRole(vg::VG_BoneRole::UpperArmL) && hasRole(vg::VG_BoneRole::UpperArmR) &&
+        hasRole(vg::VG_BoneRole::ForearmL) && hasRole(vg::VG_BoneRole::ForearmR) &&
+        hasRole(vg::VG_BoneRole::HandL) && hasRole(vg::VG_BoneRole::HandR) &&
+        hasRole(vg::VG_BoneRole::ThighL) && hasRole(vg::VG_BoneRole::ThighR) &&
+        hasRole(vg::VG_BoneRole::ShinL) && hasRole(vg::VG_BoneRole::ShinR) &&
+        hasRole(vg::VG_BoneRole::FootL) && hasRole(vg::VG_BoneRole::FootR);
+
+    ctrl.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+    const vg::VG_Real sub_dt = vg::VG_DEFAULT_FIXED_DT_SEC / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    for (int f = 0; f < 60; ++f) {
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, sub_dt);
+            vg::vg_stepRigidBodiesWithConstraints(
+                bodies, {0.0f, -9.81f, 0.0f}, 0.0f, sub_dt, 1,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                    ctrl.solvePoseMotorsXPBD(rb, binding, h);
+                    biomech.solve(rb, h);
+                }
+            );
+        }
+    }
+
+    bool all_finite = true;
+    for (vg::VG_Size b = 0; b < bodies.size(); ++b) {
+        const vg::VG_Vec3 p = bodies.m_positions[b];
+        const vg::VG_Quat q = bodies.m_orientations[b];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+            !std::isfinite(q.w) || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z)) {
+            all_finite = false;
+            break;
+        }
+    }
+
+    vg::VG_Real max_sep = 0.0f;
+    for (const vg::VG_JointConstraint& j : biomech.m_joints) {
+        const vg::VG_Vec3 pa = bodies.m_positions[j.m_body_a] + bodies.m_orientations[j.m_body_a] * j.m_local_anchor_a;
+        const vg::VG_Vec3 pb = bodies.m_positions[j.m_body_b] + bodies.m_orientations[j.m_body_b] * j.m_local_anchor_b;
+        max_sep = std::max(max_sep, glm::length(pa - pb));
+    }
+
+    const bool ok =
+        built &&
+        bodies.size() == arm.boneCount() &&
+        biomech.m_joints.size() == (arm.boneCount() - 1) &&
+        muscles_ok &&
+        tendons_ok &&
+        init_ok &&
+        roles_ok &&
+        all_finite &&
+        max_sep < 0.06f;
+
+    if (!ok) {
+        std::printf("  [diag:%s] built=%d b=%zu j=%zu mus=%zu(%d) ten=%zu(%d) init=%d roles=%d fin=%d sep=%.4f\n",
+            tag, built ? 1 : 0, bodies.size(), biomech.m_joints.size(),
+            biomech.m_muscles.size(), muscles_ok ? 1 : 0,
+            biomech.m_tendons.size(), tendons_ok ? 1 : 0,
+            init_ok ? 1 : 0, roles_ok ? 1 : 0, all_finite ? 1 : 0, max_sep);
+    }
+    return ok;
+}
+
+void testMixamoSyntheticRigRetargeting() {
+    // Verify normalizer + alias table edge cases first
+    const bool norm_ok =
+        vg::vg_classifyBoneName("mixamorig:Hips") == vg::VG_BoneRole::Pelvis &&
+        vg::vg_classifyBoneName("mixamorig1:Spine2") == vg::VG_BoneRole::Chest &&
+        vg::vg_classifyBoneName("mixamorig:LeftUpLeg") == vg::VG_BoneRole::ThighL &&
+        vg::vg_classifyBoneName("mixamorig1:RightLeg") == vg::VG_BoneRole::ShinR &&
+        vg::vg_classifyBoneName("mixamorig:LeftArm") == vg::VG_BoneRole::UpperArmL &&
+        vg::vg_classifyBoneName("mixamorig:RightForeArm") == vg::VG_BoneRole::ForearmR &&
+        vg::vg_classifyBoneName("mixamorig:LeftToeBase") == vg::VG_BoneRole::ToeL &&
+        vg::vg_classifyBoneName("UpperArm_R") == vg::VG_BoneRole::UpperArmR;
+
+    vg::VG_Armature mixamo{};
+    const auto hips   = addSyntheticBone(mixamo, "mixamorig:Hips",          -1,     { 0.00f, 0.96f, 0.00f}, 0.14f);
+    const auto spine  = addSyntheticBone(mixamo, "mixamorig:Spine",         hips,   { 0.00f, 1.08f, 0.00f}, 0.14f);
+    const auto spine1 = addSyntheticBone(mixamo, "mixamorig1:Spine1",       spine,  { 0.00f, 1.22f, 0.00f}, 0.14f);
+    const auto spine2 = addSyntheticBone(mixamo, "mixamorig:Spine2",        spine1, { 0.00f, 1.36f, 0.00f}, 0.18f);
+    const auto neck   = addSyntheticBone(mixamo, "mixamorig:Neck",          spine2, { 0.00f, 1.54f, 0.00f}, 0.10f);
+    addSyntheticBone(mixamo, "mixamorig:Head",                              neck,   { 0.00f, 1.64f, 0.00f}, 0.19f);
+
+    const auto sh_l   = addSyntheticBone(mixamo, "mixamorig:LeftShoulder",  spine2, {-0.10f, 1.48f, 0.00f}, 0.10f);
+    const auto ua_l   = addSyntheticBone(mixamo, "mixamorig:LeftArm",       sh_l,   {-0.20f, 1.46f, 0.00f}, 0.28f);
+    const auto fa_l   = addSyntheticBone(mixamo, "mixamorig:LeftForeArm",   ua_l,   {-0.22f, 1.18f, 0.00f}, 0.25f);
+    addSyntheticBone(mixamo, "mixamorig:LeftHand",                          fa_l,   {-0.23f, 0.93f, 0.00f}, 0.15f);
+
+    const auto sh_r   = addSyntheticBone(mixamo, "mixamorig:RightShoulder", spine2, { 0.10f, 1.48f, 0.00f}, 0.10f);
+    const auto ua_r   = addSyntheticBone(mixamo, "mixamorig:RightArm",      sh_r,   { 0.20f, 1.46f, 0.00f}, 0.28f);
+    const auto fa_r   = addSyntheticBone(mixamo, "mixamorig:RightForeArm",  ua_r,   { 0.22f, 1.18f, 0.00f}, 0.25f);
+    addSyntheticBone(mixamo, "mixamorig:RightHand",                         fa_r,   { 0.23f, 0.93f, 0.00f}, 0.15f);
+
+    const auto th_l   = addSyntheticBone(mixamo, "mixamorig:LeftUpLeg",     hips,   {-0.10f, 0.92f, 0.00f}, 0.42f);
+    const auto shn_l  = addSyntheticBone(mixamo, "mixamorig:LeftLeg",       th_l,   {-0.10f, 0.50f, 0.00f}, 0.41f);
+    const auto ft_l   = addSyntheticBone(mixamo, "mixamorig:LeftFoot",      shn_l,  {-0.10f, 0.09f, 0.00f}, 0.19f);
+    addSyntheticBone(mixamo, "mixamorig:LeftToeBase",                       ft_l,   {-0.10f, 0.04f, 0.16f}, 0.08f);
+
+    const auto th_r   = addSyntheticBone(mixamo, "mixamorig:RightUpLeg",    hips,   { 0.10f, 0.92f, 0.00f}, 0.42f);
+    const auto shn_r  = addSyntheticBone(mixamo, "mixamorig:RightLeg",      th_r,   { 0.10f, 0.50f, 0.00f}, 0.41f);
+    const auto ft_r   = addSyntheticBone(mixamo, "mixamorig:RightFoot",     shn_r,  { 0.10f, 0.09f, 0.00f}, 0.19f);
+    addSyntheticBone(mixamo, "mixamorig:RightToeBase",                      ft_r,   { 0.10f, 0.04f, 0.16f}, 0.08f);
+
+    const bool rig_ok = validateSyntheticHumanoidRetargeting(mixamo, "mixamo");
+    check(norm_ok && rig_ok, "mixamo_synthetic_rig_retargeting", "(Mixamo bone alias mapping, biomech rig, or active ragdoll init/sim failed)");
+}
+
+void testRigifySyntheticRigRetargeting() {
+    const bool norm_ok =
+        vg::vg_classifyBoneName("Armature|DEF-pelvis") == vg::VG_BoneRole::Pelvis &&
+        vg::vg_classifyBoneName("DEF-spine.001") == vg::VG_BoneRole::Spine &&
+        vg::vg_classifyBoneName("DEF-spine.003") == vg::VG_BoneRole::Chest &&
+        vg::vg_classifyBoneName("ORG-spine.004") == vg::VG_BoneRole::Neck &&
+        vg::vg_classifyBoneName("MCH-spine.006") == vg::VG_BoneRole::Head &&
+        vg::vg_classifyBoneName("DEF-upper_arm.L") == vg::VG_BoneRole::UpperArmL &&
+        vg::vg_classifyBoneName("ORG-forearm.R") == vg::VG_BoneRole::ForearmR &&
+        vg::vg_classifyBoneName("DEF-thigh.L") == vg::VG_BoneRole::ThighL &&
+        vg::vg_classifyBoneName("DEF-shin.R") == vg::VG_BoneRole::ShinR &&
+        vg::vg_classifyBoneName("DEF-toe.L") == vg::VG_BoneRole::ToeL;
+
+    vg::VG_Armature rigify{};
+    const auto pelvis = addSyntheticBone(rigify, "Armature|DEF-pelvis", -1,     { 0.00f, 0.96f, 0.00f}, 0.14f);
+    const auto sp0    = addSyntheticBone(rigify, "DEF-spine",           pelvis, { 0.00f, 1.06f, 0.00f}, 0.11f);
+    const auto sp1    = addSyntheticBone(rigify, "DEF-spine.001",       sp0,    { 0.00f, 1.17f, 0.00f}, 0.11f);
+    const auto sp2    = addSyntheticBone(rigify, "DEF-spine.002",       sp1,    { 0.00f, 1.28f, 0.00f}, 0.11f);
+    const auto sp3    = addSyntheticBone(rigify, "DEF-spine.003",       sp2,    { 0.00f, 1.39f, 0.00f}, 0.15f);
+    const auto sp4    = addSyntheticBone(rigify, "DEF-spine.004",       sp3,    { 0.00f, 1.54f, 0.00f}, 0.10f);
+    addSyntheticBone(rigify, "DEF-spine.006",                           sp4,    { 0.00f, 1.64f, 0.00f}, 0.19f);
+
+    const auto sh_l   = addSyntheticBone(rigify, "DEF-shoulder.L",      sp3,    {-0.10f, 1.48f, 0.00f}, 0.10f);
+    const auto ua_l   = addSyntheticBone(rigify, "DEF-upper_arm.L",     sh_l,   {-0.20f, 1.46f, 0.00f}, 0.28f);
+    const auto fa_l   = addSyntheticBone(rigify, "DEF-forearm.L",       ua_l,   {-0.22f, 1.18f, 0.00f}, 0.25f);
+    addSyntheticBone(rigify, "DEF-hand.L",                              fa_l,   {-0.23f, 0.93f, 0.00f}, 0.15f);
+
+    const auto sh_r   = addSyntheticBone(rigify, "ORG-shoulder.R",      sp3,    { 0.10f, 1.48f, 0.00f}, 0.10f);
+    const auto ua_r   = addSyntheticBone(rigify, "MCH-upper_arm.R",     sh_r,   { 0.20f, 1.46f, 0.00f}, 0.28f);
+    const auto fa_r   = addSyntheticBone(rigify, "DEF-forearm.R",       ua_r,   { 0.22f, 1.18f, 0.00f}, 0.25f);
+    addSyntheticBone(rigify, "DEF-hand.R",                              fa_r,   { 0.23f, 0.93f, 0.00f}, 0.15f);
+
+    const auto th_l   = addSyntheticBone(rigify, "DEF-thigh.L",         pelvis, {-0.10f, 0.92f, 0.00f}, 0.42f);
+    const auto shn_l  = addSyntheticBone(rigify, "DEF-shin.L",          th_l,   {-0.10f, 0.50f, 0.00f}, 0.41f);
+    const auto ft_l   = addSyntheticBone(rigify, "DEF-foot.L",          shn_l,  {-0.10f, 0.09f, 0.00f}, 0.19f);
+    addSyntheticBone(rigify, "DEF-toe.L",                               ft_l,   {-0.10f, 0.04f, 0.16f}, 0.08f);
+
+    const auto th_r   = addSyntheticBone(rigify, "DEF-thigh.R",         pelvis, { 0.10f, 0.92f, 0.00f}, 0.42f);
+    const auto shn_r  = addSyntheticBone(rigify, "DEF-shin.R",          th_r,   { 0.10f, 0.50f, 0.00f}, 0.41f);
+    const auto ft_r   = addSyntheticBone(rigify, "DEF-foot.R",          shn_r,  { 0.10f, 0.09f, 0.00f}, 0.19f);
+    addSyntheticBone(rigify, "DEF-toe.R",                               ft_r,   { 0.10f, 0.04f, 0.16f}, 0.08f);
+
+    const bool rig_ok = validateSyntheticHumanoidRetargeting(rigify, "rigify");
+    check(norm_ok && rig_ok, "rigify_synthetic_rig_retargeting", "(Rigify bone alias mapping, biomech rig, or active ragdoll init/sim failed)");
+}
+
+static void testPrefabPhysicalRoundtripSpawnAndCorrupt() {
+    namespace fs = std::filesystem;
+    const std::string path = "vg_test_phys.vgprefab";
+
+    vg::VG_Prefab src;
+    src.m_name = "Crash \"Crate\"";
+    src.m_kind = vg::VG_PrefabKind::RigidBox;
+    src.m_body_type = vg::VG_BodyType::RigidBody;
+    src.m_flags = vg::VG_BODY_FLAG_GRAVITY | vg::VG_BODY_FLAG_COLLIDE_GROUND;
+    src.m_half_extents = {0.3f, 0.2f, 0.6f};
+    src.m_orientation = glm::normalize(vg::VG_Quat(0.9f, 0.1f, 0.3f, 0.2f));
+    src.m_material = vg::vg_materialCrashMetal();
+    src.m_material.m_mass_kg = 7.25f;
+    src.m_material.m_distance_compliance = 0.00123f;
+    src.m_material.m_restitution = 0.42f;
+    src.m_material.m_static_friction = 0.81f;
+    src.m_material.m_dynamic_friction = 0.37f;
+    src.m_material.m_yield_strain = 0.05f;
+    src.m_material.m_break_strain = 0.33f;
+    src.m_material.m_linear_damping = 0.9991f;
+    src.m_material.m_angular_damping = 0.975f;
+
+    check(vg::vg_savePrefabJson(path, src), "Prefab: guardar .vgprefab fisico");
+    vg::VG_Prefab dst;
+    const bool loaded = vg::vg_loadPrefabJson(path, dst);
+    check(loaded, "Prefab: cargar .vgprefab fisico");
+    const bool same =
+        dst.m_name == src.m_name && dst.m_kind == src.m_kind && dst.m_flags == src.m_flags &&
+        std::abs(dst.m_half_extents.z - 0.6f) < 1e-5f &&
+        std::abs(glm::dot(dst.m_orientation, src.m_orientation)) > 0.9999f &&
+        std::abs(dst.m_material.m_mass_kg - 7.25f) < 1e-5f &&
+        std::abs(dst.m_material.m_distance_compliance - 0.00123f) < 1e-7f &&
+        std::abs(dst.m_material.m_restitution - 0.42f) < 1e-5f &&
+        std::abs(dst.m_material.m_static_friction - 0.81f) < 1e-5f &&
+        std::abs(dst.m_material.m_dynamic_friction - 0.37f) < 1e-5f &&
+        std::abs(dst.m_material.m_yield_strain - 0.05f) < 1e-5f &&
+        std::abs(dst.m_material.m_break_strain - 0.33f) < 1e-5f &&
+        std::abs(dst.m_material.m_linear_damping - 0.9991f) < 1e-5f &&
+        std::abs(dst.m_material.m_angular_damping - 0.975f) < 1e-5f;
+    check(same, "Prefab: round-trip conserva material XPBD, flags y geometria");
+
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    vg::VG_XpbdSolver solver;
+    vg::VG_RigidBodySystem rigid;
+    const vg::VG_Index id = vg::vg_spawnPrefabInScene(dst, {1.0f, 2.0f, 3.0f}, scene, particles, solver, rigid);
+    const vg::VG_Entity* e = scene.findEntity(id);
+    check(e != nullptr && e->m_rigid_index >= 0 && rigid.size() == 1 &&
+          e->m_name == src.m_name && e->m_descriptor.m_flags == src.m_flags &&
+          std::abs(e->m_descriptor.m_material.m_mass_kg - 7.25f) < 1e-5f &&
+          std::abs(e->m_initial_position.y - 2.0f) < 1e-5f,
+          "Prefab: vg_spawnPrefabInScene crea entidad con parametros guardados");
+
+    // Spawn de un CharacterRig no instancia nada en escena (lo hace el editor)
+    vg::VG_Prefab rig_p = dst;
+    rig_p.m_kind = vg::VG_PrefabKind::CharacterRig;
+    check(vg::vg_spawnPrefabInScene(rig_p, {0, 0, 0}, scene, particles, solver, rigid) == vg::VG_INVALID_ENTITY_ID &&
+          scene.m_entities.size() == 1, "Prefab: CharacterRig no se instancia en escena");
+
+    // Round-trip desde entidad real
+    const vg::VG_Prefab from_ent = vg::vg_makePrefabFromEntity(*e);
+    check(from_ent.m_kind == vg::VG_PrefabKind::RigidBox && from_ent.m_name == src.m_name,
+          "Prefab: vg_makePrefabFromEntity detecta RigidBox");
+
+    // JSON corrupto / sin kind / sin name: false y sin mutar
+    auto writeText = [&](const std::string& txt) { std::ofstream o(path, std::ios::binary | std::ios::trunc); o << txt; };
+    vg::VG_Prefab sentinel;
+    sentinel.m_name = "SENTINEL";
+    sentinel.m_material.m_mass_kg = 99.0f;
+    bool all_reject = true;
+    const char* bad_docs[] = {
+        "{ this is not json",
+        "",
+        "{\"kind\": \"RigidBox\", \"name\": \"x\"",
+        "{\"name\": \"NoKind\", \"mass\": 3}",
+        "{\"kind\": \"RigidBox\", \"mass\": 3}",
+        "{\"kind\": \"Bogus\", \"name\": \"x\"}"
+    };
+    const vg::VG_Size scene_entities_before = scene.m_entities.size();
+    for (const char* doc : bad_docs) {
+        writeText(doc);
+        if (vg::vg_loadPrefabJson(path, sentinel)) all_reject = false;
+    }
+    check(all_reject && sentinel.m_name == "SENTINEL" && sentinel.m_material.m_mass_kg == 99.0f &&
+          scene.m_entities.size() == scene_entities_before && !vg::vg_loadPrefabJson("no_such_file.vgprefab", sentinel),
+          "Prefab: JSON corrupto o sin kind/name devuelve false sin mutar");
+
+    std::error_code ec;
+    fs::remove(path, ec);
+}
+
+static void testPrefabCharacterRigRoundtrip() {
+    namespace fs = std::filesystem;
+    const std::string path = "vg_test_rig.vgprefab";
+    vg::VG_Prefab src;
+    src.m_name = "Brisa";
+    src.m_kind = vg::VG_PrefabKind::CharacterRig;
+    src.m_mesh_path = "assets/imported/brisa.glb";
+    src.m_input_context = vg::VG_InputContext::OnFoot;
+    src.m_ragdoll_behavior = vg::VG_RagdollBehavior::WalkCycle;
+    src.m_walk_speed_mps = 2.65f;
+    src.m_motor_strength = 1.4f;
+
+    check(vg::vg_savePrefabJson(path, src), "Prefab: guardar CharacterRig");
+    vg::VG_Prefab dst;
+    check(vg::vg_loadPrefabJson(path, dst) &&
+          dst.m_kind == vg::VG_PrefabKind::CharacterRig &&
+          dst.m_name == "Brisa" &&
+          dst.m_mesh_path == "assets/imported/brisa.glb" &&
+          dst.m_input_context == vg::VG_InputContext::OnFoot &&
+          dst.m_ragdoll_behavior == vg::VG_RagdollBehavior::WalkCycle &&
+          std::abs(dst.m_walk_speed_mps - 2.65f) < 1e-5f &&
+          std::abs(dst.m_motor_strength - 1.4f) < 1e-5f,
+          "Prefab: round-trip CharacterRig (malla, contexto de entrada y ragdoll)");
+    std::error_code ec;
+    fs::remove(path, ec);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -3440,9 +3781,13 @@ int main(int argc, char** argv) {
     testInputActionMapAndSerialization();
     testVehicleInputFromMapAndContextIsolation();
     testAssetImporterGltfObjAndRigScaleOrientation();
+    testMixamoSyntheticRigRetargeting();
+    testRigifySyntheticRigRetargeting();
+    testPrefabPhysicalRoundtripSpawnAndCorrupt();
+    testPrefabCharacterRigRoundtrip();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (50/50)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (54/54)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

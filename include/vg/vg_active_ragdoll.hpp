@@ -22,27 +22,6 @@ enum class VG_RagdollBehavior : uint8_t {
     ImpactBrace  = 3  // Postura defensiva de protección ante impactos/caída
 };
 
-enum class VG_BoneRole : uint8_t {
-    Other = 0,
-    Pelvis,
-    Spine,
-    Chest,
-    Neck,
-    Head,
-    UpperArmL,
-    ForearmL,
-    HandL,
-    UpperArmR,
-    ForearmR,
-    HandR,
-    ThighL,
-    ShinL,
-    FootL,
-    ThighR,
-    ShinR,
-    FootR
-};
-
 // Modificadores de postura y composición por capas para derivar nuevos movimientos (sigilo, trote, guardia, saludo, sentarse, tumbarse, saltar...)
 struct VG_RagdollPoseModifiers {
     VG_Real m_crouch_m = 0.0f;            // [0..0.55 m] descenso de pelvis + flexión rodilla/cadera
@@ -124,26 +103,12 @@ public:
         m_downed_timer_sec = 0.0f;
     }
 
-    static bool isLeftBoneName(const std::string& lname) {
-        const auto endsWith = [&](const char* sfx) {
-            const std::size_t sl = std::char_traits<char>::length(sfx);
-            return lname.size() >= sl && lname.compare(lname.size() - sl, sl, sfx) == 0;
-        };
-        if (endsWith("_l") || endsWith(".l") || endsWith("-l")) return true;
-        if (lname.find("left") != std::string::npos) return true;
-        if (lname.find("_l_") != std::string::npos || lname.find(".l.") != std::string::npos) return true;
-        return false;
+    static bool isLeftBoneName(const std::string& name) {
+        return vg_normalizeBoneName(name).m_side == VG_BoneSide::Left;
     }
 
-    static bool isRightBoneName(const std::string& lname) {
-        const auto endsWith = [&](const char* sfx) {
-            const std::size_t sl = std::char_traits<char>::length(sfx);
-            return lname.size() >= sl && lname.compare(lname.size() - sl, sl, sfx) == 0;
-        };
-        if (endsWith("_r") || endsWith(".r") || endsWith("-r")) return true;
-        if (lname.find("right") != std::string::npos) return true;
-        if (lname.find("_r_") != std::string::npos || lname.find(".r.") != std::string::npos) return true;
-        return false;
+    static bool isRightBoneName(const std::string& name) {
+        return vg_normalizeBoneName(name).m_side == VG_BoneSide::Right;
     }
 
     bool init(const VG_RigidBodySystem& bodies, const VG_BiomechRigBinding& binding) {
@@ -159,6 +124,8 @@ public:
         VG_Real min_bottom_y = 1e30f;
         VG_Real pelvis_world_y = 0.0f;
         VG_Size tpose_arm_votes = 0;
+        VG_SignedIndex fallback_root_bone = -1;
+        VG_SignedIndex fallback_spine_bone = -1;
 
         for (VG_Size i = 0; i < n; ++i) {
             const VG_Index rb = binding.m_bone_to_rigid[i];
@@ -172,52 +139,65 @@ public:
                     std::abs(rot[2].y) * he.z;
                 min_bottom_y = std::min(min_bottom_y, bodies.m_positions[rb].y - whe_y);
             }
-            const std::string lname = (i < binding.m_bone_names.size())
-                ? detail::toLowerCopy(binding.m_bone_names[i]) : "";
-            const bool is_l = isLeftBoneName(lname);
-            const bool is_r = isRightBoneName(lname);
 
-            if (lname.find("pelvis") != std::string::npos || lname.find("hips") != std::string::npos ||
-                (m_pelvis_bone < 0 && lname == "root")) {
-                m_roles[i] = VG_BoneRole::Pelvis;
-                m_pelvis_bone = static_cast<VG_SignedIndex>(i);
-                if (rb < bodies.size()) pelvis_world_y = bodies.m_positions[rb].y;
-            } else if (lname.find("spine") != std::string::npos) {
-                m_roles[i] = VG_BoneRole::Spine;
-            } else if (lname.find("chest") != std::string::npos || lname.find("torso") != std::string::npos) {
-                m_roles[i] = VG_BoneRole::Chest;
-                m_chest_bone = static_cast<VG_SignedIndex>(i);
-            } else if (lname.find("neck") != std::string::npos) {
-                m_roles[i] = VG_BoneRole::Neck;
-            } else if (lname.find("head") != std::string::npos) {
-                m_roles[i] = VG_BoneRole::Head;
-                m_head_bone = static_cast<VG_SignedIndex>(i);
-            } else if (lname.find("upperarm") != std::string::npos || lname.find("upper_arm") != std::string::npos) {
-                m_roles[i] = is_l ? VG_BoneRole::UpperArmL : (is_r ? VG_BoneRole::UpperArmR : VG_BoneRole::Other);
-                if (rb < bodies.size()) {
-                    const VG_Vec3 arm_dir = bodies.m_orientations[rb] * VG_Vec3(0.0f, 1.0f, 0.0f);
-                    if (std::abs(arm_dir.y) < 0.5f) {
-                        ++tpose_arm_votes;
-                        if (std::abs(arm_dir.x) > 0.3f) {
-                            if (m_roles[i] == VG_BoneRole::UpperArmL) {
-                                m_tpose_drop_sign_l = (arm_dir.x < 0.0f) ? 1.0f : -1.0f;
-                            } else if (m_roles[i] == VG_BoneRole::UpperArmR) {
-                                m_tpose_drop_sign_r = (arm_dir.x < 0.0f) ? 1.0f : -1.0f;
+            const std::string_view bname = (i < binding.m_bone_names.size())
+                ? std::string_view(binding.m_bone_names[i]) : std::string_view{};
+            const VG_BoneRole role = vg_classifyBoneName(bname);
+            m_roles[i] = role;
+
+            if (fallback_root_bone < 0 && vg_normalizeBoneName(bname).m_base_name == "root") {
+                fallback_root_bone = static_cast<VG_SignedIndex>(i);
+            }
+
+            switch (role) {
+                case VG_BoneRole::Pelvis:
+                    m_pelvis_bone = static_cast<VG_SignedIndex>(i);
+                    if (rb < bodies.size()) pelvis_world_y = bodies.m_positions[rb].y;
+                    break;
+                case VG_BoneRole::Spine:
+                    if (fallback_spine_bone < 0) fallback_spine_bone = static_cast<VG_SignedIndex>(i);
+                    break;
+                case VG_BoneRole::Chest:
+                    m_chest_bone = static_cast<VG_SignedIndex>(i);
+                    break;
+                case VG_BoneRole::Head:
+                    m_head_bone = static_cast<VG_SignedIndex>(i);
+                    break;
+                case VG_BoneRole::UpperArmL:
+                case VG_BoneRole::UpperArmR:
+                    if (rb < bodies.size()) {
+                        const VG_Vec3 arm_dir = bodies.m_orientations[rb] * VG_Vec3(0.0f, 1.0f, 0.0f);
+                        if (std::abs(arm_dir.y) < 0.5f) {
+                            ++tpose_arm_votes;
+                            if (std::abs(arm_dir.x) > 0.3f) {
+                                if (role == VG_BoneRole::UpperArmL) {
+                                    m_tpose_drop_sign_l = (arm_dir.x < 0.0f) ? 1.0f : -1.0f;
+                                } else {
+                                    m_tpose_drop_sign_r = (arm_dir.x < 0.0f) ? 1.0f : -1.0f;
+                                }
                             }
                         }
                     }
-                }
-            } else if (lname.find("forearm") != std::string::npos || lname.find("lowerarm") != std::string::npos || lname.find("lower_arm") != std::string::npos) {
-                m_roles[i] = is_l ? VG_BoneRole::ForearmL : (is_r ? VG_BoneRole::ForearmR : VG_BoneRole::Other);
-            } else if (lname.find("hand") != std::string::npos) {
-                m_roles[i] = is_l ? VG_BoneRole::HandL : (is_r ? VG_BoneRole::HandR : VG_BoneRole::Other);
-            } else if (lname.find("thigh") != std::string::npos || lname.find("upperleg") != std::string::npos || lname.find("upper_leg") != std::string::npos) {
-                m_roles[i] = is_l ? VG_BoneRole::ThighL : (is_r ? VG_BoneRole::ThighR : VG_BoneRole::Other);
-            } else if (lname.find("shin") != std::string::npos || lname.find("lowerleg") != std::string::npos || lname.find("lower_leg") != std::string::npos || lname.find("calf") != std::string::npos) {
-                m_roles[i] = is_l ? VG_BoneRole::ShinL : (is_r ? VG_BoneRole::ShinR : VG_BoneRole::Other);
-            } else if (lname.find("foot") != std::string::npos) {
-                if (is_l) { m_roles[i] = VG_BoneRole::FootL; m_foot_l_bone = static_cast<VG_SignedIndex>(i); }
-                else if (is_r) { m_roles[i] = VG_BoneRole::FootR; m_foot_r_bone = static_cast<VG_SignedIndex>(i); }
+                    break;
+                case VG_BoneRole::FootL:
+                    m_foot_l_bone = static_cast<VG_SignedIndex>(i);
+                    break;
+                case VG_BoneRole::FootR:
+                    m_foot_r_bone = static_cast<VG_SignedIndex>(i);
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        // Fallback for rigs without explicit Pelvis/Hips (e.g. root-only or Rigify DEF-spine root)
+        if (m_pelvis_bone < 0) {
+            const VG_SignedIndex fb = (fallback_spine_bone >= 0) ? fallback_spine_bone : fallback_root_bone;
+            if (fb >= 0 && static_cast<VG_Size>(fb) < n) {
+                m_pelvis_bone = fb;
+                m_roles[static_cast<VG_Size>(fb)] = VG_BoneRole::Pelvis;
+                const VG_Index rb = binding.m_bone_to_rigid[static_cast<VG_Size>(fb)];
+                if (rb < bodies.size()) pelvis_world_y = bodies.m_positions[rb].y;
             }
         }
 

@@ -101,6 +101,6 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 ## Hito 21: Modo Playtest y Control de Entidades (Completado)
 - [x] `feat/entity-possession-playtest`: modo `[POSSESS]` en `vg_editor` que aísla el foco (bloquea gizmos `W/E/R`), añade cámara de seguimiento con colisión BVH y permite controlar en vivo personajes (`VG_ActiveRagdollController` / `VG_MotionGraph`), vehículos (`vg_vehicle.hpp`) y objetos físicos mediante `VG_InputMap`.
 
-## Hito 22: Pipeline de Importación de Assets (Blender / Estándar)
+## Hito 22: Pipeline de Importación de Assets (Blender / Estándar) (Completado)
 - [x] `feat/asset-importer-dragdrop`: soporte Drag & Drop de `.glb`/`.gltf`/`.obj` en `vg_editor` con copia a `assets/imported/`, ajustes de escala/orientación y refresco automático del panel Assets.
-- [ ] `feat/rig-retargeting-prefabs`: tabla de alias de huesos en `vg_buildBiomechRigFromArmature()` para rigs estándar de Blender Rigify y Mixamo, y guardado/carga de entidades configuradas (`.vgprefab`).
+- [x] `feat/rig-retargeting-prefabs`: tabla de alias de huesos en `vg_buildBiomechRigFromArmature()` para rigs estándar de Blender Rigify y Mixamo, y guardado/carga de entidades configuradas (`.vgprefab`, `include/vg/vg_prefab.hpp`: entidades físicas y `CharacterRig`; botones `Save Prefab` / `Save Rig Prefab` y sección `Prefabs` en el panel Assets).
