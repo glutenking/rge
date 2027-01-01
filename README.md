@@ -69,7 +69,8 @@ ctest --test-dir build -C Release --output-on-failure
 | **Mover cámara orbital** | Mantener **clic derecho** + arrastrar ratón |
 | **Zoom de cámara** | **Rueda del ratón** |
 | **Desplazar cámara (pan)** | **`W` / `A` / `S` / `D`** (con el ratón sobre *Viewport*) |
-| **Conducir vehículo seleccionado** | **`Flechas`** + **`B`** (freno de mano) con *Drive Selected Car* activo |
+| **Conducir vehículo seleccionado** | **`W`/`A`/`S`/`D`** o **Flechas** + **`B`/`Space`** (freno de mano, vía `VG_InputMap`) con *Drive Selected Car* activo |
+| **Modo `[POSSESS]` (Playtest en vivo)** | Botón **`Possess`** / **`Possess Vehicle`** / **`Possess Character`** en *Inspector*; salir con **`Esc`**. Bloquea `ImGuizmo` (`W/E/R`) y selección por clic, y activa cámara 3ª persona con colisión por raycast contra el BVH de nivel. |
 | **Agarrar / arrastrar en `[PLAY]`** | **Clic izquierdo** + arrastrar sobre cajas rígidas o nodos (`[P]` para anclar nodo) |
 | **Grabar clip visual de depuración** | **`F9`** (4 s), **`Shift + F9`** (10 s) en `captures/session_NNN/` |
 | **Captura instantánea PNG** | **`F10`** o botón **`Captura [F10]`** |

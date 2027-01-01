@@ -3185,6 +3185,51 @@ void testInputActionMapAndSerialization() {
     );
 }
 
+void testVehicleInputFromMapAndContextIsolation() {
+    vg::VG_InputMap input;
+    input.setContext(vg::VG_InputContext::Vehicle);
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::W, true);
+    input.setKeyState(vg::VG_KeyCode::D, true);
+    input.setKeyState(vg::VG_KeyCode::B, true);
+    input.update();
+
+    const vg::VG_VehicleInput vi = vg::vg_vehicleInputFromMap(input);
+    const bool drive_ok =
+        std::abs(vi.m_throttle - 1.0f) < 1e-5f &&
+        std::abs(vi.m_steer - 1.0f) < 1e-5f &&
+        vi.m_handbrake;
+
+    // En otro contexto (ej. OnFoot) las acciones de vehículo deben permanecer a cero
+    input.setContext(vg::VG_InputContext::OnFoot);
+    input.update();
+    const vg::VG_VehicleInput isolated = vg::vg_vehicleInputFromMap(input);
+    const bool isolated_ok =
+        std::abs(isolated.m_throttle) < 1e-5f &&
+        std::abs(isolated.m_steer) < 1e-5f &&
+        !isolated.m_handbrake;
+
+    // Remapeo personalizado de Throttle y SteerLeft
+    input.setContext(vg::VG_InputContext::Vehicle);
+    input.setBinding(vg::VG_InputAction::BrakeReverse, vg::VG_KeyCode::K, vg::VG_KeyCode::None);
+    input.setBinding(vg::VG_InputAction::SteerLeft, vg::VG_KeyCode::J, vg::VG_KeyCode::None);
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::K, true);
+    input.setKeyState(vg::VG_KeyCode::J, true);
+    input.update();
+    const vg::VG_VehicleInput remapped = vg::vg_vehicleInputFromMap(input);
+    const bool remap_ok =
+        std::abs(remapped.m_throttle + 1.0f) < 1e-5f &&
+        std::abs(remapped.m_steer + 1.0f) < 1e-5f &&
+        !remapped.m_handbrake;
+
+    check(
+        drive_ok && isolated_ok && remap_ok,
+        "vehicle_input_from_map_and_context_isolation",
+        "(vg_vehicleInputFromMap mapping, context isolation, or custom binding failed)"
+    );
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -3238,9 +3283,10 @@ int main(int argc, char** argv) {
     testBasicAnimPresetsAndPoseCapture();
     testMotionGraphRemoveAllAndRecover();
     testInputActionMapAndSerialization();
+    testVehicleInputFromMapAndContextIsolation();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (48/48)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (49/49)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

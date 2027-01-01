@@ -419,6 +419,7 @@ int main(int argc, char** argv) {
 
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
     InitWindow(1600, 900, "motorvg Editor — Clysm Physics Studio");
+    SetExitKey(KEY_NULL);
     SetTargetFPS(120);
 
     rlImGuiSetup(true);
@@ -452,6 +453,12 @@ int main(int argc, char** argv) {
     int rebinding_action = -1;
     bool rebinding_secondary = false;
     std::string controls_status_msg;
+    bool possess_active = false;
+    vg::VG_Index possess_entity_id = vg::VG_INVALID_ENTITY_ID;
+    vg::VG_InputContext possess_context = vg::VG_InputContext::Global;
+    vg::VG_Real possess_cam_dist_m = 4.5f;
+    vg::VG_Real possess_cam_height_m = 0.7f;
+    vg::VG_Real possess_jump_cooldown_sec = 0.0f;
     vg::VG_AnimationClip anim_clip;
     bool anim_recording = false;
     bool anim_playing_back = false;
@@ -756,6 +763,12 @@ int main(int argc, char** argv) {
         biomech_system.clear();
         biomech_binding.clear();
         biomech_flesh.clear();
+        if (possess_active && possess_context == vg::VG_InputContext::OnFoot) {
+            possess_active = false;
+            possess_entity_id = vg::VG_INVALID_ENTITY_ID;
+            possess_context = vg::VG_InputContext::Global;
+            input_map.setContext(vg::VG_InputContext::Global);
+        }
         active_ragdoll.clear();
         rig_preview.m_active = false;
         rig_preview_gpu.unload();
@@ -988,7 +1001,67 @@ int main(int argc, char** argv) {
 
     while (!WindowShouldClose()) {
         const vg::VG_Real frame_dt_sec = std::min(GetFrameTime(), 0.25f);
+        if (possess_jump_cooldown_sec > 0.0f) {
+            possess_jump_cooldown_sec = std::max(0.0f, possess_jump_cooldown_sec - frame_dt_sec);
+        }
+        auto exitPossess = [&]() {
+            if (!possess_active) return;
+            if (possess_context == vg::VG_InputContext::Vehicle) {
+                drive_mode = false;
+            }
+            possess_active = false;
+            possess_entity_id = vg::VG_INVALID_ENTITY_ID;
+            possess_context = vg::VG_InputContext::Global;
+            input_map.setContext(vg::VG_InputContext::Global);
+        };
+        auto enterPossess = [&](vg::VG_InputContext ctx, vg::VG_Index ent_id) {
+            possess_active = true;
+            possess_context = ctx;
+            possess_entity_id = ent_id;
+            input_map.setContext(ctx);
+            skeleton_edit_mode = false;
+            connect_node_a = -1;
+            grabbed_part_idx = -1;
+            grabbed_rigid_idx = -1;
+            if (!is_playing) {
+                if (!has_play_snapshot) {
+                    capturePlaySnapshot();
+                }
+                is_playing = true;
+            }
+            if (ctx == vg::VG_InputContext::Vehicle) {
+                scene.m_selected_id = ent_id;
+                drive_mode = true;
+                if (const vg::VG_Entity* ent = scene.findEntity(ent_id)) {
+                    if (ent->m_particle_count > 0 && vehicle_drive.m_entity_id != ent->m_id) {
+                        vg::vg_initVehicleDrive(vehicle_drive, ent->m_id, ent->m_particle_begin, ent->m_particle_count, particles);
+                    }
+                }
+                possess_cam_dist_m = 6.2f;
+                possess_cam_height_m = 1.05f;
+            } else if (ctx == vg::VG_InputContext::OnFoot) {
+                drive_mode = false;
+                if (biomech_binding.m_active) {
+                    active_ragdoll.m_active = true;
+                    rigid_bodies.wakeAll();
+                }
+                possess_cam_dist_m = 3.6f;
+                possess_cam_height_m = 0.65f;
+            } else if (ctx == vg::VG_InputContext::Object) {
+                drive_mode = false;
+                scene.m_selected_id = ent_id;
+                possess_cam_dist_m = 4.6f;
+                possess_cam_height_m = 0.45f;
+            }
+        };
+        if (possess_active) {
+            input_map.setContext(possess_context);
+        }
         vg::vg_pollRaylibInput(input_map);
+
+        if (rebinding_action < 0 && possess_active && IsKeyPressed(KEY_ESCAPE)) {
+            exitPossess();
+        }
 
         if (rebinding_action >= 0) {
             const vg::VG_KeyCode captured = vg::vg_capturePressedRaylibKey();
@@ -1021,7 +1094,7 @@ int main(int argc, char** argv) {
         }
         const bool hotkey_single_shot = IsKeyPressed(KEY_F10);
         bool trigger_single_shot = hotkey_single_shot;
-        if (!io.WantTextInput) {
+        if (!io.WantTextInput && !possess_active) {
             if (IsKeyPressed(KEY_SPACE)) {
                 if (!is_playing && !has_play_snapshot) {
                     capturePlaySnapshot();
@@ -1056,15 +1129,72 @@ int main(int argc, char** argv) {
             playback_flesh_deltas.clear();
             vg::VG_VehicleInput v_input{};
             if (drive_mode && !io.WantTextInput) {
-                if (IsKeyDown(KEY_UP))    v_input.m_throttle += 1.0f;
-                if (IsKeyDown(KEY_DOWN))  v_input.m_throttle -= 1.0f;
-                if (IsKeyDown(KEY_RIGHT)) v_input.m_steer += 1.0f;
-                if (IsKeyDown(KEY_LEFT))  v_input.m_steer -= 1.0f;
-                v_input.m_handbrake = IsKeyDown(KEY_B);
+                if (possess_active && possess_context == vg::VG_InputContext::Vehicle) {
+                    v_input = vg::vg_vehicleInputFromMap(input_map);
+                } else {
+                    const vg::VG_InputContext prev_ctx = input_map.getContext();
+                    input_map.setContext(vg::VG_InputContext::Vehicle);
+                    input_map.update();
+                    v_input = vg::vg_vehicleInputFromMap(input_map);
+                    input_map.setContext(prev_ctx);
+                    input_map.update();
+                }
 
                 if (const vg::VG_Entity* sel = scene.findEntity(scene.m_selected_id)) {
                     if (sel->m_particle_count > 0 && vehicle_drive.m_entity_id != sel->m_id) {
                         vg::vg_initVehicleDrive(vehicle_drive, sel->m_id, sel->m_particle_begin, sel->m_particle_count, particles);
+                    }
+                }
+            }
+
+            // Control en vivo por VG_InputMap en modo [POSSESS] (Personaje / Objeto)
+            bool possess_jump_requested = false;
+            vg::VG_Vec3 possess_obj_push(0.0f);
+            vg::VG_Vec3 possess_obj_torque_axis(0.0f);
+            if (possess_active && !io.WantTextInput) {
+                const vg::VG_Vec3 cam_fwd_xz{-std::sin(cam_yaw_rad), 0.0f, -std::cos(cam_yaw_rad)};
+                const vg::VG_Vec3 cam_right_xz{std::cos(cam_yaw_rad), 0.0f, -std::sin(cam_yaw_rad)};
+                const vg::VG_Vec2 move2d = input_map.getMoveAxis2D();
+
+                if (possess_context == vg::VG_InputContext::OnFoot && active_ragdoll.m_active && biomech_binding.m_active) {
+                    const bool crouching = input_map.isDown(vg::VG_InputAction::Crouch);
+                    const bool sprinting = input_map.isDown(vg::VG_InputAction::Sprint);
+                    const vg::VG_Vec3 wish_dir = cam_fwd_xz * move2d.y + cam_right_xz * move2d.x;
+                    const vg::VG_Real wish_len = glm::length(wish_dir);
+                    if (wish_len > 0.05f) {
+                        const vg::VG_Vec3 n_dir = wish_dir / wish_len;
+                        active_ragdoll.m_facing_yaw_rad = std::atan2(n_dir.x, n_dir.z);
+                        active_ragdoll.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+                        active_ragdoll.m_walk_speed_mps = crouching ? 0.72f : (sprinting ? 2.65f : 1.35f);
+                        active_ragdoll.m_pose_mods.m_cadence_scale = crouching ? 0.75f : (sprinting ? 1.45f : 1.0f);
+                        active_ragdoll.m_pose_mods.m_stride_scale = crouching ? 0.72f : (sprinting ? 1.35f : 1.0f);
+                        active_ragdoll.m_pose_mods.m_crouch_m = crouching ? 0.34f : 0.0f;
+                    } else {
+                        active_ragdoll.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+                        active_ragdoll.m_pose_mods.m_crouch_m = crouching ? 0.34f : 0.0f;
+                    }
+                    if (input_map.wasPressed(vg::VG_InputAction::Jump) && possess_jump_cooldown_sec <= 0.0f) {
+                        possess_jump_requested = true;
+                        possess_jump_cooldown_sec = 0.65f;
+                        rigid_bodies.wakeAll();
+                        for (vg::VG_Size bi = 0; bi < biomech_binding.m_bone_to_rigid.size(); ++bi) {
+                            const vg::VG_Index rb_idx = biomech_binding.m_bone_to_rigid[bi];
+                            if (rb_idx < rigid_bodies.size() && rigid_bodies.m_inv_masses[rb_idx] > 0.0f) {
+                                const vg::VG_Real boost = (static_cast<vg::VG_SignedIndex>(bi) == active_ragdoll.m_pelvis_bone) ? 4.4f : 3.2f;
+                                rigid_bodies.m_linear_velocities[rb_idx].y += boost;
+                            }
+                        }
+                    }
+                } else if (possess_context == vg::VG_InputContext::Object) {
+                    const vg::VG_Vec3 horiz = cam_fwd_xz * move2d.y + cam_right_xz * move2d.x;
+                    const vg::VG_Real vert = input_map.getAxis(vg::VG_InputAction::ObjMoveDown, vg::VG_InputAction::ObjMoveUp);
+                    possess_obj_push = horiz + vg::VG_Vec3(0.0f, vert, 0.0f);
+                    if (glm::length(horiz) > 1e-4f) {
+                        possess_obj_torque_axis = glm::cross(vg::VG_Vec3(0.0f, 1.0f, 0.0f), glm::normalize(horiz));
+                    }
+                    if (input_map.wasPressed(vg::VG_InputAction::ObjImpulse) && possess_jump_cooldown_sec <= 0.0f) {
+                        possess_jump_requested = true;
+                        possess_jump_cooldown_sec = 0.35f;
                     }
                 }
             }
@@ -1087,6 +1217,39 @@ int main(int argc, char** argv) {
                 timeline_events.evaluate(timeline_sim_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
                 if (motion_graph.m_enabled && biomech_binding.m_active && active_ragdoll.m_active) {
                     motion_graph.evaluate(fixed_dt_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
+                }
+                if (possess_active && possess_context == vg::VG_InputContext::Object) {
+                    if (const vg::VG_Entity* pent = scene.findEntity(possess_entity_id)) {
+                        const bool has_push = glm::length(possess_obj_push) > 1e-4f;
+                        if (pent->m_rigid_index >= 0 && static_cast<vg::VG_Size>(pent->m_rigid_index) < rigid_bodies.size()) {
+                            const vg::VG_Size r_idx = static_cast<vg::VG_Size>(pent->m_rigid_index);
+                            if (rigid_bodies.m_inv_masses[r_idx] > 0.0f) {
+                                if (has_push || possess_jump_requested) {
+                                    rigid_bodies.wakeIsland(static_cast<vg::VG_Index>(r_idx));
+                                }
+                                if (has_push) {
+                                    rigid_bodies.m_linear_velocities[r_idx] += possess_obj_push * (16.0f * fixed_dt_sec);
+                                    rigid_bodies.m_angular_velocities[r_idx] += possess_obj_torque_axis * (12.0f * fixed_dt_sec);
+                                }
+                                if (possess_jump_requested) {
+                                    rigid_bodies.m_linear_velocities[r_idx].y += 5.8f;
+                                    possess_jump_requested = false;
+                                }
+                            }
+                        } else if (pent->m_particle_count > 0 && (pent->m_particle_begin + pent->m_particle_count) <= particles.size()) {
+                            if (has_push || possess_jump_requested) {
+                                const vg::VG_Vec3 dv = possess_obj_push * (16.0f * fixed_dt_sec) +
+                                    vg::VG_Vec3(0.0f, possess_jump_requested ? 5.8f : 0.0f, 0.0f);
+                                for (vg::VG_Index i = 0; i < pent->m_particle_count; ++i) {
+                                    const vg::VG_Size p_idx = pent->m_particle_begin + i;
+                                    if (particles.m_inv_masses[p_idx] > 0.0f) {
+                                        particles.m_velocities[p_idx] += dv;
+                                    }
+                                }
+                                possess_jump_requested = false;
+                            }
+                        }
+                    }
                 }
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
@@ -1202,12 +1365,60 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Actualizar cámara orbital
-        camera.position = {
-            camera.target.x + cam_distance_m * std::cos(cam_pitch_rad) * std::sin(cam_yaw_rad),
-            camera.target.y + cam_distance_m * std::sin(cam_pitch_rad),
-            camera.target.z + cam_distance_m * std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
-        };
+        // Cámara orbital o tercera persona en modo [POSSESS] con colisión por raycast contra BVH
+        if (possess_active) {
+            vg::VG_Vec3 target_pos(camera.target.x, camera.target.y, camera.target.z);
+            bool have_target = false;
+            if (possess_context == vg::VG_InputContext::OnFoot && biomech_binding.m_active &&
+                active_ragdoll.m_pelvis_bone >= 0 &&
+                static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone) < biomech_binding.m_bone_to_rigid.size()) {
+                const vg::VG_Index prb = biomech_binding.m_bone_to_rigid[static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone)];
+                if (prb < rigid_bodies.size()) {
+                    target_pos = rigid_bodies.m_positions[prb] + vg::VG_Vec3(0.0f, possess_cam_height_m, 0.0f);
+                    have_target = true;
+                }
+            } else if (const vg::VG_Entity* pent = scene.findEntity(possess_entity_id)) {
+                target_pos = scene.getEntityPosition(*pent, particles, rigid_bodies) + vg::VG_Vec3(0.0f, possess_cam_height_m, 0.0f);
+                have_target = true;
+            }
+            if (have_target) {
+                const float blend = std::clamp(frame_dt_sec * 10.0f, 0.0f, 1.0f);
+                camera.target.x += (target_pos.x - camera.target.x) * blend;
+                camera.target.y += (target_pos.y - camera.target.y) * blend;
+                camera.target.z += (target_pos.z - camera.target.z) * blend;
+            }
+
+            const vg::VG_Vec3 orbit_dir{
+                std::cos(cam_pitch_rad) * std::sin(cam_yaw_rad),
+                std::sin(cam_pitch_rad),
+                std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
+            };
+            vg::VG_Real desired_dist = possess_cam_dist_m;
+            if (static_level_active && !static_level_bvh.empty()) {
+                vg::VG_RaycastHit hit{};
+                if (static_level_bvh.raycast(
+                        vg::VG_Vec3(camera.target.x, camera.target.y, camera.target.z),
+                        orbit_dir,
+                        desired_dist + 0.35f,
+                        hit)) {
+                    desired_dist = std::max(0.85f, hit.m_distance_m - 0.35f);
+                }
+            }
+            vg::VG_Vec3 cam_pos{
+                camera.target.x + desired_dist * orbit_dir.x,
+                camera.target.y + desired_dist * orbit_dir.y,
+                camera.target.z + desired_dist * orbit_dir.z
+            };
+            cam_pos.y = std::max(cam_pos.y, solver.m_ground_y_m + 0.35f);
+            camera.position = {cam_pos.x, cam_pos.y, cam_pos.z};
+        } else {
+            // Actualizar cámara orbital
+            camera.position = {
+                camera.target.x + cam_distance_m * std::cos(cam_pitch_rad) * std::sin(cam_yaw_rad),
+                camera.target.y + cam_distance_m * std::sin(cam_pitch_rad),
+                camera.target.z + cam_distance_m * std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
+            };
+        }
 
         // Evaluar secuencia PNG / cámara cinematográfica ANTES del skinning para evitar lag de 1 frame
         if (seq_exporting) {
@@ -1705,16 +1916,24 @@ int main(int argc, char** argv) {
             if (capture_recorder.isRecording()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "  [REC]");
             }
-            ImGui::TextColored(
-                is_playing ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f) : ImVec4(0.95f, 0.80f, 0.35f, 1.0f),
-                is_playing ? "  [PLAY]" : "  [EDIT]"
-            );
+            if (possess_active) {
+                ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f), "  [POSSESS: %s]", vg::vg_inputContextName(possess_context));
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Exit [Esc]")) {
+                    exitPossess();
+                }
+            } else {
+                ImGui::TextColored(
+                    is_playing ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f) : ImVec4(0.95f, 0.80f, 0.35f, 1.0f),
+                    is_playing ? "  [PLAY]" : "  [EDIT]"
+                );
+            }
             ImGui::Text("  |  Entities: %zu  |  Steps: %llu  |  FPS: %d",
                 scene.m_entities.size(),
                 static_cast<unsigned long long>(physics_steps),
                 GetFPS());
             if (drive_mode) {
-                ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "  |  Speed: %.0f km/h [Arrows + B]", vehicle_drive.m_last_speed_kmh);
+                ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "  |  Speed: %.0f km/h [VG_InputMap]", vehicle_drive.m_last_speed_kmh);
             }
             ImGui::EndMainMenuBar();
         }
@@ -2012,7 +2231,36 @@ int main(int argc, char** argv) {
 
                 const bool is_rigid = (sel->m_rigid_index >= 0 && static_cast<vg::VG_Size>(sel->m_rigid_index) < rigid_bodies.size());
                 const bool is_soft = (sel->m_particle_count > 0);
-                ImGui::TextDisabled("ID: %u  |  Type: %s", sel->m_id, is_soft ? "SoftBody" : (sel->m_descriptor.m_material.m_mass_kg <= 0.0f ? "Static" : "RigidBody"));
+                const bool is_static_body = (!is_soft && sel->m_descriptor.m_material.m_mass_kg <= 0.0f);
+                ImGui::TextDisabled("ID: %u  |  Type: %s", sel->m_id, is_soft ? "SoftBody" : (is_static_body ? "Static" : "RigidBody"));
+                if (!is_static_body || is_soft) {
+                    const bool is_this_possessed = possess_active && possess_entity_id == sel->m_id;
+                    if (is_this_possessed) {
+                        if (ImGui::Button("Exit Possess [Esc]", ImVec2(-FLT_MIN, 0.0f))) {
+                            exitPossess();
+                        }
+                    } else {
+                        std::string lname = sel->m_name;
+                        std::transform(lname.begin(), lname.end(), lname.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        const bool looks_like_vehicle = is_soft && (
+                            lname.find("car") != std::string::npos ||
+                            lname.find("vehic") != std::string::npos ||
+                            lname.find("auto") != std::string::npos ||
+                            lname.find("coche") != std::string::npos ||
+                            lname.find("truck") != std::string::npos ||
+                            lname.find("buggy") != std::string::npos ||
+                            (drive_mode && vehicle_drive.m_entity_id == sel->m_id)
+                        );
+                        if (ImGui::Button(looks_like_vehicle ? "Possess Vehicle" : "Possess", ImVec2(-FLT_MIN, 0.0f))) {
+                            enterPossess(looks_like_vehicle ? vg::VG_InputContext::Vehicle : vg::VG_InputContext::Object, sel->m_id);
+                        }
+                        if (is_soft && !looks_like_vehicle) {
+                            if (ImGui::SmallButton("Possess as Vehicle")) {
+                                enterPossess(vg::VG_InputContext::Vehicle, sel->m_id);
+                            }
+                        }
+                    }
+                }
                 ImGui::Separator();
 
                 // --- Transform ---
@@ -2295,7 +2543,7 @@ int main(int argc, char** argv) {
                 ImGui::Checkbox("Solid Flat Shading", &solid_shading);
                 ImGui::Checkbox("Show Flexbodies", &show_flexbodies);
                 ImGui::Checkbox("Show Beams / Nodes", &show_beams_nodes);
-                ImGui::Checkbox("Drive Selected Car (Arrows + B)", &drive_mode);
+                ImGui::Checkbox("Drive Selected Car (VG_InputMap)", &drive_mode);
                 ImGui::Checkbox("Follow Camera", &follow_camera);
                 ImGui::TextDisabled("Node Grab Strength (Play, [P] pin)");
                 ImGui::SliderFloat("##NodeGrabStr", &node_grab_stiffness, 0.05f, 1.0f, "%.2f");
@@ -2527,6 +2775,14 @@ int main(int argc, char** argv) {
                         if (active_ragdoll.m_active) {
                             ImGui::Separator();
                             ImGui::TextDisabled("Active Ragdoll (Euphoria Balance & Gait)");
+                            const bool possessing_char = (possess_active && possess_context == vg::VG_InputContext::OnFoot);
+                            if (possessing_char) {
+                                if (ImGui::Button("Exit Possess [Esc]", ImVec2(-FLT_MIN, 0.0f))) {
+                                    exitPossess();
+                                }
+                            } else if (ImGui::Button("Possess Character", ImVec2(-FLT_MIN, 0.0f))) {
+                                enterPossess(vg::VG_InputContext::OnFoot, vg::VG_INVALID_ENTITY_ID);
+                            }
                             int beh_idx = static_cast<int>(active_ragdoll.m_behavior);
                             if (ImGui::Combo("##RagdollBehavior", &beh_idx, "Passive (Limp)\0Stand & Balance\0Walk Cycle\0Impact Brace\0")) {
                                 active_ragdoll.m_behavior = static_cast<vg::VG_RagdollBehavior>(beh_idx);
@@ -3069,9 +3325,9 @@ int main(int argc, char** argv) {
             vp_screen_size = avail;
             rlImGuiImageRenderTextureFit(&viewport_rt, true);
 
-            // Gizmo 3D (ImGuizmo) sobre la entidad seleccionada
+            // Gizmo 3D (ImGuizmo) sobre la entidad seleccionada (desactivado en [POSSESS])
             bool gizmo_blocking = false;
-            if (vg::VG_Entity* sel = scene.findEntity(scene.m_selected_id)) {
+            if (vg::VG_Entity* sel = possess_active ? nullptr : scene.findEntity(scene.m_selected_id)) {
                 const bool is_rigid = (sel->m_rigid_index >= 0 && static_cast<vg::VG_Size>(sel->m_rigid_index) < rigid_bodies.size());
                 const bool is_soft = (sel->m_particle_count > 0 && (sel->m_particle_begin + sel->m_particle_count) <= particles.size());
 
@@ -3224,7 +3480,7 @@ int main(int argc, char** argv) {
             }
 
             // Gizmo 3D directo sobre extremidades del rig en [EDIT] para crear poses personalizadas facilmente
-            if (!is_playing && !gizmo_blocking && scene.m_selected_id == vg::VG_INVALID_ENTITY_ID &&
+            if (!is_playing && !possess_active && !gizmo_blocking && scene.m_selected_id == vg::VG_INVALID_ENTITY_ID &&
                 rig_preview.m_active && biomech_binding.m_active &&
                 rig_preview.m_selected_bone >= 0 &&
                 static_cast<vg::VG_Size>(rig_preview.m_selected_bone) < biomech_binding.m_bone_to_rigid.size()) {
@@ -3275,8 +3531,8 @@ int main(int argc, char** argv) {
                 const vg::VG_Vec3 ray_origin{ray.position.x, ray.position.y, ray.position.z};
                 const vg::VG_Vec3 ray_dir = glm::normalize(vg::VG_Vec3{ray.direction.x, ray.direction.y, ray.direction.z});
 
-                // 1. Clic izquierdo: herramientas Skeleton Editor o selección normal
-                if (!gizmo_blocking && ImGui::IsWindowHovered() && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                // 1. Clic izquierdo: herramientas Skeleton Editor o selección normal (desactivado en [POSSESS])
+                if (!possess_active && !gizmo_blocking && ImGui::IsWindowHovered() && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                     vg::VG_Entity* edit_ent = scene.findEntity(scene.m_selected_id);
                     const bool handle_skel_click =
                         skeleton_edit_mode &&
@@ -3550,18 +3806,23 @@ int main(int argc, char** argv) {
                     grabbed_part_idx = -1;
                 }
 
-                // 4. Cámara orbital (clic derecho + rueda + WASD)
+                // 4. Cámara orbital (clic derecho + rueda + WASD; en [POSSESS] también clic izq y sin pan WASD)
                 if (ImGui::IsWindowHovered()) {
-                    if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
+                    const bool orbit_drag = IsMouseButtonDown(MOUSE_BUTTON_RIGHT) || (possess_active && IsMouseButtonDown(MOUSE_BUTTON_LEFT));
+                    if (orbit_drag) {
                         const Vector2 md = GetMouseDelta();
                         cam_yaw_rad -= md.x * 0.008f;
                         cam_pitch_rad = std::clamp(cam_pitch_rad + md.y * 0.008f, -1.2f, 1.45f);
                     }
                     const vg::VG_Real wheel = GetMouseWheelMove();
                     if (wheel != 0.0f) {
-                        cam_distance_m = std::clamp(cam_distance_m - wheel * 0.6f, 2.0f, 25.0f);
+                        if (possess_active) {
+                            possess_cam_dist_m = std::clamp(possess_cam_dist_m - wheel * 0.6f, 1.4f, 18.0f);
+                        } else {
+                            cam_distance_m = std::clamp(cam_distance_m - wheel * 0.6f, 2.0f, 25.0f);
+                        }
                     }
-                    if (!io.WantTextInput) {
+                    if (!io.WantTextInput && !possess_active) {
                         const vg::VG_Real pan_speed = 3.5f * frame_dt_sec;
                         const vg::VG_Vec3 forward_xz{-std::sin(cam_yaw_rad), 0.0f, -std::cos(cam_yaw_rad)};
                         const vg::VG_Vec3 right_xz{std::cos(cam_yaw_rad), 0.0f, -std::sin(cam_yaw_rad)};
