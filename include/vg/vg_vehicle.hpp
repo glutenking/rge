@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vg/vg_input.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_triangle_bvh.hpp"
 #include "vg/vg_types.hpp"
@@ -15,6 +16,15 @@ struct VG_VehicleInput {
     VG_Real m_steer = 0.0f;    // [-1 = izquierda, +1 = derecha]
     bool m_handbrake = false;
 };
+
+// Construye la entrada de vehículo desde VG_InputMap (sin dependencias gráficas).
+inline VG_VehicleInput vg_vehicleInputFromMap(const VG_InputMap& input_map) noexcept {
+    VG_VehicleInput out{};
+    out.m_throttle = input_map.getAxis(VG_InputAction::BrakeReverse, VG_InputAction::Throttle);
+    out.m_steer = input_map.getAxis(VG_InputAction::SteerLeft, VG_InputAction::SteerRight);
+    out.m_handbrake = input_map.isDown(VG_InputAction::Handbrake);
+    return out;
+}
 
 struct VG_VehicleDriveState {
     VG_Index m_entity_id = UINT32_MAX;
