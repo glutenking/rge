@@ -33,6 +33,7 @@ Convención de nombres de rama:
   .\build\Debug\vg_editor.exe
   ```
 - **Nota sobre `ALL_BUILD` e `ImGuizmo`:** Evitar `cmake --build build` sin `--target`, porque el subproyecto huérfano `imguizmo.vcxproj` de `FetchContent` falla al buscar `imgui.h` (`CMakeLists.txt` compila `ImGuizmo.cpp` directamente dentro de `vg_imgui_rl`). Compilar siempre indicando `--target vg_engine vg_editor vg_sandbox vg_unit_tests`.
+- **Nota sobre sandbox en Windows:** La compilación con MSVC y las operaciones `git` deben ejecutarse fuera del sandbox (por detección de Visual Studio y bloqueo de `.git/index.lock`).
 
 ## 3. Aprendizajes XPBD
 - **Mapa de calor de tensión:** No usar `|lambda|` sin escalar para colorear aristas, ya que con `substeps = 8` (`h = 1/480 s`) el término $\tilde{\alpha} = \alpha / h^2$ hace que `lambda` sea muy pequeño y apenas se vea cambio de color. Usar **deformación relativa (*strain*)** `|dist - rest_length| / rest_length`, que es independiente de `compliance` y `substeps`.
@@ -47,6 +48,7 @@ Convención de nombres de rama:
 
 ## 4. Comportamiento y Convenciones de `vg_editor` (Clysm Physics Studio)
 - **Layout & UI (Dear ImGui docking + rlImGui):**
+  - Los paneles de `vg_editor` se organizan como headers en `src/editor/vg_panel_*.hpp`.
   - El panel *Inspector* usa `ImGui::PushItemWidth(-FLT_MIN)` con etiquetas encima de cada control y `ImGui::TextWrapped(...)` para evitar textos cortados a cualquier ancho.
   - La selección en el *Viewport* se resalta con un contorno de caja ajustado y hacer clic izquierdo en el vacío deselecciona la entidad.
 - **Gizmos 3D (`ImGuizmo`):**

@@ -104,3 +104,6 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 ## Hito 22: Pipeline de Importación de Assets (Blender / Estándar) (Completado)
 - [x] `feat/asset-importer-dragdrop`: soporte Drag & Drop de `.glb`/`.gltf`/`.obj` en `vg_editor` con copia a `assets/imported/`, ajustes de escala/orientación y refresco automático del panel Assets.
 - [x] `feat/rig-retargeting-prefabs`: tabla de alias de huesos en `vg_buildBiomechRigFromArmature()` para rigs estándar de Blender Rigify y Mixamo, y guardado/carga de entidades configuradas (`.vgprefab`, `include/vg/vg_prefab.hpp`: entidades físicas y `CharacterRig`; botones `Save Prefab` / `Save Rig Prefab` y sección `Prefabs` en el panel Assets).
+
+## Hito 23: Consolidación y Modularización del Editor
+- [ ] `refactor/editor-panels`: extraer los paneles ImGui de `vg_editor_main.cpp` a headers dedicados en `src/editor/` (`vg_panel_controls.hpp`, `vg_panel_assets.hpp`, `vg_panel_timeline.hpp`, `vg_panel_motion_graph.hpp`, `vg_panel_inspector.hpp`) sin alterar funcionalidad ni tocar `vg_engine`.
