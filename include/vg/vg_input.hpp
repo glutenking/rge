@@ -58,6 +58,7 @@ enum class VG_InputAction : uint8_t {
     PlayPause = 0,
     PossessToggle,
     Reset,
+    RecordToggle,
 
     // OnFoot
     MoveForward,
@@ -216,6 +217,7 @@ inline constexpr const char* vg_inputActionName(VG_InputAction action) noexcept 
         case VG_InputAction::PlayPause: return "PlayPause";
         case VG_InputAction::PossessToggle: return "PossessToggle";
         case VG_InputAction::Reset: return "Reset";
+        case VG_InputAction::RecordToggle: return "RecordToggle";
         case VG_InputAction::MoveForward: return "MoveForward";
         case VG_InputAction::MoveBackward: return "MoveBackward";
         case VG_InputAction::MoveLeft: return "MoveLeft";
@@ -247,6 +249,7 @@ inline constexpr const char* vg_inputActionLabel(VG_InputAction action) noexcept
         case VG_InputAction::PlayPause: return "Play / Pause";
         case VG_InputAction::PossessToggle: return "Toggle Possess";
         case VG_InputAction::Reset: return "Reset Scene";
+        case VG_InputAction::RecordToggle: return "Toggle Record";
         case VG_InputAction::MoveForward: return "Move Forward";
         case VG_InputAction::MoveBackward: return "Move Backward";
         case VG_InputAction::MoveLeft: return "Move Left";
@@ -278,6 +281,7 @@ inline constexpr VG_InputContext vg_inputActionContext(VG_InputAction action) no
         case VG_InputAction::PlayPause:
         case VG_InputAction::PossessToggle:
         case VG_InputAction::Reset:
+        case VG_InputAction::RecordToggle:
             return VG_InputContext::Global;
         case VG_InputAction::MoveForward:
         case VG_InputAction::MoveBackward:
@@ -384,6 +388,7 @@ public:
         setBinding(VG_InputAction::PlayPause, VG_KeyCode::Space, VG_KeyCode::None);
         setBinding(VG_InputAction::PossessToggle, VG_KeyCode::F6, VG_KeyCode::None);
         setBinding(VG_InputAction::Reset, VG_KeyCode::F5, VG_KeyCode::None);
+        setBinding(VG_InputAction::RecordToggle, VG_KeyCode::F8, VG_KeyCode::None);
 
         // OnFoot
         setBinding(VG_InputAction::MoveForward, VG_KeyCode::W, VG_KeyCode::Up);

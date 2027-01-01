@@ -125,6 +125,26 @@ public:
         m_biomech_meta = VG_BiomechClipMeta{};
     }
 
+    // Conserva solo [start_frame, end_frame_inclusive] y renormaliza el tiempo para que empiece en 0.
+    // Devuelve false sin mutar el clip si el rango es inválido.
+    bool trim(VG_Size start_frame, VG_Size end_frame_inclusive) {
+        if (m_frames.empty() || start_frame > end_frame_inclusive || end_frame_inclusive >= m_frames.size()) {
+            return false;
+        }
+        if (end_frame_inclusive + 1 < m_frames.size()) {
+            m_frames.erase(m_frames.begin() + static_cast<std::ptrdiff_t>(end_frame_inclusive + 1), m_frames.end());
+        }
+        if (start_frame > 0) {
+            m_frames.erase(m_frames.begin(), m_frames.begin() + static_cast<std::ptrdiff_t>(start_frame));
+        }
+        const VG_Real t0 = m_frames.front().m_time_sec;
+        for (VG_AnimationFrame& f : m_frames) {
+            f.m_time_sec -= t0;
+        }
+        m_frames.front().m_time_sec = 0.0f;
+        return true;
+    }
+
     VG_Size frameCount() const {
         return m_frames.size();
     }

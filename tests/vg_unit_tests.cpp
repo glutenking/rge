@@ -3187,6 +3187,81 @@ void testInputActionMapAndSerialization() {
     );
 }
 
+void testRecordToggleInput() {
+    vg::VG_InputMap input;
+    const bool ctx_ok = vg::vg_inputActionContext(vg::VG_InputAction::RecordToggle) == vg::VG_InputContext::Global;
+    const bool default_ok = input.getBinding(vg::VG_InputAction::RecordToggle).m_primary == vg::VG_KeyCode::F8;
+
+    input.setContext(vg::VG_InputContext::Vehicle);
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::F8, true);
+    input.update();
+    const bool global_active = input.wasPressed(vg::VG_InputAction::RecordToggle);
+
+    const std::filesystem::path p1 = std::filesystem::temp_directory_path() / "vg_test_record_toggle.json";
+    const std::filesystem::path p2 = std::filesystem::temp_directory_path() / "vg_test_record_toggle_old.json";
+    std::error_code ec;
+    input.setBinding(vg::VG_InputAction::RecordToggle, vg::VG_KeyCode::F9, vg::VG_KeyCode::None);
+    const bool saved = input.saveToJson(p1);
+    vg::VG_InputMap loaded;
+    const bool rt_ok = saved && loaded.loadFromJson(p1) &&
+        loaded.getBinding(vg::VG_InputAction::RecordToggle).m_primary == vg::VG_KeyCode::F9;
+
+    {
+        std::ofstream old(p2, std::ios::binary | std::ios::trunc);
+        old << "{\n  \"version\": 1,\n  \"bindings\": {\n"
+            << "    \"Jump\": { \"context\": \"OnFoot\", \"primary\": \"E\", \"secondary\": \"None\" }\n  }\n}\n";
+    }
+    vg::VG_InputMap legacy;
+    const bool legacy_ok = legacy.loadFromJson(p2) &&
+        legacy.getBinding(vg::VG_InputAction::Jump).m_primary == vg::VG_KeyCode::E &&
+        legacy.getBinding(vg::VG_InputAction::RecordToggle).m_primary == vg::VG_KeyCode::F8;
+    std::filesystem::remove(p1, ec);
+    std::filesystem::remove(p2, ec);
+
+    check(ctx_ok && default_ok && global_active && rt_ok && legacy_ok,
+        "input_record_toggle", "(RecordToggle context/default/roundtrip/legacy load failed)");
+}
+
+void testAnimationClipTrim() {
+    vg::VG_AnimationClip clip;
+    for (int i = 0; i < 6; ++i) {
+        vg::VG_AnimationFrame f;
+        f.m_time_sec = 1.0f + 0.5f * static_cast<float>(i);
+        f.m_step = static_cast<uint64_t>(i);
+        vg::VG_EntityKeyframe kf;
+        kf.m_entity_id = 1;
+        kf.m_position = vg::VG_Vec3(static_cast<float>(i), 0.0f, 0.0f);
+        f.m_entities.push_back(kf);
+        f.m_biomech.m_bones.resize(2);
+        f.m_biomech.m_flesh_deltas.assign(3, vg::VG_Vec3(static_cast<float>(i)));
+        clip.m_frames.push_back(std::move(f));
+    }
+    clip.m_biomech_meta.m_has_biomech = true;
+
+    const bool bad1 = !clip.trim(3, 2);
+    const bool bad2 = !clip.trim(0, 6);
+    const bool unchanged = clip.frameCount() == 6 && std::fabs(clip.m_frames.front().m_time_sec - 1.0f) < 1e-6f;
+    vg::VG_AnimationClip empty;
+    const bool bad3 = !empty.trim(0, 0);
+
+    const bool ok = clip.trim(2, 4);
+    const bool shape_ok = ok && clip.frameCount() == 3 &&
+        clip.m_frames[0].m_time_sec == 0.0f &&
+        std::fabs(clip.m_frames[1].m_time_sec - 0.5f) < 1e-6f &&
+        std::fabs(clip.m_frames[2].m_time_sec - 1.0f) < 1e-6f &&
+        std::fabs(clip.durationSec() - 1.0f) < 1e-6f &&
+        clip.m_frames[0].m_step == 2 && clip.m_frames[2].m_step == 4;
+    const bool bio_ok = clip.hasBiomechFrames() && clip.biomechFrameCount() == 3 &&
+        clip.m_frames[0].m_biomech.m_bones.size() == 2 &&
+        clip.m_frames[0].m_biomech.m_flesh_deltas.size() == 3 &&
+        std::fabs(clip.m_frames[2].m_biomech.m_flesh_deltas[0].x - 4.0f) < 1e-6f &&
+        std::fabs(clip.m_frames[0].m_entities[0].m_position.x - 2.0f) < 1e-6f;
+
+    check(bad1 && bad2 && bad3 && unchanged && shape_ok && bio_ok,
+        "animation_clip_trim", "(trim range validation, time renormalization or biomech preservation failed)");
+}
+
 void testVehicleInputFromMapAndContextIsolation() {
     vg::VG_InputMap input;
     input.setContext(vg::VG_InputContext::Vehicle);
@@ -3785,9 +3860,11 @@ int main(int argc, char** argv) {
     testRigifySyntheticRigRetargeting();
     testPrefabPhysicalRoundtripSpawnAndCorrupt();
     testPrefabCharacterRigRoundtrip();
+    testRecordToggleInput();
+    testAnimationClipTrim();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (54/54)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (56/56)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
