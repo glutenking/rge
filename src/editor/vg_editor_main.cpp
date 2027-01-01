@@ -1,5 +1,6 @@
 #include "vg/vg_active_ragdoll.hpp"
 #include "vg/vg_animation_clip.hpp"
+#include "vg/vg_asset_importer.hpp"
 #include "vg/vg_biomechanics.hpp"
 #include "vg/vg_camera_track.hpp"
 #include "vg/vg_glb_exporter.hpp"
@@ -578,6 +579,68 @@ int main(int argc, char** argv) {
     bool show_beams_nodes = !(verify_flexbody || verify_car_vs_car);
     bool drive_mode = false;
     bool follow_camera = false;
+
+    struct VG_EditorAssetEntry {
+        std::string m_rel_path;
+        std::string m_filename;
+        std::string m_ext;
+        bool m_is_imported = false;
+        bool m_is_clysm_companion = false;
+    };
+    std::vector<VG_EditorAssetEntry> asset_browser_entries;
+    vg::VG_AssetImportOptions asset_import_opts{};
+    bool asset_import_auto_on_drop = false;
+    bool asset_import_auto_spawn = false;
+    bool show_asset_importer_window = false;
+    char manual_import_path_buf[512] = "";
+    std::vector<std::string> pending_import_files;
+    vg::VG_AssetImportResult pending_import_probe{};
+    std::string last_imported_asset_path;
+    std::string asset_import_status_msg;
+    bool asset_import_status_ok = true;
+
+    auto refreshAssetBrowserList = [&]() {
+        namespace fs = std::filesystem;
+        asset_browser_entries.clear();
+        std::error_code ec;
+        fs::create_directories("assets/imported", ec);
+
+        auto scanFolder = [&](const fs::path& dir_p, bool is_imported_dir) {
+            if (!fs::exists(dir_p, ec) || !fs::is_directory(dir_p, ec)) return;
+            std::vector<fs::path> found;
+            for (const auto& entry : fs::directory_iterator(dir_p, ec)) {
+                if (entry.is_regular_file(ec)) {
+                    found.push_back(entry.path());
+                }
+            }
+            std::sort(found.begin(), found.end(), [](const fs::path& a, const fs::path& b) {
+                return a.filename().string() < b.filename().string();
+            });
+            for (const fs::path& p : found) {
+                const std::string ext = vg::vg_lowercaseAssetExt(p.string());
+                if (ext != ".glb" && ext != ".gltf" && ext != ".obj" && ext != ".vgskel" && ext != ".json") {
+                    continue;
+                }
+                VG_EditorAssetEntry item{};
+                item.m_rel_path = p.generic_string();
+                item.m_filename = p.filename().string();
+                item.m_ext = ext;
+                item.m_is_imported = is_imported_dir;
+                if (ext == ".json") {
+                    fs::path sib_glb = p;
+                    sib_glb.replace_extension(".glb");
+                    fs::path sib_gltf = p;
+                    sib_gltf.replace_extension(".gltf");
+                    item.m_is_clysm_companion = fs::exists(sib_glb, ec) || fs::exists(sib_gltf, ec);
+                }
+                asset_browser_entries.push_back(std::move(item));
+            }
+        };
+
+        scanFolder("assets/imported", true);
+        scanFolder("assets", false);
+    };
+    refreshAssetBrowserList();
     vg::VG_VehicleDriveState vehicle_drive;
     bool skeleton_edit_mode = false;
     int32_t skel_tool = 0; // 0=Select/Move, 1=Add Node, 2=Connect, 3=Delete Beam
@@ -1058,6 +1121,101 @@ int main(int argc, char** argv) {
             input_map.setContext(possess_context);
         }
         vg::vg_pollRaylibInput(input_map);
+
+        auto spawnAssetInEditor = [&](const std::string& rel, const std::string& fname, const std::string& ext) {
+            if (ext == ".glb" || ext == ".gltf") {
+                vg::VG_GlbAsset test_asset;
+                if (vg::vg_loadGlbAsset(rel, test_asset) && test_asset.hasArmature()) {
+                    loadCharacterRig(rel);
+                    return;
+                }
+            }
+            vg::VG_ObjMesh mesh;
+            if (vg::vg_loadMesh(rel, mesh)) {
+                if (mesh.m_vertices.size() > 2000) {
+                    export_status_msg = "Malla densa para SoftBody (" + std::to_string(mesh.m_vertices.size()) + " verts); usa Flexbody/Rig/Level.";
+                    asset_import_status_ok = true;
+                    asset_import_status_msg = export_status_msg;
+                } else {
+                    const vg::VG_Index new_id = scene.addSoftMesh(
+                        particles, solver, fname, mesh, rel, {0.0f, 3.0f, 0.0f}, 1.0f, vg::vg_materialRubber()
+                    );
+                    scene.m_selected_id = new_id;
+                }
+            }
+        };
+
+        auto executeAssetImportBatch = [&](const std::vector<std::string>& files_to_import) {
+            if (files_to_import.empty()) return;
+            vg::VG_Size ok_count = 0;
+            vg::VG_AssetImportResult last_res{};
+            std::string first_err;
+            for (const std::string& src_file : files_to_import) {
+                vg::VG_AssetImportResult res{};
+                if (vg::vg_importAssetFile(src_file, asset_import_opts, res)) {
+                    ++ok_count;
+                    last_res = res;
+                } else if (first_err.empty()) {
+                    first_err = res.m_error_msg;
+                }
+            }
+            refreshAssetBrowserList();
+            if (ok_count > 0) {
+                last_imported_asset_path = last_res.m_imported_path;
+                asset_import_status_ok = (ok_count == files_to_import.size());
+                if (files_to_import.size() == 1) {
+                    asset_import_status_msg = "Importado: " + last_res.m_imported_path +
+                        " (" + std::to_string(last_res.m_vertex_count) + " verts, " +
+                        std::to_string(last_res.m_triangle_count) + " tris" +
+                        (last_res.m_bone_count > 0 ? (", " + std::to_string(last_res.m_bone_count) + " bones") : "") + ")";
+                } else {
+                    asset_import_status_msg = "Importados " + std::to_string(ok_count) + "/" +
+                        std::to_string(files_to_import.size()) + " assets en assets/imported/ (ultimo: " +
+                        last_res.m_imported_path + ")";
+                }
+                if (asset_import_auto_spawn) {
+                    const std::filesystem::path imp_p(last_res.m_imported_path);
+                    spawnAssetInEditor(
+                        last_res.m_imported_path,
+                        imp_p.filename().string(),
+                        vg::vg_lowercaseAssetExt(last_res.m_imported_path)
+                    );
+                }
+            } else {
+                asset_import_status_ok = false;
+                asset_import_status_msg = "Error al importar: " + (first_err.empty() ? "fallo desconocido." : first_err);
+            }
+        };
+
+        if (IsFileDropped()) {
+            FilePathList dropped = LoadDroppedFiles();
+            std::vector<std::string> valid_drops;
+            int skipped_ext = 0;
+            for (unsigned int di = 0; di < dropped.count; ++di) {
+                if (dropped.paths[di] == nullptr) continue;
+                const std::string p_str(dropped.paths[di]);
+                if (vg::vg_isSupportedImportAssetExt(p_str)) {
+                    valid_drops.push_back(p_str);
+                } else {
+                    ++skipped_ext;
+                }
+            }
+            UnloadDroppedFiles(dropped);
+
+            if (!valid_drops.empty()) {
+                if (asset_import_auto_on_drop) {
+                    executeAssetImportBatch(valid_drops);
+                } else {
+                    pending_import_files = std::move(valid_drops);
+                    vg::vg_probeImportAsset(pending_import_files.front(), pending_import_probe);
+                    std::snprintf(manual_import_path_buf, sizeof(manual_import_path_buf), "%s", pending_import_files.front().c_str());
+                    show_asset_importer_window = true;
+                }
+            } else if (skipped_ext > 0) {
+                asset_import_status_ok = false;
+                asset_import_status_msg = "Drag & Drop ignorado: solo se admiten archivos .glb, .gltf y .obj.";
+            }
+        }
 
         if (rebinding_action < 0 && possess_active && IsKeyPressed(KEY_ESCAPE)) {
             exitPossess();
@@ -2861,12 +3019,13 @@ int main(int argc, char** argv) {
         }
         ImGui::End();
 
-        // Panel Assets real: escanea assets/ para spawnear .obj o cargar escenas .json
+        // Panel Assets real: escanea assets/imported/ y assets/ con soporte Drag & Drop (.glb/.gltf/.obj)
         if (ImGui::Begin("Assets")) {
             namespace fs = std::filesystem;
             if (ImGui::Button("Save assets/scene.json")) {
                 fs::create_directories("assets");
                 vg::vg_saveSceneJson("assets/scene.json", scene, particles, rigid_bodies);
+                refreshAssetBrowserList();
             }
             ImGui::SameLine();
             if (ImGui::Button("Load assets/scene.json")) {
@@ -2875,108 +3034,243 @@ int main(int argc, char** argv) {
                 vg::vg_loadSceneJson("assets/scene.json", scene, particles, solver, rigid_bodies);
                 physics_steps = 0;
             }
+            ImGui::SameLine();
+            if (ImGui::Button("Import Asset...")) {
+                show_asset_importer_window = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Refresh")) {
+                refreshAssetBrowserList();
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Auto-Drop", &asset_import_auto_on_drop);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Si esta activo, soltar .glb/.gltf/.obj en la ventana importa directo a assets/imported/ con la escala/orientacion actual. Si no, abre el dialogo de ajustes.");
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("| Drag & Drop .glb / .gltf / .obj -> assets/imported/");
+
+            if (!asset_import_status_msg.empty()) {
+                const ImVec4 col = asset_import_status_ok
+                    ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f)
+                    : ImVec4(0.98f, 0.45f, 0.40f, 1.0f);
+                ImGui::TextColored(col, "%s", asset_import_status_msg.c_str());
+            }
             ImGui::Separator();
 
-            if (fs::exists("assets") && fs::is_directory("assets")) {
-                for (const auto& entry : fs::directory_iterator("assets")) {
-                    if (!entry.is_regular_file()) continue;
-                    const std::string ext = entry.path().extension().string();
-                    const std::string rel = entry.path().generic_string();
-                    const std::string fname = entry.path().filename().string();
+            auto renderAssetRow = [&](const VG_EditorAssetEntry& item) {
+                const std::string& ext = item.m_ext;
+                const std::string& rel = item.m_rel_path;
+                const std::string& fname = item.m_filename;
 
-                    ImGui::PushID(rel.c_str());
-                    if (ext == ".obj" || ext == ".glb") {
-                        ImGui::Text("%s %s", (ext == ".glb") ? "[GLB]" : "[OBJ]", fname.c_str());
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Spawn")) {
-                            if (ext == ".glb") {
-                                vg::VG_GlbAsset test_asset;
-                                if (vg::vg_loadGlbAsset(rel, test_asset) && test_asset.hasArmature()) {
-                                    loadCharacterRig(rel);
-                                } else {
-                                    vg::VG_ObjMesh mesh;
-                                    if (vg::vg_loadMesh(rel, mesh)) {
-                                        if (mesh.m_vertices.size() > 2000) {
-                                            export_status_msg = "Malla muy densa para SoftBody (" + std::to_string(mesh.m_vertices.size()) + " verts); usa Flexbody/Rig/Level.";
-                                        } else {
-                                            const vg::VG_Index new_id = scene.addSoftMesh(
-                                                particles, solver, fname, mesh, rel, {0.0f, 3.0f, 0.0f}, 1.0f, vg::vg_materialRubber()
-                                            );
-                                            scene.m_selected_id = new_id;
-                                        }
-                                    }
-                                }
-                            } else {
-                                vg::VG_ObjMesh mesh;
-                                if (vg::vg_loadMesh(rel, mesh)) {
-                                    if (mesh.m_vertices.size() > 2000) {
-                                        export_status_msg = "Malla muy densa para SoftBody (" + std::to_string(mesh.m_vertices.size()) + " verts); usa Flexbody.";
-                                    } else {
-                                        const vg::VG_Index new_id = scene.addSoftMesh(
-                                            particles, solver, fname, mesh, rel, {0.0f, 3.0f, 0.0f}, 1.0f, vg::vg_materialRubber()
-                                        );
-                                        scene.m_selected_id = new_id;
-                                    }
-                                }
-                            }
-                        }
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Flexbody")) {
-                            vg::VG_ObjMesh mesh;
-                            if (vg::vg_loadMesh(rel, mesh)) {
-                                vg::VG_Skeleton skel = vg::vg_generateSkeletonFromObj(
-                                    mesh, 3, 2, 2, vg::vg_materialCrashMetal(), fname, rel
-                                );
-                                const vg::VG_Index new_id = scene.addSkeleton(
-                                    particles, solver, skel, {0.0f, 1.5f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), ""
-                                );
-                                scene.m_selected_id = new_id;
-                            }
-                        }
-                        if (ext == ".glb") {
-                            ImGui::SameLine();
-                            if (ImGui::SmallButton("Rig")) {
-                                loadCharacterRig(rel);
-                            }
-                            ImGui::SameLine();
-                            if (ImGui::SmallButton("Level")) {
-                                loadStaticLevel(rel);
-                            }
-                        }
-                    } else if (ext == ".vgskel") {
-                        ImGui::Text("[SKEL] %s", fname.c_str());
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Spawn")) {
-                            vg::VG_Skeleton skel;
-                            if (vg::vg_loadSkeletonJson(rel, skel)) {
-                                const vg::VG_Index new_id = scene.addSkeleton(
-                                    particles, solver, skel, {0.0f, 1.2f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), rel
-                                );
-                                scene.m_selected_id = new_id;
-                            }
-                        }
-                    } else if (ext == ".json") {
-                        std::filesystem::path sibling_glb = entry.path();
-                        sibling_glb.replace_extension(".glb");
-                        if (std::filesystem::exists(sibling_glb)) {
-                            ImGui::TextDisabled("[CLYSM] %s (auto con Rig)", fname.c_str());
-                        } else {
-                            ImGui::Text("[SCENE] %s", fname.c_str());
-                            ImGui::SameLine();
-                            if (ImGui::SmallButton("Load")) {
-                                resetGrab();
-                                vg::vg_loadSceneJson(rel, scene, particles, solver, rigid_bodies);
-                                physics_steps = 0;
-                            }
+                ImGui::PushID(rel.c_str());
+                if (ext == ".obj" || ext == ".glb" || ext == ".gltf") {
+                    const char* badge = (ext == ".glb") ? "[GLB]" : ((ext == ".gltf") ? "[GLTF]" : "[OBJ]");
+                    if (!last_imported_asset_path.empty() && rel == last_imported_asset_path) {
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.60f, 1.0f), "[NEW] %s %s", badge, fname.c_str());
+                    } else {
+                        ImGui::Text("%s %s", badge, fname.c_str());
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Spawn")) {
+                        spawnAssetInEditor(rel, fname, ext);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Flexbody")) {
+                        vg::VG_ObjMesh mesh;
+                        if (vg::vg_loadMesh(rel, mesh)) {
+                            vg::VG_Skeleton skel = vg::vg_generateSkeletonFromObj(
+                                mesh, 3, 2, 2, vg::vg_materialCrashMetal(), fname, rel
+                            );
+                            const vg::VG_Index new_id = scene.addSkeleton(
+                                particles, solver, skel, {0.0f, 1.5f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), ""
+                            );
+                            scene.m_selected_id = new_id;
                         }
                     }
-                    ImGui::PopID();
+                    if (ext == ".glb" || ext == ".gltf") {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Rig")) {
+                            loadCharacterRig(rel);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Level")) {
+                            loadStaticLevel(rel);
+                        }
+                    }
+                } else if (ext == ".vgskel") {
+                    ImGui::Text("[SKEL] %s", fname.c_str());
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Spawn")) {
+                        vg::VG_Skeleton skel;
+                        if (vg::vg_loadSkeletonJson(rel, skel)) {
+                            const vg::VG_Index new_id = scene.addSkeleton(
+                                particles, solver, skel, {0.0f, 1.2f, 0.0f}, 1.0f, vg::VG_Vec3(0.0f), rel
+                            );
+                            scene.m_selected_id = new_id;
+                        }
+                    }
+                } else if (ext == ".json") {
+                    if (item.m_is_clysm_companion) {
+                        ImGui::TextDisabled("[CLYSM] %s (auto con Rig)", fname.c_str());
+                    } else {
+                        ImGui::Text("[SCENE] %s", fname.c_str());
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Load")) {
+                            resetGrab();
+                            vg::vg_loadSceneJson(rel, scene, particles, solver, rigid_bodies);
+                            physics_steps = 0;
+                        }
+                    }
                 }
-            } else {
-                ImGui::TextDisabled("Carpeta assets/ no encontrada");
+                ImGui::PopID();
+            };
+
+            vg::VG_Size imported_count = 0;
+            vg::VG_Size builtin_count = 0;
+            for (const auto& item : asset_browser_entries) {
+                if (item.m_is_imported) ++imported_count;
+                else ++builtin_count;
+            }
+
+            if (imported_count > 0) {
+                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Imported (assets/imported/ — %zu)", imported_count);
+                for (const auto& item : asset_browser_entries) {
+                    if (item.m_is_imported) renderAssetRow(item);
+                }
+                ImGui::Separator();
+            }
+
+            if (builtin_count > 0) {
+                ImGui::TextDisabled("Built-in Assets (assets/ — %zu)", builtin_count);
+                for (const auto& item : asset_browser_entries) {
+                    if (!item.m_is_imported) renderAssetRow(item);
+                }
+            } else if (imported_count == 0) {
+                ImGui::TextDisabled("No hay assets en assets/ ni assets/imported/. Arrastra un .glb, .gltf u .obj.");
             }
         }
         ImGui::End();
+
+        if (show_asset_importer_window) {
+            ImGui::SetNextWindowSize(ImVec2(540.0f, 470.0f), ImGuiCond_FirstUseEver);
+            if (ImGui::Begin("Asset Importer (Drag & Drop -> assets/imported/)", &show_asset_importer_window)) {
+                ImGui::PushItemWidth(-FLT_MIN);
+
+                if (!pending_import_files.empty()) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.65f, 1.0f), "Archivos listos para importar (%zu):", pending_import_files.size());
+                    for (vg::VG_Size fi = 0; fi < std::min<vg::VG_Size>(pending_import_files.size(), 4u); ++fi) {
+                        ImGui::BulletText("%s", pending_import_files[fi].c_str());
+                    }
+                    if (pending_import_files.size() > 4u) {
+                        ImGui::TextDisabled("... y %zu archivo(s) mas.", pending_import_files.size() - 4u);
+                    }
+                } else {
+                    ImGui::TextDisabled("Arrastra .glb / .gltf / .obj a la ventana o indica una ruta local:");
+                }
+
+                ImGui::TextDisabled("Ruta manual (.glb / .gltf / .obj)");
+                if (ImGui::InputText("##ManualImportPath", manual_import_path_buf, sizeof(manual_import_path_buf))) {
+                    const std::string typed(manual_import_path_buf);
+                    if (!typed.empty() && std::filesystem::exists(typed)) {
+                        pending_import_files = {typed};
+                        vg::vg_probeImportAsset(typed, pending_import_probe);
+                    }
+                }
+
+                if (pending_import_probe.m_success) {
+                    const vg::VG_Vec3 raw_dim = pending_import_probe.dimensions();
+                    const glm::mat3 r3(asset_import_opts.computeRotationMatrix());
+                    const glm::mat3 abs_r3(
+                        glm::abs(r3[0]),
+                        glm::abs(r3[1]),
+                        glm::abs(r3[2])
+                    );
+                    const vg::VG_Vec3 final_dim = (abs_r3 * raw_dim) * asset_import_opts.sanitizedScale();
+                    ImGui::Separator();
+                    ImGui::TextWrapped(
+                        "Geometria: %zu verts | %zu tris | %zu bones | %zu mats",
+                        pending_import_probe.m_vertex_count,
+                        pending_import_probe.m_triangle_count,
+                        pending_import_probe.m_bone_count,
+                        pending_import_probe.m_material_count
+                    );
+                    ImGui::TextWrapped(
+                        "Dimension original: %.3f x %.3f x %.3f  ->  Final (m): %.3f x %.3f x %.3f",
+                        raw_dim.x, raw_dim.y, raw_dim.z,
+                        final_dim.x, final_dim.y, final_dim.z
+                    );
+                } else if (!pending_import_probe.m_error_msg.empty()) {
+                    ImGui::TextColored(ImVec4(0.98f, 0.45f, 0.40f, 1.0f), "%s", pending_import_probe.m_error_msg.c_str());
+                }
+
+                ImGui::Separator();
+                ImGui::TextDisabled("Presets de Escala Uniforme");
+                if (ImGui::SmallButton("1.0 (m / Blender)")) asset_import_opts.m_uniform_scale = 1.0f;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("0.01 (cm -> m / Mixamo)")) asset_import_opts.m_uniform_scale = 0.01f;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("0.1 (dm -> m)")) asset_import_opts.m_uniform_scale = 0.1f;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("10.0")) asset_import_opts.m_uniform_scale = 10.0f;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("100.0")) asset_import_opts.m_uniform_scale = 100.0f;
+
+                ImGui::TextDisabled("Factor de escala uniforme");
+                ImGui::DragFloat("##ImportUniformScale", &asset_import_opts.m_uniform_scale, 0.01f, 0.0001f, 1000.0f, "%.4f");
+
+                ImGui::TextDisabled("Orientacion / Conversion de Eje Vertical");
+                int axis_idx = static_cast<int>(asset_import_opts.m_up_axis);
+                if (ImGui::Combo(
+                        "##ImportUpAxis",
+                        &axis_idx,
+                        "Y-Up (Estandar glTF / Blender Export)\0Z-Up -> Y-Up (-90 deg X / OBJ crudo)\0Invertir Frente (+180 deg Y)\0Z-Up -> Y-Up + 180 deg Y\0")) {
+                    asset_import_opts.m_up_axis = static_cast<vg::VG_AssetUpAxis>(axis_idx);
+                }
+
+                ImGui::TextDisabled("Rotacion adicional XYZ (grados)");
+                ImGui::DragFloat3("##ImportExtraRot", &asset_import_opts.m_extra_rotation_deg.x, 1.0f, -360.0f, 360.0f, "%.1f deg");
+
+                if (ImGui::SmallButton("Reset Escala y Orientacion")) {
+                    asset_import_opts.m_uniform_scale = 1.0f;
+                    asset_import_opts.m_up_axis = vg::VG_AssetUpAxis::YUpStandard;
+                    asset_import_opts.m_extra_rotation_deg = vg::VG_Vec3(0.0f);
+                    asset_import_opts.m_snap_to_ground = false;
+                }
+
+                ImGui::Separator();
+                ImGui::Checkbox("Apoyar base en suelo (Y = 0)", &asset_import_opts.m_snap_to_ground);
+                ImGui::Checkbox("Empaquetar .gltf externo como .glb binario", &asset_import_opts.m_pack_gltf_to_glb);
+                ImGui::Checkbox("Sobrescribir si ya existe en assets/imported/", &asset_import_opts.m_overwrite_existing);
+                ImGui::Checkbox("Spawnear automaticamente en la escena al importar", &asset_import_auto_spawn);
+                ImGui::Checkbox("Auto-importar futuros Drag & Drop sin abrir este dialogo", &asset_import_auto_on_drop);
+
+                ImGui::Separator();
+                const bool has_target = !pending_import_files.empty() || manual_import_path_buf[0] != '\0';
+                ImGui::BeginDisabled(!has_target);
+                if (ImGui::Button("Importar a assets/imported/", ImVec2(260.0f, 0.0f))) {
+                    std::vector<std::string> targets = pending_import_files;
+                    if (targets.empty() && manual_import_path_buf[0] != '\0') {
+                        targets.emplace_back(manual_import_path_buf);
+                    }
+                    executeAssetImportBatch(targets);
+                    if (asset_import_status_ok) {
+                        pending_import_files.clear();
+                        pending_import_probe = vg::VG_AssetImportResult{};
+                        show_asset_importer_window = false;
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Cerrar", ImVec2(-FLT_MIN, 0.0f))) {
+                    pending_import_files.clear();
+                    show_asset_importer_window = false;
+                }
+
+                ImGui::PopItemWidth();
+            }
+            ImGui::End();
+        }
 
         // Panel Timeline + Exportación de animaciones físicas para Clysm
         if (ImGui::Begin("Timeline")) {
