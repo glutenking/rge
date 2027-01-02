@@ -544,6 +544,7 @@ public:
                             bodies.m_linear_velocities[prb] += st.m_entry_impulse * 0.45f;
                         }
                     }
+                    ctrl.notifyImpact(st.m_entry_impulse, std::clamp(imp_len / 4.5f, 0.25f, 1.0f));
                     if (imp_len > 2.8f) {
                         const VG_Real drop = std::clamp((imp_len - 2.5f) * 0.35f, 0.2f, 0.85f);
                         ctrl.m_balance_health = std::max(0.0f, ctrl.m_balance_health - drop);

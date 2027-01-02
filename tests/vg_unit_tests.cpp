@@ -4668,6 +4668,184 @@ void testActiveRagdollArmReachGrabPose() {
     check(ok, "active_ragdoll_arm_reach_grab_pose", "(arm reach blend, hand advance, stability, or brace yield failed)");
 }
 
+void testActiveRagdollHitReactionAndFallReach() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "active_ragdoll_hit_reaction_and_fall_reach", "(could not load anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(40);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    const bool init_ok = ctrl.init(bodies, binding);
+    ctrl.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+
+    const bool bones_ok =
+        init_ok &&
+        ctrl.m_pelvis_bone >= 0 &&
+        ctrl.m_chest_bone >= 0 &&
+        ctrl.m_hand_l_bone >= 0 &&
+        ctrl.m_hand_r_bone >= 0;
+    if (!bones_ok) {
+        check(false, "active_ragdoll_hit_reaction_and_fall_reach", "(failed to init active ragdoll or cache key bones)");
+        return;
+    }
+
+    const vg::VG_Index pelvis_rb = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)];
+    const vg::VG_Index chest_rb = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_chest_bone)];
+    const vg::VG_Index hand_l_rb = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_hand_l_bone)];
+    const vg::VG_Index hand_r_rb = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_hand_r_bone)];
+
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    const vg::VG_Real sub_dt = dt / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    auto stepRagdollFrame = [&]() {
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, sub_dt);
+            vg::vg_stepRigidBodiesWithConstraints(
+                bodies, {0.0f, -9.81f, 0.0f}, 0.0f, sub_dt, 1,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                    ctrl.solvePoseMotorsXPBD(rb, binding, h);
+                    biomech.solve(rb, h);
+                }
+            );
+        }
+    };
+    auto allBodiesFinite = [&]() -> bool {
+        for (vg::VG_Size i = 0; i < bodies.size(); ++i) {
+            const vg::VG_Vec3& p = bodies.m_positions[i];
+            const vg::VG_Vec3& v = bodies.m_linear_velocities[i];
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                return false;
+            }
+        }
+        return std::isfinite(ctrl.m_hit_reaction.m_intensity) &&
+               std::isfinite(ctrl.m_fall_reach.m_weight);
+    };
+    auto maxJointSeparation = [&]() -> vg::VG_Real {
+        vg::VG_Real max_sep = 0.0f;
+        for (const vg::VG_JointConstraint& j : biomech.m_joints) {
+            if (j.m_body_a >= bodies.size() || j.m_body_b >= bodies.size()) continue;
+            const vg::VG_Vec3 wa = bodies.m_positions[j.m_body_a] + bodies.m_orientations[j.m_body_a] * j.m_local_anchor_a;
+            const vg::VG_Vec3 wb = bodies.m_positions[j.m_body_b] + bodies.m_orientations[j.m_body_b] * j.m_local_anchor_b;
+            max_sep = std::max(max_sep, glm::length(wa - wb));
+        }
+        return max_sep;
+    };
+
+    // Settle in StandBalance
+    for (int f = 0; f < 25; ++f) {
+        stepRagdollFrame();
+    }
+
+    // 1. Frontal push (-Z): directional hit reaction + decay + stays upright
+    const vg::VG_Vec3 front_imp{0.0f, 0.15f, -2.0f};
+    bodies.m_linear_velocities[chest_rb] += front_imp;
+    bodies.m_linear_velocities[pelvis_rb] += front_imp * 0.45f;
+    ctrl.notifyImpact(front_imp, 0.72f);
+    stepRagdollFrame();
+
+    const vg::VG_Real front_intensity = ctrl.m_hit_reaction.m_intensity;
+    const vg::VG_Real front_dir_z = ctrl.m_hit_reaction.m_local_dir.z;
+
+    for (int f = 0; f < 80; ++f) {
+        stepRagdollFrame();
+    }
+    const vg::VG_Real front_decayed = ctrl.m_hit_reaction.m_intensity;
+    const vg::VG_Real pelvis_y_after_front = bodies.m_positions[pelvis_rb].y;
+    const bool finite_after_front = allBodiesFinite();
+
+    // 2. Lateral push (+X): directional hit reaction
+    const vg::VG_Vec3 side_imp{2.0f, 0.15f, 0.0f};
+    bodies.m_linear_velocities[chest_rb] += side_imp;
+    bodies.m_linear_velocities[pelvis_rb] += side_imp * 0.45f;
+    ctrl.notifyImpact(side_imp, 0.72f);
+    stepRagdollFrame();
+
+    const vg::VG_Real side_intensity = ctrl.m_hit_reaction.m_intensity;
+    const vg::VG_Real side_dir_x = ctrl.m_hit_reaction.m_local_dir.x;
+
+    for (int f = 0; f < 80; ++f) {
+        stepRagdollFrame();
+    }
+
+    // 3. Automatic detection by chest velocity delta (without calling notifyImpact)
+    ctrl.m_hit_reaction.m_intensity = 0.0f;
+    bodies.m_linear_velocities[chest_rb] += vg::VG_Vec3(0.0f, 0.0f, 3.2f);
+    stepRagdollFrame();
+    const vg::VG_Real auto_detect_intensity = ctrl.m_hit_reaction.m_intensity;
+
+    // 4. Strong knockdown -> Reach-for-Ground reflex
+    const vg::VG_Real pre_fall_hand_l_y = bodies.m_positions[hand_l_rb].y;
+    const vg::VG_Real pre_fall_hand_r_y = bodies.m_positions[hand_r_rb].y;
+    ctrl.m_auto_recover = false;
+    ctrl.m_balance_health = 0.25f;
+    bodies.m_linear_velocities[chest_rb] += vg::VG_Vec3(0.0f, 0.2f, -6.0f);
+    bodies.m_linear_velocities[pelvis_rb] += vg::VG_Vec3(0.0f, 0.1f, -3.2f);
+
+    vg::VG_Real max_fall_reach_w = 0.0f;
+    vg::VG_Real min_hand_l_y = pre_fall_hand_l_y;
+    vg::VG_Real min_hand_r_y = pre_fall_hand_r_y;
+    bool targets_valid = false;
+    bool fall_finite = true;
+
+    for (int f = 0; f < 65; ++f) {
+        stepRagdollFrame();
+        if (!allBodiesFinite()) {
+            fall_finite = false;
+            break;
+        }
+        max_fall_reach_w = std::max(max_fall_reach_w, ctrl.m_fall_reach.m_weight);
+        min_hand_l_y = std::min(min_hand_l_y, bodies.m_positions[hand_l_rb].y);
+        min_hand_r_y = std::min(min_hand_r_y, bodies.m_positions[hand_r_rb].y);
+        if (ctrl.m_fall_reach.m_weight > 0.35f) {
+            const vg::VG_Vec3& tl = ctrl.m_fall_reach.m_ground_target_l;
+            const vg::VG_Vec3& tr = ctrl.m_fall_reach.m_ground_target_r;
+            if (std::isfinite(tl.x) && std::isfinite(tl.y) && std::isfinite(tl.z) &&
+                std::isfinite(tr.x) && std::isfinite(tr.y) && std::isfinite(tr.z) &&
+                tl.y >= -0.05f && tl.y <= 0.30f &&
+                tr.y >= -0.05f && tr.y <= 0.30f) {
+                targets_valid = true;
+            }
+        }
+    }
+    const vg::VG_Real joint_sep = maxJointSeparation();
+
+    const bool ok =
+        front_intensity > 0.35f &&
+        front_dir_z < -0.5f &&
+        front_decayed < 0.15f &&
+        pelvis_y_after_front > 0.65f &&
+        finite_after_front &&
+        side_intensity > 0.35f &&
+        side_dir_x > 0.5f &&
+        auto_detect_intensity > 0.20f &&
+        max_fall_reach_w > 0.35f &&
+        targets_valid &&
+        min_hand_l_y < pre_fall_hand_l_y - 0.18f &&
+        min_hand_r_y < pre_fall_hand_r_y - 0.18f &&
+        min_hand_l_y < 0.65f &&
+        min_hand_r_y < 0.65f &&
+        fall_finite &&
+        joint_sep < 0.35f;
+
+    if (!ok) {
+        std::printf(
+            "  [diag] hit_fall: front=(i=%.3f,z=%.3f,dec=%.3f,pelY=%.3f) side=(i=%.3f,x=%.3f) "
+            "auto=%.3f fallW=%.3f tgts=%d handY=(%.3f->%.3f, %.3f->%.3f) fin=%d sep=%.3f\n",
+            front_intensity, front_dir_z, front_decayed, pelvis_y_after_front,
+            side_intensity, side_dir_x, auto_detect_intensity, max_fall_reach_w,
+            targets_valid ? 1 : 0, pre_fall_hand_l_y, min_hand_l_y, pre_fall_hand_r_y, min_hand_r_y,
+            fall_finite ? 1 : 0, joint_sep);
+    }
+    check(ok, "active_ragdoll_hit_reaction_and_fall_reach", "(directional hit reaction, auto-shock detection, or fall reach failed)");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -4736,9 +4914,10 @@ int main(int argc, char** argv) {
     testSpringArmBvhObbAndSmoothing();
     testSceneIoFullPlayableRoundtrip();
     testActiveRagdollArmReachGrabPose();
+    testActiveRagdollHitReactionAndFallReach();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (63/63)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (64/64)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

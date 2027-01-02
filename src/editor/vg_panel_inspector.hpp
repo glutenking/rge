@@ -825,15 +825,13 @@ inline void vg_drawInspectorPanel(VG_InspectorPanelContext& ctx) {
                     ctx.m_has_play_snapshot = false;
                 }
                 if (ctx.m_biomech_binding.m_active) {
-                    ImGui::SameLine();
-                    if (ImGui::Button("Push Chest")) {
+                    auto applyRagdollPush = [&](const VG_Vec3& imp, VG_Real balance_drop) {
                         const VG_Size chest_bone = (ctx.m_active_ragdoll.m_chest_bone >= 0)
                             ? static_cast<VG_Size>(ctx.m_active_ragdoll.m_chest_bone)
                             : std::min<VG_Size>(2, ctx.m_biomech_binding.m_bone_to_rigid.size() - 1);
                         const VG_Index rb_idx = ctx.m_biomech_binding.m_bone_to_rigid[chest_bone];
                         if (rb_idx < ctx.m_rigid_bodies.size()) {
                             ctx.m_rigid_bodies.wakeAll();
-                            const VG_Vec3 imp(3.8f, 0.4f, 1.5f);
                             ctx.m_rigid_bodies.m_linear_velocities[rb_idx] += imp;
                             if (ctx.m_active_ragdoll.m_pelvis_bone >= 0 &&
                                 static_cast<VG_Size>(ctx.m_active_ragdoll.m_pelvis_bone) < ctx.m_biomech_binding.m_bone_to_rigid.size()) {
@@ -842,13 +840,37 @@ inline void vg_drawInspectorPanel(VG_InspectorPanelContext& ctx) {
                                     ctx.m_rigid_bodies.m_linear_velocities[prb] += imp * 0.45f;
                                 }
                             }
-                            ctx.m_active_ragdoll.m_balance_health = std::max(0.0f, ctx.m_active_ragdoll.m_balance_health - 0.55f);
+                            const VG_Real imp_len = glm::length(imp);
+                            ctx.m_active_ragdoll.notifyImpact(imp, std::clamp(imp_len / 4.5f, 0.25f, 1.0f));
+                            ctx.m_active_ragdoll.m_balance_health = std::max(0.0f, ctx.m_active_ragdoll.m_balance_health - balance_drop);
                         }
+                    };
+                    ImGui::SameLine();
+                    if (ImGui::Button("Push Chest")) {
+                        applyRagdollPush(VG_Vec3(3.8f, 0.4f, 1.5f), 0.55f);
+                    }
+                    const VG_Quat q_char_yaw = glm::angleAxis(ctx.m_active_ragdoll.m_current_yaw_rad, VG_Vec3(0.0f, 1.0f, 0.0f));
+                    if (ImGui::SmallButton("Push Front")) {
+                        applyRagdollPush(q_char_yaw * VG_Vec3(0.0f, 0.25f, -2.8f), 0.25f);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Push Side")) {
+                        applyRagdollPush(q_char_yaw * VG_Vec3(2.8f, 0.25f, 0.0f), 0.25f);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Push Back")) {
+                        applyRagdollPush(q_char_yaw * VG_Vec3(0.0f, 0.25f, 2.8f), 0.25f);
                     }
 
                     if (ctx.m_active_ragdoll.m_active) {
                         ImGui::Separator();
                         ImGui::TextDisabled("Active Ragdoll (Euphoria Balance & Gait)");
+                        ImGui::TextDisabled(
+                            "Hit React: %.2f | Fall Reach: %.2f | Arm Reach: %.2f",
+                            ctx.m_active_ragdoll.m_hit_reaction.m_intensity,
+                            ctx.m_active_ragdoll.m_fall_reach.m_weight,
+                            ctx.m_active_ragdoll.m_arm_reach.m_weight
+                        );
                         const bool possessing_char = (ctx.m_possess_active && ctx.m_possess_context == VG_InputContext::OnFoot);
                         if (possessing_char) {
                             if (ImGui::Button("Exit Possess [Esc]", ImVec2(-FLT_MIN, 0.0f))) {

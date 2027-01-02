@@ -117,8 +117,8 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 ## Hito 26: Escena Jugable Completa (Spring-Arm BVH y Escena Integral) (Completado)
 - [x] `feat/playable-scene-camera`: cámara *spring-arm* con colisión BVH/OBB y suavizado asimétrico en `[POSSESS]`, más serialización integral de escena (`.json`/`.vgscene`) con triggers, nivel estático, entorno y gravedad.
 
-## Hito 27: Euphoria / Biomecánica 2.0 (Agarre con Brazos y Hit Reactions)
-- [ ] `feat/euphoria-biomech-v2`: acople de `VG_ObjectGrabber` con pose de brazos del *Active Ragdoll*, reacciones direccionales a impactos y *reach-for-ground* al caer.
+## Hito 27: Euphoria / Biomecánica 2.0 (Agarre con Brazos y Hit Reactions) (Completado)
+- [x] `feat/euphoria-biomech-v2`: acople de `VG_ObjectGrabber` con pose de brazos del *Active Ragdoll*, reacciones direccionales a impactos y *reach-for-ground* al caer.
 
 ## Hito 28: Multi-Personaje y Producción Clysm
 - [ ] `feat/multi-character-rig`: múltiples *Active Ragdolls* independientes en escena con interacción física entre personajes y exportación combinada al *Timeline*.

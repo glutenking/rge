@@ -13,7 +13,7 @@ Motor de videojuegos y estudio de simulación **physics-first** en **C++20** (XP
 | `vg_engine` | Librería estática | Núcleo físico y biomecánico puro en C++20 + GLM (XPBD, cuerpos rígidos, BVH, biomecánica, Active Ragdoll, Motion Graph, cargadores `.obj`/`.glb` y exportadores `.glb`/`.jton`/CSV). Sin dependencias gráficas. |
 | `vg_editor` | Ejecutable | **Clysm Physics Studio** (Raylib + Dear ImGui docking + ImGuizmo): editor visual 3D PBR, *Hierarchy*, *Inspector*, *Assets*, *Timeline*, *Motion Graph* y exportación de animaciones. |
 | `vg_sandbox` | Ejecutable | Banco de pruebas ligero de escenas físicas (`[1]`–`[6]`). |
-| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **62/62** tests). |
+| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **64/64** tests). |
 
 ---
 
@@ -70,7 +70,7 @@ ctest --test-dir build -C Release --output-on-failure
 | **Zoom de cámara** | **Rueda del ratón** |
 | **Desplazar cámara (pan)** | **`W` / `A` / `S` / `D`** (con el ratón sobre *Viewport*) |
 | **Conducir vehículo seleccionado** | **`W`/`A`/`S`/`D`** o **Flechas** + **`B`/`Space`** (freno de mano, vía `VG_InputMap`) con *Drive Selected Car* activo |
-| **Modo `[POSSESS]` (Playtest en vivo)** | Botón **`Possess`** / **`Possess Vehicle`** / **`Possess Character`** en *Inspector*; salir con **`Esc`**. Bloquea `ImGuizmo` (`W/E/R`) y selección por clic, activa cámara 3ª persona *Spring-Arm* (`VG_SpringArmCamera`) con colisión BVH/OBB estático y suavizado asimétrico (rotable con ratón o **stick derecho** del mando) y en **`OnFoot`** permite agarrar/soltar (**`E` / `X`**) y lanzar (**`Q` / `RB`**) objetos físicos con `VG_BODY_FLAG_PICKABLE` (con HUD en *Viewport* y guía cian 3D). |
+| **Modo `[POSSESS]` (Playtest en vivo)** | Botón **`Possess`** / **`Possess Vehicle`** / **`Possess Character`** en *Inspector*; salir con **`Esc`**. Bloquea `ImGuizmo` (`W/E/R`) y selección por clic, activa cámara 3ª persona *Spring-Arm* (`VG_SpringArmCamera`) con colisión BVH/OBB estático y suavizado asimétrico (rotable con ratón o **stick derecho** del mando) y en **`OnFoot`** permite agarrar/soltar (**`E` / `X`**) y lanzar (**`Q` / `RB`**) objetos físicos con `VG_BODY_FLAG_PICKABLE` acoplando automáticamente la pose física de brazos (*Arm Reach*) del *Active Ragdoll* (con HUD en *Viewport* y guía cian 3D). |
 | **Agarrar / arrastrar en `[PLAY]`** | **Clic izquierdo** + arrastrar sobre cajas rígidas o nodos (`[P]` para anclar nodo) |
 | **Grabar clip visual de depuración** | **`F9`** (4 s), **`Shift + F9`** (10 s) en `captures/session_NNN/` |
 | **Captura instantánea PNG** | **`F10`** o botón **`Captura [F10]`** |
@@ -134,7 +134,7 @@ Desde el **Inspector → `Blender GLB Rig & PBR`** puedes:
 - Cambiar **Skin Layer**: `Hidden (Ecorche)`, `X-Ray Wireframe` o `Solid PBR Skin`.
 - Mostrar/ocultar huesos de marfil, músculos volumétricos, tendones, ligamentos, fibras XPBD y *hitboxes*.
 - Activar simulación de tejido blando (**Soft Tissue / Flesh Simulation**).
-- Controlar el **Active Ragdoll**: `Passive (Limp)`, `Stand & Balance`, `Walk Cycle` o `Impact Brace`, además de velocidad, dirección (`Facing Heading`), fuerza motora y botón **`Push Chest`**.
+- Controlar el **Active Ragdoll**: `Passive (Limp)`, `Stand & Balance`, `Walk Cycle` o `Impact Brace`, además de velocidad, dirección (`Facing Heading`), fuerza motora, reacciones direccionales a impactos (*Hit Reactions* automáticas y manuales), reflejo *Reach-for-Ground* al caer, pose de brazos al agarrar (*Arm Reach*), botones **`Push Chest`**, **`Push Front`**, **`Push Side`** y **`Push Back`**, y telemetría en vivo (`Hit React | Fall Reach | Arm Reach`).
 
 ---
 
@@ -212,7 +212,7 @@ motorvg/
 │   ├── debug_renderer/    # Render de depuración Raylib y grabadora de capturas
 │   ├── editor/            # vg_editor (Clysm Physics Studio + vg_panel_*.hpp)
 │   └── main.cpp           # vg_sandbox
-├── tests/                 # Suite de tests headless (62/62 ctest)
+├── tests/                 # Suite de tests headless (64/64 ctest)
 ├── exports/               # Salida de animaciones exportadas (.glb, .jton, .csv, secuencias PNG) [gitignored]
 └── captures/              # Capturas y sesiones de depuración [F9]/[F10] [gitignored]
 ```
