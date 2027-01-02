@@ -14,6 +14,7 @@
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
 #include "vg/vg_scene_io.hpp"
+#include "vg/vg_spring_arm.hpp"
 #include "vg/vg_trigger_volume.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_vehicle.hpp"
@@ -464,6 +465,7 @@ int main(int argc, char** argv) {
     vg::VG_InputContext possess_context = vg::VG_InputContext::Global;
     vg::VG_Real possess_cam_dist_m = 4.5f;
     vg::VG_Real possess_cam_height_m = 0.7f;
+    vg::VG_SpringArmCamera possess_spring_arm;
     vg::VG_Real possess_jump_cooldown_sec = 0.0f;
     vg::VG_ObjectGrabber possess_grabber;
     vg::VG_Vec3 possess_hold_point{0.0f};
@@ -934,6 +936,7 @@ int main(int argc, char** argv) {
             return;
         }
         resetGrab();
+        possess_spring_arm.reset();
         pinned_nodes.clear();
         scene = snap_scene;
         particles = snap_particles;
@@ -965,6 +968,7 @@ int main(int argc, char** argv) {
         auto exitPossess = [&]() {
             if (!possess_active) return;
             possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
+            possess_spring_arm.reset();
             if (possess_context == vg::VG_InputContext::Vehicle) {
                 drive_mode = false;
             }
@@ -975,6 +979,7 @@ int main(int argc, char** argv) {
         };
         auto enterPossess = [&](vg::VG_InputContext ctx, vg::VG_Index ent_id) {
             possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
+            possess_spring_arm.reset();
             possess_active = true;
             possess_context = ctx;
             possess_entity_id = ent_id;
@@ -1527,52 +1532,36 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Cámara orbital o tercera persona en modo [POSSESS] con colisión por raycast contra BVH
+        // Cámara spring-arm en modo [POSSESS] con colisión BVH + OBB estáticos y suavizado asimétrico
         if (possess_active) {
             vg::VG_Vec3 target_pos(camera.target.x, camera.target.y, camera.target.z);
-            bool have_target = false;
             if (possess_context == vg::VG_InputContext::OnFoot && biomech_binding.m_active &&
                 active_ragdoll.m_pelvis_bone >= 0 &&
                 static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone) < biomech_binding.m_bone_to_rigid.size()) {
                 const vg::VG_Index prb = biomech_binding.m_bone_to_rigid[static_cast<vg::VG_Size>(active_ragdoll.m_pelvis_bone)];
                 if (prb < rigid_bodies.size()) {
                     target_pos = rigid_bodies.m_positions[prb] + vg::VG_Vec3(0.0f, possess_cam_height_m, 0.0f);
-                    have_target = true;
                 }
             } else if (const vg::VG_Entity* pent = scene.findEntity(possess_entity_id)) {
                 target_pos = scene.getEntityPosition(*pent, particles, rigid_bodies) + vg::VG_Vec3(0.0f, possess_cam_height_m, 0.0f);
-                have_target = true;
-            }
-            if (have_target) {
-                const float blend = std::clamp(frame_dt_sec * 10.0f, 0.0f, 1.0f);
-                camera.target.x += (target_pos.x - camera.target.x) * blend;
-                camera.target.y += (target_pos.y - camera.target.y) * blend;
-                camera.target.z += (target_pos.z - camera.target.z) * blend;
             }
 
-            const vg::VG_Vec3 orbit_dir{
-                std::cos(cam_pitch_rad) * std::sin(cam_yaw_rad),
-                std::sin(cam_pitch_rad),
-                std::cos(cam_pitch_rad) * std::cos(cam_yaw_rad)
-            };
-            vg::VG_Real desired_dist = possess_cam_dist_m;
-            if (static_level_active && !static_level_bvh.empty()) {
-                vg::VG_RaycastHit hit{};
-                if (static_level_bvh.raycast(
-                        vg::VG_Vec3(camera.target.x, camera.target.y, camera.target.z),
-                        orbit_dir,
-                        desired_dist + 0.35f,
-                        hit)) {
-                    desired_dist = std::max(0.85f, hit.m_distance_m - 0.35f);
-                }
-            }
-            vg::VG_Vec3 cam_pos{
-                camera.target.x + desired_dist * orbit_dir.x,
-                camera.target.y + desired_dist * orbit_dir.y,
-                camera.target.z + desired_dist * orbit_dir.z
-            };
-            cam_pos.y = std::max(cam_pos.y, solver.m_ground_y_m + 0.35f);
+            vg::VG_Vec3 cam_pos{0.0f};
+            vg::VG_Vec3 cam_target{0.0f};
+            possess_spring_arm.evaluate(
+                target_pos,
+                cam_yaw_rad,
+                cam_pitch_rad,
+                possess_cam_dist_m,
+                frame_dt_sec,
+                solver.m_ground_y_m,
+                static_level_active ? &static_level_bvh : nullptr,
+                &rigid_bodies,
+                cam_pos,
+                cam_target
+            );
             camera.position = {cam_pos.x, cam_pos.y, cam_pos.z};
+            camera.target = {cam_target.x, cam_target.y, cam_target.z};
         } else {
             // Actualizar cámara orbital
             camera.position = {
@@ -2069,6 +2058,7 @@ int main(int argc, char** argv) {
             }
             if (ImGui::Button("Reset")) {
                 resetGrab();
+                possess_spring_arm.reset();
                 clearBiomechAndRigState();
                 trigger_system.clear();
                 selected_trigger_id = 0;

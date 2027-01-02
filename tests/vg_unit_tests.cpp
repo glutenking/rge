@@ -19,6 +19,7 @@
 #include "vg/vg_scene_io.hpp"
 #include "vg/vg_skeleton.hpp"
 #include "vg/vg_spatial_hash_grid.hpp"
+#include "vg/vg_spring_arm.hpp"
 #include "vg/vg_triangle_bvh.hpp"
 #include "vg/vg_trigger_volume.hpp"
 #include "vg/vg_types.hpp"
@@ -4210,6 +4211,90 @@ void testObjectGrabberPickHoldAndThrow() {
     );
 }
 
+void testSpringArmBvhObbAndSmoothing() {
+    vg::VG_SpringArmCamera arm;
+    const vg::VG_Vec3 target{0.0f, 1.5f, 0.0f};
+    const vg::VG_Real desired_dist = 4.5f;
+    const vg::VG_Real dt = 1.0f / 60.0f;
+    const vg::VG_Real ground_y = 0.0f;
+    vg::VG_Vec3 cam_pos{0.0f};
+    vg::VG_Vec3 cam_target{0.0f};
+
+    // 1. BVH wall at z = 2.0m shortens distance respecting m_probe_radius_m and sets m_is_occluded
+    vg::VG_TriangleBvh wall_bvh;
+    const std::vector<vg::VG_Vec3> wall_verts = {
+        {-3.0f, 0.0f, 2.0f},
+        { 3.0f, 0.0f, 2.0f},
+        { 3.0f, 4.0f, 2.0f},
+        {-3.0f, 4.0f, 2.0f}
+    };
+    const std::vector<vg::VG_Index> wall_indices = {0, 1, 2, 0, 2, 3};
+    wall_bvh.build(wall_verts, wall_indices);
+
+    arm.reset(target, desired_dist);
+    arm.evaluate(target, 0.0f, 0.0f, desired_dist, dt, ground_y, &wall_bvh, nullptr, cam_pos, cam_target);
+    const vg::VG_Real expected_bvh_dist = 2.0f - arm.m_probe_radius_m;
+    const bool bvh_ok =
+        arm.m_is_occluded &&
+        std::abs(arm.m_current_dist_m - expected_bvh_dist) < 0.02f &&
+        std::abs(cam_pos.z - expected_bvh_dist) < 0.02f;
+
+    // 2. Dynamic rigid box (inv_mass > 0) is ignored; rotated static OBB (inv_mass == 0) occludes
+    vg::VG_RigidBodySystem bodies;
+    bodies.addBox({0.0f, 1.5f, 1.5f}, {0.5f, 0.5f, 0.5f}, 10.0f); // dynamic
+
+    arm.reset(target, desired_dist);
+    arm.evaluate(target, 0.0f, 0.0f, desired_dist, dt, ground_y, nullptr, &bodies, cam_pos, cam_target);
+    const bool dynamic_ignored_ok =
+        !arm.m_is_occluded &&
+        std::abs(arm.m_current_dist_m - desired_dist) < 1e-3f;
+
+    const vg::VG_Quat rot_45_y = glm::angleAxis(0.78539816f, vg::VG_Vec3(0.0f, 1.0f, 0.0f));
+    bodies.addBox({0.0f, 1.5f, 2.5f}, {1.0f, 1.0f, 0.25f}, 0.0f, rot_45_y); // static rotated OBB
+
+    arm.reset(target, desired_dist);
+    arm.evaluate(target, 0.0f, 0.0f, desired_dist, dt, ground_y, nullptr, &bodies, cam_pos, cam_target);
+    const vg::VG_Real obb_occluded_dist = arm.m_current_dist_m;
+    const bool static_obb_ok =
+        arm.m_is_occluded &&
+        obb_occluded_dist >= arm.m_min_dist_m - 1e-4f &&
+        obb_occluded_dist < 2.25f - arm.m_probe_radius_m + 0.05f;
+
+    // 3. Asymmetric smoothing: clearing obstacle recovers progressively (no 1-frame teleport) and converges
+    arm.evaluate(target, 0.0f, 0.0f, desired_dist, dt, ground_y, nullptr, nullptr, cam_pos, cam_target);
+    const vg::VG_Real dist_after_1_frame = arm.m_current_dist_m;
+    const bool progressive_ok =
+        !arm.m_is_occluded &&
+        dist_after_1_frame > obb_occluded_dist + 0.05f &&
+        dist_after_1_frame < desired_dist - 0.5f;
+
+    for (int f = 0; f < 120; ++f) {
+        arm.evaluate(target, 0.0f, 0.0f, desired_dist, dt, ground_y, nullptr, nullptr, cam_pos, cam_target);
+    }
+    const bool converged_ok = std::abs(arm.m_current_dist_m - desired_dist) < 0.02f;
+
+    // 4. Ground clearance when pitching steep downward and no NaNs
+    arm.evaluate(target, 0.0f, -1.2f, desired_dist, dt, ground_y, nullptr, nullptr, cam_pos, cam_target);
+    const bool finite_ok =
+        std::isfinite(cam_pos.x) && std::isfinite(cam_pos.y) && std::isfinite(cam_pos.z) &&
+        std::isfinite(cam_target.x) && std::isfinite(cam_target.y) && std::isfinite(cam_target.z);
+    const bool ground_ok = finite_ok && (cam_pos.y >= ground_y + arm.m_ground_clearance_m - 1e-5f);
+
+    if (!(bvh_ok && dynamic_ignored_ok && static_obb_ok && progressive_ok && converged_ok && ground_ok)) {
+        std::printf(
+            "  [diag] spring_arm: bvh=%d dyn_ign=%d obb=%d (d=%.3f) prog=%d (d1=%.3f) conv=%d (df=%.3f) gnd=%d (y=%.3f)\n",
+            bvh_ok ? 1 : 0, dynamic_ignored_ok ? 1 : 0, static_obb_ok ? 1 : 0, obb_occluded_dist,
+            progressive_ok ? 1 : 0, dist_after_1_frame, converged_ok ? 1 : 0, arm.m_current_dist_m,
+            ground_ok ? 1 : 0, cam_pos.y
+        );
+    }
+    check(
+        bvh_ok && dynamic_ignored_ok && static_obb_ok && progressive_ok && converged_ok && ground_ok,
+        "spring_arm_bvh_obb_and_smoothing",
+        "(BVH occlusion, static rotated OBB vs dynamic ignore, asymmetric recovery, or ground clearance failed)"
+    );
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -4275,9 +4360,10 @@ int main(int argc, char** argv) {
     testInputSetBindingOverloads();
     testTriggerVolumeEventsAndActions();
     testObjectGrabberPickHoldAndThrow();
+    testSpringArmBvhObbAndSmoothing();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (60/60)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (61/61)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
