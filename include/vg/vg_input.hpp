@@ -472,8 +472,18 @@ public:
     }
 
     void setBinding(
-        VG_InputAction action, VG_KeyCode primary, VG_KeyCode secondary = VG_KeyCode::None,
-        VG_KeyCode gamepad = VG_KeyCode::None
+        VG_InputAction action, VG_KeyCode primary, VG_KeyCode secondary = VG_KeyCode::None
+    ) noexcept {
+        const VG_Size idx = static_cast<VG_Size>(action);
+        if (idx >= VG_INPUT_ACTION_COUNT) {
+            return;
+        }
+        m_bindings[idx].m_primary = primary;
+        m_bindings[idx].m_secondary = secondary;
+    }
+
+    void setBinding(
+        VG_InputAction action, VG_KeyCode primary, VG_KeyCode secondary, VG_KeyCode gamepad
     ) noexcept {
         const VG_Size idx = static_cast<VG_Size>(action);
         if (idx >= VG_INPUT_ACTION_COUNT) {

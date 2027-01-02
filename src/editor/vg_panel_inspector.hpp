@@ -5,11 +5,13 @@
 #include "vg/vg_biomechanics.hpp"
 #include "vg/vg_gltf_loader.hpp"
 #include "vg/vg_input.hpp"
+#include "vg/vg_motion_graph.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_prefab.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
 #include "vg/vg_scene_io.hpp"
+#include "vg/vg_trigger_volume.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
@@ -94,6 +96,9 @@ struct VG_InspectorPanelContext {
     VG_ParticleSystem& m_particles;
     VG_XpbdSolver& m_solver;
     VG_RigidBodySystem& m_rigid_bodies;
+    VG_TriggerSystem& m_trigger_system;
+    VG_Index& m_selected_trigger_id;
+    const VG_MotionGraph& m_motion_graph;
 
     VG_GlbRigPreviewState& m_rig_preview;
     VG_PbrAssetGpu& m_rig_preview_gpu;
@@ -477,6 +482,111 @@ inline void vg_drawInspectorPanel(VG_InspectorPanelContext& ctx) {
                 if (ImGui::Button("Launch +X")) { applyLaunch(ctx.m_launch_speed_mps); }
                 ImGui::SameLine();
                 if (ImGui::Button("Launch -X")) { applyLaunch(-ctx.m_launch_speed_mps); }
+            }
+            ImGui::Separator();
+        } else if (VG_TriggerVolume* trig = (ctx.m_selected_trigger_id != 0 ? ctx.m_trigger_system.findTrigger(ctx.m_selected_trigger_id) : nullptr)) {
+            char name_buf[128];
+            std::snprintf(name_buf, sizeof(name_buf), "%s", trig->m_name.c_str());
+            ImGui::TextDisabled("Name");
+            if (ImGui::InputText("##TrigName", name_buf, sizeof(name_buf))) {
+                trig->m_name = name_buf;
+            }
+            ImGui::TextDisabled("ID: %u  |  Type: TriggerVolume", trig->m_id);
+            if (trig->m_any_inside) {
+                ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f), "Overlapping: ACTIVE (%zu)", trig->m_curr_count);
+            } else {
+                ImGui::TextDisabled("Overlapping: idle");
+            }
+            if (trig->m_one_shot && trig->m_triggered_once) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f), "[Fired]");
+            }
+
+            ImGui::Checkbox("Enabled##Trig", &trig->m_enabled);
+            ImGui::SameLine();
+            ImGui::Checkbox("One-Shot##Trig", &trig->m_one_shot);
+
+            const char* shape_items[] = {"Box", "Sphere"};
+            int shape_idx = static_cast<int>(trig->m_shape);
+            ImGui::TextDisabled("Shape");
+            if (ImGui::Combo("##TrigShape", &shape_idx, shape_items, 2)) {
+                trig->m_shape = static_cast<VG_TriggerShape>(shape_idx);
+            }
+
+            ImGui::TextDisabled("Position");
+            ImGui::DragFloat3("##TrigPos", &trig->m_position.x, 0.05f);
+
+            VG_Vec3 euler_deg = glm::degrees(glm::eulerAngles(trig->m_orientation));
+            ImGui::TextDisabled("Rotation (deg)");
+            if (ImGui::DragFloat3("##TrigRot", &euler_deg.x, 0.5f)) {
+                trig->m_orientation = glm::normalize(VG_Quat(glm::radians(euler_deg)));
+            }
+
+            if (trig->m_shape == VG_TriggerShape::Box) {
+                ImGui::TextDisabled("Half Extents (m)");
+                if (ImGui::DragFloat3("##TrigHalfExt", &trig->m_half_extents.x, 0.05f, 0.05f, 50.0f)) {
+                    trig->m_half_extents = glm::max(trig->m_half_extents, VG_Vec3(0.05f));
+                }
+            } else {
+                ImGui::TextDisabled("Radius (m)");
+                if (ImGui::DragFloat("##TrigRadius", &trig->m_radius_m, 0.05f, 0.05f, 50.0f)) {
+                    trig->m_radius_m = std::max(0.05f, trig->m_radius_m);
+                }
+            }
+
+            const char* fire_items[] = {"OnEnter", "OnStay", "OnExit"};
+            int fire_idx = static_cast<int>(trig->m_fire_on);
+            ImGui::TextDisabled("Fire On");
+            if (ImGui::Combo("##TrigFireOn", &fire_idx, fire_items, 3)) {
+                trig->m_fire_on = static_cast<VG_TriggerEventType>(fire_idx);
+            }
+
+            const char* action_items[] = {"None", "Impulse", "GravityChange", "MotionGraphTransition"};
+            int action_idx = static_cast<int>(trig->m_action);
+            ImGui::TextDisabled("Action");
+            if (ImGui::Combo("##TrigAction", &action_idx, action_items, 4)) {
+                trig->m_action = static_cast<VG_TriggerAction>(action_idx);
+            }
+
+            if (trig->m_action == VG_TriggerAction::Impulse) {
+                ImGui::TextDisabled("Impulse Velocity (m/s)");
+                ImGui::DragFloat3("##TrigImpulse", &trig->m_vector.x, 0.1f);
+            } else if (trig->m_action == VG_TriggerAction::GravityChange) {
+                ImGui::TextDisabled("Target Gravity (m/s^2)");
+                ImGui::DragFloat3("##TrigGravity", &trig->m_vector.x, 0.1f);
+            } else if (trig->m_action == VG_TriggerAction::MotionGraphTransition) {
+                ImGui::TextDisabled("Target MotionGraph State");
+                std::string preview = "(None)";
+                for (const VG_MotionState& st : ctx.m_motion_graph.m_states) {
+                    if (st.m_id == trig->m_target_state_id) {
+                        preview = st.m_name + " (#" + std::to_string(st.m_id) + ")";
+                        break;
+                    }
+                }
+                if (ImGui::BeginCombo("##TrigTargetState", preview.c_str())) {
+                    if (ImGui::Selectable("(None)", trig->m_target_state_id == 0)) {
+                        trig->m_target_state_id = 0;
+                    }
+                    for (const VG_MotionState& st : ctx.m_motion_graph.m_states) {
+                        const bool is_cur = (st.m_id == trig->m_target_state_id);
+                        std::string label = st.m_name + " (#" + std::to_string(st.m_id) + ")";
+                        if (ImGui::Selectable(label.c_str(), is_cur)) {
+                            trig->m_target_state_id = st.m_id;
+                        }
+                        if (is_cur) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+
+            ImGui::Spacing();
+            if (ImGui::Button("Delete Trigger", ImVec2(-FLT_MIN, 0.0f))) {
+                const VG_Index del_id = trig->m_id;
+                ctx.m_trigger_system.removeTrigger(del_id);
+                ctx.m_selected_trigger_id = 0;
+                ctx.m_has_play_snapshot = false;
             }
             ImGui::Separator();
         } else {

@@ -13,6 +13,7 @@
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_scene.hpp"
 #include "vg/vg_scene_io.hpp"
+#include "vg/vg_trigger_volume.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_vehicle.hpp"
 #include "vg/vg_xpbd_solver.hpp"
@@ -507,6 +508,10 @@ int main(int argc, char** argv) {
     vg::VG_BiomechRigBinding biomech_binding;
     vg::VG_ActiveRagdollController active_ragdoll;
     vg::VG_TimelineEventTrack timeline_events;
+    vg::VG_TriggerSystem trigger_system;
+    vg::VG_TriggerSystem snap_triggers;
+    vg::VG_Index selected_trigger_id = 0;
+    bool show_triggers = true;
     vg::VG_MotionGraph motion_graph;
     motion_graph.buildDefaultShowcaseGraph();
     vg::VG_MotionGraphPanelState mg_state;
@@ -536,6 +541,7 @@ int main(int argc, char** argv) {
         snap_biomech = biomech_system;
         snap_biomech_binding = biomech_binding;
         snap_active_ragdoll = active_ragdoll;
+        snap_triggers = trigger_system;
         snap_gravity = solver.m_gravity;
         snap_dist = solver.m_distance_constraints;
         snap_vol = solver.m_volume_constraints;
@@ -930,6 +936,8 @@ int main(int argc, char** argv) {
         biomech_system = snap_biomech;
         biomech_binding = snap_biomech_binding;
         active_ragdoll = snap_active_ragdoll;
+        trigger_system = snap_triggers;
+        trigger_system.resetRuntime();
         solver.m_gravity = snap_gravity;
         timeline_sim_sec = 0.0f;
         timeline_events.resetFiredFlags();
@@ -1299,6 +1307,14 @@ int main(int argc, char** argv) {
                 if (motion_graph.m_enabled && biomech_binding.m_active && active_ragdoll.m_active) {
                     motion_graph.evaluate(fixed_dt_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
                 }
+                trigger_system.evaluate(
+                    rigid_bodies,
+                    biomech_binding.m_active ? &biomech_binding : nullptr,
+                    &motion_graph,
+                    solver.m_gravity,
+                    &particles,
+                    &scene
+                );
                 if (possess_active && possess_context == vg::VG_InputContext::Object) {
                     if (const vg::VG_Entity* pent = scene.findEntity(possess_entity_id)) {
                         const bool has_push = glm::length(possess_obj_push) > 1e-4f;
@@ -1813,6 +1829,9 @@ int main(int argc, char** argv) {
                 DrawCube(pp, s, s, s, Color{240, 60, 220, 255});
             }
         }
+        if (show_triggers) {
+            vg::vg_drawTriggerVolumes(trigger_system, selected_trigger_id);
+        }
         EndMode3D();
         EndTextureMode();
 
@@ -1941,6 +1960,14 @@ int main(int argc, char** argv) {
             }
             if (ImGui::Button("Step")) {
                 timeline_events.evaluate(timeline_sim_sec, rigid_bodies, biomech_binding, active_ragdoll, solver.m_gravity);
+                trigger_system.evaluate(
+                    rigid_bodies,
+                    biomech_binding.m_active ? &biomech_binding : nullptr,
+                    &motion_graph,
+                    solver.m_gravity,
+                    &particles,
+                    &scene
+                );
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
                 for (vg::VG_Index s = 0; s < substeps; ++s) {
                     if (drive_mode && vehicle_drive.m_entity_id == scene.m_selected_id) {
@@ -1976,6 +2003,8 @@ int main(int argc, char** argv) {
             if (ImGui::Button("Reset")) {
                 resetGrab();
                 clearBiomechAndRigState();
+                trigger_system.clear();
+                selected_trigger_id = 0;
                 is_playing = false;
                 has_play_snapshot = false;
                 buildInitialEditorScene(scene, particles, solver, rigid_bodies);
@@ -2138,7 +2167,18 @@ int main(int argc, char** argv) {
                     glm::angleAxis(glm::radians(14.0f), vg::VG_Vec3(0.0f, 0.0f, 1.0f))
                 );
                 scene.m_selected_id = id;
+                selected_trigger_id = 0;
             }
+            ImGui::SameLine();
+            if (ImGui::Button("+ Trigger")) {
+                char name[64];
+                std::snprintf(name, sizeof(name), "Trigger_%d", spawn_counter++);
+                const vg::VG_Vec3 spawn_pos = findSpawnPosition(2.0f, 1.0f, 0.0f, 1.5f);
+                selected_trigger_id = trigger_system.addTrigger(name, spawn_pos);
+                scene.m_selected_id = vg::VG_INVALID_ENTITY_ID;
+                has_play_snapshot = false;
+            }
+            ImGui::Checkbox("Show Triggers", &show_triggers);
             ImGui::Separator();
 
             vg::VG_Index pending_delete_id = vg::VG_INVALID_ENTITY_ID;
@@ -2183,6 +2223,36 @@ int main(int argc, char** argv) {
                     has_play_snapshot = false;
                 }
             }
+            if (scene.m_selected_id != vg::VG_INVALID_ENTITY_ID) {
+                selected_trigger_id = 0;
+            }
+            if (!trigger_system.m_triggers.empty()) {
+                ImGui::Separator();
+                ImGui::TextDisabled("Triggers (%zu)", trigger_system.m_triggers.size());
+                vg::VG_Index pending_delete_trigger = 0;
+                for (const vg::VG_TriggerVolume& trig : trigger_system.m_triggers) {
+                    ImGui::PushID(static_cast<int>(trig.m_id) + 50000);
+                    const bool is_sel = (selected_trigger_id == trig.m_id);
+                    char label[128];
+                    std::snprintf(label, sizeof(label), "[Trig] %s%s", trig.m_name.c_str(), trig.m_any_inside ? " *" : "");
+                    if (ImGui::Selectable(label, is_sel, 0, ImVec2(std::max(10.0f, ImGui::GetContentRegionAvail().x - 24.0f), 0.0f))) {
+                        selected_trigger_id = trig.m_id;
+                        scene.m_selected_id = vg::VG_INVALID_ENTITY_ID;
+                    }
+                    ImGui::SameLine(std::max(10.0f, ImGui::GetContentRegionMax().x - 22.0f));
+                    if (ImGui::SmallButton("x##DelTrig")) {
+                        pending_delete_trigger = trig.m_id;
+                    }
+                    ImGui::PopID();
+                }
+                if (pending_delete_trigger != 0) {
+                    trigger_system.removeTrigger(pending_delete_trigger);
+                    if (selected_trigger_id == pending_delete_trigger) {
+                        selected_trigger_id = 0;
+                    }
+                    has_play_snapshot = false;
+                }
+            }
             if (rig_preview.m_active) {
                 ImGui::Separator();
                 const std::string rig_disp_name = !rig_preview.m_asset.m_armature.m_name.empty()
@@ -2222,6 +2292,9 @@ int main(int argc, char** argv) {
                 particles,
                 solver,
                 rigid_bodies,
+                trigger_system,
+                selected_trigger_id,
+                motion_graph,
                 rig_preview,
                 rig_preview_gpu,
                 biomech_system,

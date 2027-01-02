@@ -7,6 +7,7 @@
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_rigid_body.hpp"
 #include "vg/vg_triangle_bvh.hpp"
+#include "vg/vg_trigger_volume.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_xpbd_solver.hpp"
 
@@ -541,6 +542,94 @@ inline void vg_drawBiomechOverlay(
         DrawLine3D(vg_toRaylib(pa), vg_toRaylib(pb), mcol);
         if (act > 0.05f) {
             DrawSphere(vg_toRaylib(0.5f * (pa + pb)), 0.014f + 0.010f * act, mcol);
+        }
+    }
+}
+
+// Draws trigger volumes (translucent OBB or sphere + wireframe), color-coded by action
+inline void vg_drawTriggerVolumes(
+    const VG_TriggerSystem& triggers,
+    VG_Index selected_trigger_id = 0
+) {
+    if (triggers.m_triggers.empty()) {
+        return;
+    }
+    constexpr int edges[12][2] = {
+        {0, 1}, {1, 3}, {3, 2}, {2, 0},
+        {4, 5}, {5, 7}, {7, 6}, {6, 4},
+        {0, 4}, {1, 5}, {2, 6}, {3, 7}
+    };
+    constexpr int faces[6][4] = {
+        {0, 2, 3, 1},
+        {4, 5, 7, 6},
+        {0, 1, 5, 4},
+        {2, 6, 7, 3},
+        {0, 4, 6, 2},
+        {1, 3, 7, 5}
+    };
+
+    for (const VG_TriggerVolume& trig : triggers.m_triggers) {
+        const bool is_sel = (selected_trigger_id != 0 && trig.m_id == selected_trigger_id);
+        Color base{145, 175, 200, 255};
+        if (!trig.m_enabled) {
+            base = Color{110, 115, 125, 255};
+        } else if (trig.m_any_inside) {
+            base = Color{80, 255, 130, 255};
+        } else {
+            switch (trig.m_action) {
+                case VG_TriggerAction::None:
+                    base = Color{145, 180, 205, 255};
+                    break;
+                case VG_TriggerAction::Impulse:
+                    base = Color{255, 165, 45, 255};
+                    break;
+                case VG_TriggerAction::GravityChange:
+                    base = Color{180, 95, 255, 255};
+                    break;
+                case VG_TriggerAction::MotionGraphTransition:
+                    base = Color{55, 220, 235, 255};
+                    break;
+            }
+        }
+
+        const unsigned char fill_alpha = !trig.m_enabled ? 24 : (trig.m_any_inside ? 90 : (is_sel ? 68 : 44));
+        const Color fill_col{base.r, base.g, base.b, fill_alpha};
+        const Color wire_col = is_sel
+            ? Color{255, 240, 90, 255}
+            : Color{base.r, base.g, base.b, static_cast<unsigned char>(trig.m_enabled ? 235 : 120)};
+
+        if (trig.m_shape == VG_TriggerShape::Sphere) {
+            const Vector3 center = vg_toRaylib(trig.m_position);
+            const float radius = std::max(0.05f, trig.m_radius_m);
+            DrawSphere(center, radius, fill_col);
+            DrawSphereWires(center, radius, 12, 12, wire_col);
+        } else {
+            const VG_Vec3 he = glm::max(trig.m_half_extents, VG_Vec3(0.05f));
+            const VG_Vec3 local_corners[8] = {
+                {-he.x, -he.y, -he.z}, { he.x, -he.y, -he.z},
+                {-he.x,  he.y, -he.z}, { he.x,  he.y, -he.z},
+                {-he.x, -he.y,  he.z}, { he.x, -he.y,  he.z},
+                {-he.x,  he.y,  he.z}, { he.x,  he.y,  he.z}
+            };
+            const VG_Real q_len = glm::length(trig.m_orientation);
+            const VG_Quat q = (q_len > 1e-6f) ? (trig.m_orientation / q_len) : VG_Quat{1.0f, 0.0f, 0.0f, 0.0f};
+            Vector3 world_corners[8];
+            for (int c = 0; c < 8; ++c) {
+                world_corners[c] = vg_toRaylib(trig.m_position + (q * local_corners[c]));
+            }
+            for (int f = 0; f < 6; ++f) {
+                const Vector3 v0 = world_corners[faces[f][0]];
+                const Vector3 v1 = world_corners[faces[f][1]];
+                const Vector3 v2 = world_corners[faces[f][2]];
+                const Vector3 v3 = world_corners[faces[f][3]];
+                DrawTriangle3D(v0, v1, v2, fill_col);
+                DrawTriangle3D(v0, v2, v3, fill_col);
+                DrawTriangle3D(v0, v2, v1, fill_col);
+                DrawTriangle3D(v0, v3, v2, fill_col);
+            }
+            for (int e = 0; e < 12; ++e) {
+                DrawLine3D(world_corners[edges[e][0]], world_corners[edges[e][1]], wire_col);
+            }
         }
     }
 }

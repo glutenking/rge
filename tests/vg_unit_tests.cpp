@@ -19,6 +19,7 @@
 #include "vg/vg_skeleton.hpp"
 #include "vg/vg_spatial_hash_grid.hpp"
 #include "vg/vg_triangle_bvh.hpp"
+#include "vg/vg_trigger_volume.hpp"
 #include "vg/vg_types.hpp"
 #include "vg/vg_vehicle.hpp"
 #include "vg/vg_xpbd_solver.hpp"
@@ -3919,6 +3920,182 @@ static void testPrefabCharacterRigRoundtrip() {
     fs::remove(path, ec);
 }
 
+static void testInputSetBindingOverloads() {
+    vg::VG_InputMap input;
+    // Jump defaults to Space / None / GamepadSouth
+    const vg::VG_KeyCode orig_pad = input.getBinding(vg::VG_InputAction::Jump).m_gamepad;
+    input.setBinding(vg::VG_InputAction::Jump, vg::VG_KeyCode::K, vg::VG_KeyCode::J);
+    const vg::VG_ActionBinding after_keys = input.getBinding(vg::VG_InputAction::Jump);
+    const bool preserves_pad =
+        orig_pad == vg::VG_KeyCode::GamepadSouth &&
+        after_keys.m_primary == vg::VG_KeyCode::K &&
+        after_keys.m_secondary == vg::VG_KeyCode::J &&
+        after_keys.m_gamepad == vg::VG_KeyCode::GamepadSouth;
+
+    input.setBinding(vg::VG_InputAction::Jump, vg::VG_KeyCode::Space, vg::VG_KeyCode::None, vg::VG_KeyCode::GamepadEast);
+    const vg::VG_ActionBinding after_full = input.getBinding(vg::VG_InputAction::Jump);
+    const bool updates_pad =
+        after_full.m_primary == vg::VG_KeyCode::Space &&
+        after_full.m_secondary == vg::VG_KeyCode::None &&
+        after_full.m_gamepad == vg::VG_KeyCode::GamepadEast;
+
+    check(
+        preserves_pad && updates_pad,
+        "input_set_binding_overloads_preserve_gamepad",
+        "(setBinding 2/3-arg failed to preserve m_gamepad or 4-arg failed to update it)"
+    );
+}
+
+static void testTriggerVolumeEventsAndActions() {
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(4);
+    const vg::VG_Index rb_idx = bodies.addBox({5.0f, 1.0f, 0.0f}, {0.2f, 0.2f, 0.2f}, 2.0f);
+    vg::VG_Vec3 gravity{0.0f, -9.81f, 0.0f};
+
+    // 1. Rotated Box: exact OnEnter -> OnStay -> OnExit sequence, no solid collision
+    vg::VG_TriggerSystem sys;
+    vg::VG_TriggerVolume box_vol{};
+    box_vol.m_name = "RotBox";
+    box_vol.m_shape = vg::VG_TriggerShape::Box;
+    box_vol.m_position = {0.0f, 1.0f, 0.0f};
+    box_vol.m_orientation = glm::angleAxis(glm::radians(45.0f), vg::VG_Vec3(0.0f, 1.0f, 0.0f));
+    box_vol.m_half_extents = {1.2f, 0.5f, 0.25f};
+    box_vol.m_action = vg::VG_TriggerAction::None;
+    const vg::VG_Index box_id = sys.addTrigger(box_vol);
+
+    // For +45 deg around +Y: local +X maps to (+cos45, 0, -sin45), local +Z maps to (+sin45, 0, +cos45).
+    // So (0.8, 1.0, 0.8) lies along local +Z (~1.13 > 0.25 + 0.2) -> outside,
+    // and (0.8, 1.0, -0.8) lies along local +X (~1.13 <= 1.2) -> inside.
+    bodies.m_positions[rb_idx] = {0.8f, 1.0f, 0.8f};
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool rot_outside_ok = sys.m_last_events.empty() && !sys.findTrigger(box_id)->m_any_inside;
+
+    const vg::VG_Vec3 inside_pos{0.8f, 1.0f, -0.8f};
+    bodies.m_positions[rb_idx] = inside_pos;
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool box_enter_ok =
+        sys.m_last_events.size() == 1 &&
+        sys.m_last_events[0].m_trigger_id == box_id &&
+        sys.m_last_events[0].m_type == vg::VG_TriggerEventType::OnEnter &&
+        sys.m_last_events[0].m_subject_id == static_cast<int32_t>(rb_idx) &&
+        sys.findTrigger(box_id)->m_any_inside &&
+        glm::length(bodies.m_positions[rb_idx] - inside_pos) < 1e-6f;
+
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool box_stay_ok =
+        sys.m_last_events.size() == 1 &&
+        sys.m_last_events[0].m_type == vg::VG_TriggerEventType::OnStay &&
+        sys.findTrigger(box_id)->m_any_inside;
+
+    bodies.m_positions[rb_idx] = {5.0f, 1.0f, 0.0f};
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool box_exit_ok =
+        sys.m_last_events.size() == 1 &&
+        sys.m_last_events[0].m_type == vg::VG_TriggerEventType::OnExit &&
+        !sys.findTrigger(box_id)->m_any_inside;
+
+    // 2. Sphere + Impulse + one_shot + resetRuntime()
+    sys.clear();
+    vg::VG_TriggerVolume sph_vol{};
+    sph_vol.m_name = "BoostSphere";
+    sph_vol.m_shape = vg::VG_TriggerShape::Sphere;
+    sph_vol.m_position = {0.0f, 1.0f, 0.0f};
+    sph_vol.m_radius_m = 1.0f;
+    sph_vol.m_one_shot = true;
+    sph_vol.m_fire_on = vg::VG_TriggerEventType::OnEnter;
+    sph_vol.m_action = vg::VG_TriggerAction::Impulse;
+    sph_vol.m_vector = {0.0f, 7.5f, 0.0f};
+    const vg::VG_Index sph_id = sys.addTrigger(sph_vol);
+
+    bodies.m_positions[rb_idx] = {0.0f, 1.0f, 0.5f};
+    bodies.m_linear_velocities[rb_idx] = {0.0f, 0.0f, 0.0f};
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool sph_enter_imp =
+        sys.m_last_events.size() == 1 &&
+        sys.m_last_events[0].m_type == vg::VG_TriggerEventType::OnEnter &&
+        std::abs(bodies.m_linear_velocities[rb_idx].y - 7.5f) < 1e-4f &&
+        sys.findTrigger(sph_id)->m_triggered_once;
+
+    // Stay + Exit + Re-enter should NOT apply impulse again due to one_shot
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool sph_stay_ok =
+        sys.m_last_events.size() == 1 &&
+        sys.m_last_events[0].m_type == vg::VG_TriggerEventType::OnStay &&
+        std::abs(bodies.m_linear_velocities[rb_idx].y - 7.5f) < 1e-4f;
+
+    bodies.m_positions[rb_idx] = {4.0f, 1.0f, 0.0f};
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool sph_exit_ok =
+        sys.m_last_events.size() == 1 &&
+        sys.m_last_events[0].m_type == vg::VG_TriggerEventType::OnExit;
+
+    bodies.m_positions[rb_idx] = {0.0f, 1.0f, 0.2f};
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool one_shot_respected =
+        sys.m_last_events.size() == 1 &&
+        sys.m_last_events[0].m_type == vg::VG_TriggerEventType::OnEnter &&
+        std::abs(bodies.m_linear_velocities[rb_idx].y - 7.5f) < 1e-4f;
+
+    sys.resetRuntime();
+    const bool reset_cleared =
+        !sys.findTrigger(sph_id)->m_any_inside &&
+        !sys.findTrigger(sph_id)->m_triggered_once &&
+        sys.m_last_events.empty();
+
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool refire_after_reset =
+        std::abs(bodies.m_linear_velocities[rb_idx].y - 15.0f) < 1e-4f;
+
+    // 3. GravityChange
+    sys.clear();
+    vg::VG_TriggerVolume grav_vol{};
+    grav_vol.m_name = "LowGrav";
+    grav_vol.m_position = {0.0f, 1.0f, 0.0f};
+    grav_vol.m_action = vg::VG_TriggerAction::GravityChange;
+    grav_vol.m_vector = {0.0f, -1.62f, 0.0f};
+    sys.addTrigger(grav_vol);
+    bodies.m_positions[rb_idx] = {0.0f, 1.0f, 0.0f};
+    sys.evaluate(bodies, nullptr, nullptr, gravity);
+    const bool grav_ok = std::abs(gravity.y - (-1.62f)) < 1e-4f;
+
+    // 4. MotionGraphTransition
+    sys.clear();
+    vg::VG_MotionGraph mg;
+    vg::VG_MotionState st1{};
+    st1.m_name = "Idle";
+    st1.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+    st1.m_duration_sec = 2.0f;
+    st1.m_loop = true;
+    vg::VG_MotionState st2{};
+    st2.m_name = "Walk";
+    st2.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+    st2.m_duration_sec = 2.0f;
+    st2.m_loop = true;
+    const vg::VG_Index s1 = mg.addState(st1);
+    const vg::VG_Index s2 = mg.addState(st2);
+    mg.addTransition(s1, s2, vg::VG_MotionCondition::Manual, 0.25f, 0.0f);
+    mg.m_entry_state_id = s1;
+    mg.resetRuntime();
+
+    vg::VG_TriggerVolume mg_vol{};
+    mg_vol.m_name = "StartWalk";
+    mg_vol.m_position = {0.0f, 1.0f, 0.0f};
+    mg_vol.m_action = vg::VG_TriggerAction::MotionGraphTransition;
+    mg_vol.m_target_state_id = s2;
+    sys.addTrigger(mg_vol);
+    bodies.m_positions[rb_idx] = {0.0f, 1.0f, 0.0f};
+    sys.evaluate(bodies, nullptr, &mg, gravity);
+    const bool mg_ok = (mg.m_pending_manual_to_id == s2);
+
+    check(
+        rot_outside_ok && box_enter_ok && box_stay_ok && box_exit_ok &&
+        sph_enter_imp && sph_stay_ok && sph_exit_ok && one_shot_respected &&
+        reset_cleared && refire_after_reset && grav_ok && mg_ok,
+        "trigger_volume_events_and_actions",
+        "(rotated Box/Sphere events, Impulse/one_shot, GravityChange, MotionGraphTransition, or resetRuntime failed)"
+    );
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -3981,9 +4158,11 @@ int main(int argc, char** argv) {
     testRecordToggleInput();
     testGamepadGrabThrowAndAxes();
     testAnimationClipTrim();
+    testInputSetBindingOverloads();
+    testTriggerVolumeEventsAndActions();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (56/56)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (58/58)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
