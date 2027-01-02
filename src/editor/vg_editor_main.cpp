@@ -717,6 +717,7 @@ int main(int argc, char** argv) {
 
     auto clearBiomechAndRigState = [&]() {
         possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
+        active_ragdoll.clearReachTarget();
         biomech_system.clear();
         biomech_binding.clear();
         biomech_flesh.clear();
@@ -934,6 +935,7 @@ int main(int argc, char** argv) {
         grabbed_part_idx = -1;
         grabbed_rigid_idx = -1;
         possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
+        active_ragdoll.clearReachTarget();
     };
 
     auto restorePlaySnapshot = [&]() {
@@ -973,6 +975,7 @@ int main(int argc, char** argv) {
         auto exitPossess = [&]() {
             if (!possess_active) return;
             possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
+            active_ragdoll.clearReachTarget();
             possess_spring_arm.reset();
             if (possess_context == vg::VG_InputContext::Vehicle) {
                 drive_mode = false;
@@ -984,6 +987,7 @@ int main(int argc, char** argv) {
         };
         auto enterPossess = [&](vg::VG_InputContext ctx, vg::VG_Index ent_id) {
             possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
+            active_ragdoll.clearReachTarget();
             possess_spring_arm.reset();
             possess_active = true;
             possess_context = ctx;
@@ -1015,6 +1019,8 @@ int main(int argc, char** argv) {
                     active_ragdoll.m_active = true;
                     rigid_bodies.wakeAll();
                 }
+                possess_grabber.m_hold_distance_m = 0.68f;
+                possess_grabber.m_hold_height_offset_m = 0.04f;
                 possess_cam_dist_m = 3.6f;
                 possess_cam_height_m = 0.65f;
             } else if (ctx == vg::VG_InputContext::Object) {
@@ -1326,6 +1332,25 @@ int main(int argc, char** argv) {
                 out_fwd_xz = vg::VG_Vec3(std::sin(yaw), 0.0f, std::cos(yaw));
                 return true;
             };
+            auto updatePossessArmReach = [&]() {
+                if (!possess_grabber.isHolding()) {
+                    active_ragdoll.clearReachTarget();
+                    return;
+                }
+                vg::VG_Vec3 held_pos(0.0f);
+                const bool has_held_pos = possess_grabber.getHeldWorldPosition(scene, particles, rigid_bodies, held_pos);
+                const vg::VG_Vec3 target_pos = has_held_pos
+                    ? (held_pos * 0.70f + possess_hold_point * 0.30f)
+                    : possess_hold_point;
+                vg::VG_Real hand_sep = 0.26f;
+                if (!possess_grabber.m_is_soft &&
+                    possess_grabber.m_held_rigid_index >= 0 &&
+                    static_cast<vg::VG_Size>(possess_grabber.m_held_rigid_index) < rigid_bodies.size()) {
+                    const vg::VG_Vec3 he = rigid_bodies.m_half_extents[static_cast<vg::VG_Size>(possess_grabber.m_held_rigid_index)];
+                    hand_sep = std::clamp(std::max(he.x, he.z) * 1.6f, 0.18f, 0.48f);
+                }
+                active_ragdoll.setReachTarget(target_pos, hand_sep);
+            };
             bool possess_jump_requested = false;
             vg::VG_Vec3 possess_obj_push(0.0f);
             vg::VG_Vec3 possess_obj_torque_axis(0.0f);
@@ -1375,14 +1400,17 @@ int main(int argc, char** argv) {
                         if (input_map.wasPressed(vg::VG_InputAction::Grab)) {
                             if (possess_grabber.isHolding()) {
                                 possess_grabber.release(throw_dir, false, scene, particles, rigid_bodies);
+                                active_ragdoll.clearReachTarget();
                             } else if (possess_grabber.tryGrabNearest(
                                            grab_origin, char_fwd_xz, scene, particles, rigid_bodies,
                                            biomech_binding.m_no_collide_group)) {
                                 possess_hold_point = possess_grabber.computeHoldPoint(grab_origin, char_fwd_xz);
+                                updatePossessArmReach();
                             }
                         }
                         if (input_map.wasPressed(vg::VG_InputAction::Throw) && possess_grabber.isHolding()) {
                             possess_grabber.release(throw_dir, true, scene, particles, rigid_bodies);
+                            active_ragdoll.clearReachTarget();
                         }
                     }
                 } else if (possess_context == vg::VG_InputContext::Object) {
@@ -1460,12 +1488,19 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (possess_active && possess_context == vg::VG_InputContext::OnFoot && possess_grabber.isHolding()) {
-                    vg::VG_Vec3 grab_origin(0.0f), char_fwd_xz(0.0f, 0.0f, 1.0f);
-                    if (getPossessGrabOriginAndFwd(grab_origin, char_fwd_xz)) {
-                        possess_hold_point = possess_grabber.computeHoldPoint(grab_origin, char_fwd_xz);
-                        possess_grabber.stepHold(possess_hold_point, fixed_dt_sec, scene, particles, rigid_bodies);
-                    } else {
+                    if (active_ragdoll.m_balance_health < 0.25f || active_ragdoll.m_behavior == vg::VG_RagdollBehavior::Passive) {
                         possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
+                        active_ragdoll.clearReachTarget();
+                    } else {
+                        vg::VG_Vec3 grab_origin(0.0f), char_fwd_xz(0.0f, 0.0f, 1.0f);
+                        if (getPossessGrabOriginAndFwd(grab_origin, char_fwd_xz)) {
+                            possess_hold_point = possess_grabber.computeHoldPoint(grab_origin, char_fwd_xz);
+                            possess_grabber.stepHold(possess_hold_point, fixed_dt_sec, scene, particles, rigid_bodies);
+                            updatePossessArmReach();
+                        } else {
+                            possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
+                            active_ragdoll.clearReachTarget();
+                        }
                     }
                 }
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);

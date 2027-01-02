@@ -4477,6 +4477,197 @@ void testSceneIoFullPlayableRoundtrip() {
     check(ok, "scene_io_full_playable_roundtrip", "(full .vgscene roundtrip, corrupt guard, or legacy v1 fallback failed)");
 }
 
+void testActiveRagdollArmReachGrabPose() {
+    vg::VG_GlbAsset asset;
+    if (!vg::vg_loadGlbAsset("assets/anatomical_human.glb", asset)) {
+        check(false, "active_ragdoll_arm_reach_grab_pose", "(could not load anatomical_human.glb)");
+        return;
+    }
+
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(40);
+    vg::VG_BiomechSystem biomech;
+    vg::VG_BiomechRigBinding binding;
+    vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 1);
+
+    vg::VG_ActiveRagdollController ctrl;
+    const bool init_ok = ctrl.init(bodies, binding);
+    ctrl.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+
+    const bool arm_bones_ok =
+        init_ok &&
+        ctrl.m_pelvis_bone >= 0 &&
+        ctrl.m_upper_arm_l_bone >= 0 && ctrl.m_upper_arm_r_bone >= 0 &&
+        ctrl.m_forearm_l_bone >= 0 && ctrl.m_forearm_r_bone >= 0 &&
+        ctrl.m_hand_l_bone >= 0 && ctrl.m_hand_r_bone >= 0;
+    if (!arm_bones_ok) {
+        check(false, "active_ragdoll_arm_reach_grab_pose", "(failed to init active ragdoll or cache arm bones)");
+        return;
+    }
+
+    const vg::VG_Index pelvis_rb = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_pelvis_bone)];
+    const vg::VG_Index hand_l_rb = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_hand_l_bone)];
+    const vg::VG_Index hand_r_rb = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_hand_r_bone)];
+
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    const vg::VG_Real sub_dt = dt / static_cast<vg::VG_Real>(vg::VG_DEFAULT_SUBSTEPS);
+    auto stepRagdollFrame = [&]() {
+        for (vg::VG_Index s = 0; s < vg::VG_DEFAULT_SUBSTEPS; ++s) {
+            ctrl.step(bodies, biomech, binding, 0.0f, nullptr, sub_dt);
+            vg::vg_stepRigidBodiesWithConstraints(
+                bodies, {0.0f, -9.81f, 0.0f}, 0.0f, sub_dt, 1,
+                [&](vg::VG_RigidBodySystem& rb, vg::VG_Real h) {
+                    ctrl.solvePoseMotorsXPBD(rb, binding, h);
+                    biomech.solve(rb, h);
+                }
+            );
+        }
+    };
+    auto allBodiesFinite = [&]() -> bool {
+        for (vg::VG_Size i = 0; i < bodies.size(); ++i) {
+            const vg::VG_Vec3& p = bodies.m_positions[i];
+            const vg::VG_Vec3& v = bodies.m_linear_velocities[i];
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                return false;
+            }
+        }
+        return std::isfinite(ctrl.m_arm_reach.m_weight);
+    };
+
+    // 1. Baseline: 30 frames in StandBalance without arm reach
+    vg::VG_Vec3 base_hand_l_rel(0.0f);
+    vg::VG_Vec3 base_hand_r_rel(0.0f);
+    int base_samples = 0;
+    for (int f = 0; f < 30; ++f) {
+        stepRagdollFrame();
+        if (f >= 20) {
+            const vg::VG_Vec3 pel = bodies.m_positions[pelvis_rb];
+            base_hand_l_rel += (bodies.m_positions[hand_l_rb] - pel);
+            base_hand_r_rel += (bodies.m_positions[hand_r_rb] - pel);
+            ++base_samples;
+        }
+    }
+    base_hand_l_rel /= static_cast<vg::VG_Real>(base_samples);
+    base_hand_r_rel /= static_cast<vg::VG_Real>(base_samples);
+
+    // 2. Activate reach target + grab a pickable box with VG_ObjectGrabber
+    const vg::VG_Vec3 init_pelvis = bodies.m_positions[pelvis_rb];
+    const vg::VG_Vec3 reach_offset{0.0f, 0.22f, 0.62f};
+    const vg::VG_Vec3 init_target = init_pelvis + reach_offset;
+
+    const vg::VG_Index box_id =
+        scene.addRigidBox(bodies, "ReachCrate", init_target, {0.14f, 0.14f, 0.14f}, vg::vg_materialWood());
+    (void)box_id;
+
+    vg::VG_ObjectGrabber grabber;
+    grabber.m_hold_distance_m = 0.68f;
+    grabber.m_hold_height_offset_m = 0.04f;
+    const vg::VG_Vec3 init_origin = (ctrl.m_chest_bone >= 0)
+        ? bodies.m_positions[binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_chest_bone)]]
+        : init_pelvis;
+    const bool grabbed_ok = grabber.tryGrabNearest(
+        init_origin, {0.0f, 0.0f, 1.0f}, scene, particles, bodies, binding.m_no_collide_group);
+
+    ctrl.setReachTarget(init_target, 0.26f);
+
+    // 45 frames in StandBalance while holding
+    for (int f = 0; f < 45; ++f) {
+        const vg::VG_Vec3 pel = bodies.m_positions[pelvis_rb];
+        const vg::VG_Vec3 target = pel + reach_offset;
+        if (grabber.isHolding()) {
+            grabber.stepHold(target, dt, scene, particles, bodies);
+        }
+        ctrl.setReachTarget(target, 0.26f);
+        stepRagdollFrame();
+    }
+
+    const vg::VG_Real weight_stand = ctrl.m_arm_reach.m_weight;
+    const vg::VG_Vec3 pel_stand = bodies.m_positions[pelvis_rb];
+    const vg::VG_Vec3 stand_hand_l_rel = bodies.m_positions[hand_l_rb] - pel_stand;
+    const vg::VG_Vec3 stand_hand_r_rel = bodies.m_positions[hand_r_rb] - pel_stand;
+    const vg::VG_Real dist_base_l = glm::length(base_hand_l_rel - reach_offset);
+    const vg::VG_Real dist_base_r = glm::length(base_hand_r_rel - reach_offset);
+    const vg::VG_Real dist_stand_l = glm::length(stand_hand_l_rel - reach_offset);
+    const vg::VG_Real dist_stand_r = glm::length(stand_hand_r_rel - reach_offset);
+
+    // 35 frames in WalkCycle while holding the box
+    ctrl.m_behavior = vg::VG_RagdollBehavior::WalkCycle;
+    ctrl.m_walk_speed_mps = 1.25f;
+    for (int f = 0; f < 35; ++f) {
+        const vg::VG_Vec3 pel = bodies.m_positions[pelvis_rb];
+        const vg::VG_Real yaw = ctrl.m_current_yaw_rad;
+        const vg::VG_Vec3 fwd{std::sin(yaw), 0.0f, std::cos(yaw)};
+        const vg::VG_Vec3 hold_pt = pel + fwd * 0.62f + vg::VG_Vec3(0.0f, 0.22f, 0.0f);
+        if (grabber.isHolding()) {
+            grabber.stepHold(hold_pt, dt, scene, particles, bodies);
+            vg::VG_Vec3 held_pos(0.0f);
+            const vg::VG_Vec3 reach_pt = grabber.getHeldWorldPosition(scene, particles, bodies, held_pos)
+                ? (held_pos * 0.70f + hold_pt * 0.30f)
+                : hold_pt;
+            ctrl.setReachTarget(reach_pt, 0.26f);
+        }
+        stepRagdollFrame();
+    }
+
+    const vg::VG_Real weight_walk = ctrl.m_arm_reach.m_weight;
+    const vg::VG_Real pelvis_y_walk = bodies.m_positions[pelvis_rb].y;
+    const bool finite_after_walk = allBodiesFinite();
+
+    // 3. Clear reach target and verify smooth decay to < 0.05 in 40 frames
+    grabber.release({0.0f, 0.0f, 1.0f}, false, scene, particles, bodies);
+    ctrl.clearReachTarget();
+    ctrl.m_behavior = vg::VG_RagdollBehavior::StandBalance;
+    for (int f = 0; f < 40; ++f) {
+        stepRagdollFrame();
+    }
+    const vg::VG_Real weight_after_clear = ctrl.m_arm_reach.m_weight;
+    const bool finite_after_clear = allBodiesFinite();
+
+    // 4. Verify reach yields automatically on ImpactBrace / low balance_health
+    ctrl.setReachTarget(bodies.m_positions[pelvis_rb] + reach_offset, 0.26f);
+    for (int f = 0; f < 25; ++f) {
+        stepRagdollFrame();
+    }
+    const vg::VG_Real weight_before_brace = ctrl.m_arm_reach.m_weight;
+    ctrl.m_behavior = vg::VG_RagdollBehavior::ImpactBrace;
+    ctrl.m_balance_health = 0.25f;
+    for (int f = 0; f < 20; ++f) {
+        stepRagdollFrame();
+    }
+    const vg::VG_Real weight_after_brace = ctrl.m_arm_reach.m_weight;
+    const bool finite_after_brace = allBodiesFinite();
+
+    const bool ok =
+        grabbed_ok &&
+        weight_stand > 0.90f &&
+        weight_walk > 0.90f &&
+        stand_hand_l_rel.z > base_hand_l_rel.z + 0.12f &&
+        stand_hand_r_rel.z > base_hand_r_rel.z + 0.12f &&
+        dist_stand_l < dist_base_l - 0.10f &&
+        dist_stand_r < dist_base_r - 0.10f &&
+        pel_stand.y > 0.65f &&
+        pelvis_y_walk > 0.65f &&
+        weight_after_clear < 0.05f &&
+        weight_before_brace > 0.70f &&
+        weight_after_brace < weight_before_brace * 0.5f &&
+        finite_after_walk &&
+        finite_after_clear &&
+        finite_after_brace;
+
+    if (!ok) {
+        std::printf(
+            "  [diag] grabbed=%d w_stand=%.3f w_walk=%.3f w_clear=%.3f w_pre_brace=%.3f w_brace=%.3f "
+            "baseZ=(%.3f,%.3f) standZ=(%.3f,%.3f) distBase=(%.3f,%.3f) distStand=(%.3f,%.3f) pelY=(%.3f,%.3f)\n",
+            grabbed_ok ? 1 : 0, weight_stand, weight_walk, weight_after_clear, weight_before_brace, weight_after_brace,
+            base_hand_l_rel.z, base_hand_r_rel.z, stand_hand_l_rel.z, stand_hand_r_rel.z,
+            dist_base_l, dist_base_r, dist_stand_l, dist_stand_r, pel_stand.y, pelvis_y_walk);
+    }
+    check(ok, "active_ragdoll_arm_reach_grab_pose", "(arm reach blend, hand advance, stability, or brace yield failed)");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -4544,9 +4735,10 @@ int main(int argc, char** argv) {
     testObjectGrabberPickHoldAndThrow();
     testSpringArmBvhObbAndSmoothing();
     testSceneIoFullPlayableRoundtrip();
+    testActiveRagdollArmReachGrabPose();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (62/62)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (63/63)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
