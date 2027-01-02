@@ -1,4 +1,4 @@
-#include "vg/vg_active_ragdoll.hpp"
+﻿#include "vg/vg_active_ragdoll.hpp"
 #include "vg/vg_animation_clip.hpp"
 #include "vg/vg_asset_importer.hpp"
 #include "vg/vg_biomechanics.hpp"
@@ -169,14 +169,14 @@ void testBeamPlasticityPermanentDent() {
     solver.m_gravity = vg::VG_Vec3(0.0f);
     solver.m_enable_sphere_collisions = false;
 
-    // 1. Compresión: 1.0 m -> 0.75 m debe producir abolladura (acortamiento permanente)
+    // 1. CompresiÃ³n: 1.0 m -> 0.75 m debe producir abolladura (acortamiento permanente)
     const vg::VG_Index a = particles.addParticle({0.0f, 1.0f, 0.0f}, 0.0f);
     const vg::VG_Index b = particles.addParticle({1.0f, 1.0f, 0.0f}, 1.0f);
     solver.addDistanceConstraint(particles, a, b, 0.0f, 0.05f, 0.8f, 0.55f, 0.0f);
     particles.m_positions[b] = {0.75f, 1.0f, 0.0f};
     particles.m_prev_positions[b] = particles.m_positions[b];
 
-    // 2. Tracción: 1.0 m -> 1.20 m NO debe inflar ni hacer crecer la viga más allá de +4%
+    // 2. TracciÃ³n: 1.0 m -> 1.20 m NO debe inflar ni hacer crecer la viga mÃ¡s allÃ¡ de +4%
     const vg::VG_Index c_idx = particles.addParticle({0.0f, 2.0f, 0.0f}, 0.0f);
     const vg::VG_Index d_idx = particles.addParticle({1.0f, 2.0f, 0.0f}, 1.0f);
     solver.addDistanceConstraint(particles, c_idx, d_idx, 0.0f, 0.05f, 0.8f, 0.55f, 0.0f);
@@ -411,11 +411,11 @@ void testFlexbodyFollowsPlasticDent() {
 
 void testWallEjectionPreventsTunneling() {
     vg::VG_RigidBodySystem bodies;
-    bodies.addBox({2.0f, 1.0f, 0.0f}, {0.5f, 1.0f, 1.0f}, 0.0f); // Muro estático [1.5, 2.5]
+    bodies.addBox({2.0f, 1.0f, 0.0f}, {0.5f, 1.0f, 1.0f}, 0.0f); // Muro estÃ¡tico [1.5, 2.5]
 
     vg::VG_ParticleSystem particles;
     particles.addParticle({2.3f, 1.0f, 0.0f}, 1.0f, {15.0f, 0.0f, 0.0f});
-    // La partícula venía desde -X (1.4 m) y cruzó profundamente dentro del muro hasta 2.3 m
+    // La partÃ­cula venÃ­a desde -X (1.4 m) y cruzÃ³ profundamente dentro del muro hasta 2.3 m
     particles.m_prev_positions[0] = {1.4f, 1.0f, 0.0f};
 
     vg::vg_solveRigidParticleCollisions(bodies, particles, 0.08f, 0.45f);
@@ -471,7 +471,7 @@ void testVertexTriangleBroadphaseAndFriction() {
     solver.m_enable_sphere_collisions = false;
     solver.m_tri_friction = 0.45f;
 
-    // Triángulo horizontal estático amplio en y = 1.0
+    // TriÃ¡ngulo horizontal estÃ¡tico amplio en y = 1.0
     const vg::VG_Index a = particles.addParticle({-2.0f, 1.0f, -2.0f}, 0.0f);
     const vg::VG_Index b = particles.addParticle({ 4.0f, 1.0f, -2.0f}, 0.0f);
     const vg::VG_Index c = particles.addParticle({ 1.0f, 1.0f,  4.0f}, 0.0f);
@@ -591,7 +591,7 @@ void testOverlappingCarsNoExplosionAndBoundedFlexbody() {
         max_speed = std::max(max_speed, glm::length(v));
     }
 
-    // Lanzar artificialmente un nodo 20 m lejos (como tras una rotura violenta) y verificar que ningún triángulo visible se estira
+    // Lanzar artificialmente un nodo 20 m lejos (como tras una rotura violenta) y verificar que ningÃºn triÃ¡ngulo visible se estira
     if (particles.size() > 0) {
         particles.m_positions[0] += vg::VG_Vec3(20.0f, 5.0f, 0.0f);
     }
@@ -716,7 +716,7 @@ void testGlbAssetPbrAndArmature() {
 
     bool hierarchy_ok = false;
     if (loaded && asset.m_armature.boneCount() == 12) {
-        // Pelvis (0) es raíz; Spine (1) cuelga de Pelvis (0); Forearm_L (5) cuelga de UpperArm_L (4)
+        // Pelvis (0) es raÃ­z; Spine (1) cuelga de Pelvis (0); Forearm_L (5) cuelga de UpperArm_L (4)
         hierarchy_ok =
             asset.m_armature.m_bones[0].m_name == "Pelvis" &&
             asset.m_armature.m_bones[0].m_parent_bone == -1 &&
@@ -785,7 +785,7 @@ void testGlbCpuSkinningDeformsMesh() {
         max_rest_err = std::max(max_rest_err, glm::length(skinned_pos[i] - asset.m_mesh.m_positions[i]));
     }
 
-    // 2. Rotar UpperArm_L (hueso 4) 90° en Z: brazo y antebrazo izquierdo deben moverse, Pelvis (0) no
+    // 2. Rotar UpperArm_L (hueso 4) 90Â° en Z: brazo y antebrazo izquierdo deben moverse, Pelvis (0) no
     const vg::VG_Mat4 rot_arm = glm::rotate(vg::VG_Mat4(1.0f), glm::radians(90.0f), vg::VG_Vec3(0.0f, 0.0f, 1.0f));
     local_pose[4] = asset.m_armature.m_bones[4].m_rest_local_matrix * rot_arm;
     asset.m_armature.computeGlobalTransforms(local_pose, global_pose);
@@ -865,7 +865,7 @@ void testStaticLevelBvhParticleAndRigidCollision() {
     vg::VG_TriangleBvh bvh;
     bvh.build(level.m_mesh.m_positions, level.m_mesh.m_indices);
 
-    // Partícula cayendo sobre la plataforma elevada (y = 1.6 m)
+    // PartÃ­cula cayendo sobre la plataforma elevada (y = 1.6 m)
     vg::VG_ParticleSystem particles;
     const vg::VG_Index p_idx = particles.addParticle({6.5f, 2.4f, 0.0f}, 1.0f);
     vg::VG_XpbdSolver solver;
@@ -873,7 +873,7 @@ void testStaticLevelBvhParticleAndRigidCollision() {
     solver.m_particle_radius_m = 0.08f;
     solver.m_static_level_bvh = &bvh;
 
-    // Caja rígida cayendo sobre la plataforma elevada (y = 1.6 m, half_extents.y = 0.3 -> reposo en y ~ 1.9 m)
+    // Caja rÃ­gida cayendo sobre la plataforma elevada (y = 1.6 m, half_extents.y = 0.3 -> reposo en y ~ 1.9 m)
     vg::VG_RigidBodySystem rigids;
     const vg::VG_Index r_idx = rigids.addBox({6.5f, 2.5f, 1.4f}, {0.3f, 0.3f, 0.3f}, 5.0f);
 
@@ -951,7 +951,7 @@ void testJointPivotAndLigamentTension() {
     j.m_local_anchor_b = {0.0f,  0.25f, 0.0f};
     j.m_local_axis_a = {0.0f, -1.0f, 0.0f};
     j.m_local_axis_b = {0.0f, -1.0f, 0.0f};
-    j.m_swing_limit_rad = 0.65f; // ~37 deg máx
+    j.m_swing_limit_rad = 0.65f; // ~37 deg mÃ¡x
     j.m_ang_compliance = 0.00005f;
     biomech.m_joints.push_back(j);
 
@@ -1025,7 +1025,7 @@ void testHumanoidArmatureRagdollStabilityAndSkinning() {
         max_init_err = std::max(max_init_err, glm::length(skinned_pos[i] - expected));
     }
 
-    // Dar un leve empujón lateral en el pecho y simular 120 frames de caída sobre el suelo
+    // Dar un leve empujÃ³n lateral en el pecho y simular 120 frames de caÃ­da sobre el suelo
     if (binding.m_bone_to_rigid.size() > 2) {
         bodies.m_linear_velocities[binding.m_bone_to_rigid[2]] = {1.5f, 0.0f, 0.8f};
     }
@@ -1081,7 +1081,7 @@ void testHumanoidArmatureRagdollStabilityAndSkinning() {
 void testActiveMuscleContractsAndGeneratesTorque() {
     vg::VG_RigidBodySystem bodies;
     bodies.reserve(4);
-    // Húmero fijo vertical + antebrazo colgando hacia abajo (en reposo en y=2.15)
+    // HÃºmero fijo vertical + antebrazo colgando hacia abajo (en reposo en y=2.15)
     const vg::VG_Index upper = bodies.addBox({0.0f, 2.75f, 0.0f}, {0.06f, 0.25f, 0.06f}, 0.0f);
     const vg::VG_Index forearm = bodies.addBox({0.0f, 2.25f, 0.0f}, {0.05f, 0.25f, 0.05f}, 1.8f);
     bodies.m_no_collide_group[upper] = 2;
@@ -1096,14 +1096,14 @@ void testActiveMuscleContractsAndGeneratesTorque() {
     elbow.m_local_anchor_b = {0.0f,  0.25f, 0.0f};
     elbow.m_local_axis_a = {0.0f, -1.0f, 0.0f};
     elbow.m_local_axis_b = {0.0f, -1.0f, 0.0f};
-    // Regla de la mano derecha: flexión hacia +Z desde (0,-1,0) rota alrededor de -X
+    // Regla de la mano derecha: flexiÃ³n hacia +Z desde (0,-1,0) rota alrededor de -X
     elbow.m_local_ortho_a = {-1.0f, 0.0f, 0.0f};
     elbow.m_local_ortho_b = {-1.0f, 0.0f, 0.0f};
     elbow.m_hinge_min_rad = -0.05f;
     elbow.m_hinge_max_rad = 2.35f;
     biomech.m_joints.push_back(elbow);
 
-    // Bíceps anterior (z = +0.07) que al contraerse flexiona el codo y eleva el antebrazo contra la gravedad
+    // BÃ­ceps anterior (z = +0.07) que al contraerse flexiona el codo y eleva el antebrazo contra la gravedad
     vg::VG_MuscleFiberConstraint biceps{};
     biceps.m_name = "Biceps_Test";
     biceps.m_body_a = upper;
@@ -1156,7 +1156,7 @@ void testFleshLayerInertiaAndGroundCompression() {
     vg::VG_FleshLayer flesh;
     flesh.initFromMesh(asset.m_mesh, asset.m_armature, asset.m_mesh.m_positions);
 
-    // 1. Verificar compresión contra el suelo al presionar el personaje 2.5 cm bajo y = 0
+    // 1. Verificar compresiÃ³n contra el suelo al presionar el personaje 2.5 cm bajo y = 0
     std::vector<vg::VG_Vec3> lowered = asset.m_mesh.m_positions;
     for (vg::VG_Vec3& v : lowered) v.y -= 0.025f;
 
@@ -1203,7 +1203,7 @@ void testAnatomicalHumanFullRig() {
         asset.m_armature, bodies, biomech, binding, {0.0f, 0.02f, 0.0f}, 3
     );
 
-    // Activar flexión de bíceps + core brace y simular 60 frames
+    // Activar flexiÃ³n de bÃ­ceps + core brace y simular 60 frames
     biomech.setMuscleActivationByKeyword("biceps", 0.85f);
     biomech.setMuscleActivationByKeyword("abdominals", 0.6f);
     biomech.setMuscleActivationByKeyword("erector", 0.6f);
@@ -1271,7 +1271,7 @@ void testAnatomicalRagdollSettlesWithoutSliding() {
     vg::VG_BiomechRigBinding binding;
     vg::vg_buildBiomechRigFromArmature(asset.m_armature, bodies, biomech, binding, {0.0f, 0.05f, 0.0f}, 1);
 
-    // Empujón inicial en el pecho para provocar caída con velocidad horizontal
+    // EmpujÃ³n inicial en el pecho para provocar caÃ­da con velocidad horizontal
     if (binding.m_bone_to_rigid.size() > 2) {
         bodies.m_linear_velocities[binding.m_bone_to_rigid[2]] += vg::VG_Vec3(2.2f, 0.0f, 1.1f);
     }
@@ -1292,7 +1292,7 @@ void testAnatomicalRagdollSettlesWithoutSliding() {
     stepFrames(180);
     const vg::VG_Vec3 pelvis_at_3s = bodies.m_positions[binding.m_bone_to_rigid[0]];
 
-    // Otros 3 segundos: no debe seguir deslizándose por el suelo
+    // Otros 3 segundos: no debe seguir deslizÃ¡ndose por el suelo
     stepFrames(180);
     const vg::VG_Vec3 pelvis_at_6s = bodies.m_positions[binding.m_bone_to_rigid[0]];
     const vg::VG_Real slide_xz = glm::length(vg::VG_Vec2(pelvis_at_6s.x - pelvis_at_3s.x, pelvis_at_6s.z - pelvis_at_3s.z));
@@ -1420,7 +1420,7 @@ void testActiveRagdollWalksAndTimelineImpulse() {
 
     const bool events_fired = (track.m_events[0].m_fired != 0) && (track.m_events[1].m_fired != 0);
     const bool walked_ok = (pelvis_walk.z > 0.45f) && (pelvis_walk.y > 0.72f);
-    // Con fricción de Coulomb realista y pelvis relajada durante bracing, el pecho absorbe el mayor desplazamiento lateral
+    // Con fricciÃ³n de Coulomb realista y pelvis relajada durante bracing, el pecho absorbe el mayor desplazamiento lateral
     const bool reacted_ok = std::isfinite(pelvis_hit.x) && std::isfinite(chest_hit.x) &&
         ((pelvis_hit.x - pelvis_walk.x) > 0.075f) && ((chest_hit.x - chest_walk.x) > 0.14f);
 
@@ -1519,14 +1519,14 @@ void testCorePhysicsEdgeCases() {
     solver.step(particles, -0.016f, 4);
     solver.step(particles, std::numeric_limits<vg::VG_Real>::quiet_NaN(), 4);
     solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, 0);
-    // Ahora step() válido sin haber llamado initBroadphase() manualmente
+    // Ahora step() vÃ¡lido sin haber llamado initBroadphase() manualmente
     solver.step(particles, vg::VG_DEFAULT_FIXED_DT_SEC, 4);
     if (!std::isfinite(particles.m_positions[0].y) || particles.m_positions[0].y >= 1.0f) {
         std::printf("  [diag] core 1: dt<=0 / auto-broadphase py=%.4f\n", particles.m_positions[0].y);
         ok = false;
     }
 
-    // 2. SpatialHashGrid con NaN e índices enormes no debe colgarse ni salirse de rango
+    // 2. SpatialHashGrid con NaN e Ã­ndices enormes no debe colgarse ni salirse de rango
     vg::VG_SpatialHashGrid grid;
     grid.init(0.25f, 32, 16);
     std::vector<vg::VG_Vec3> bad_pos = {
@@ -1541,7 +1541,7 @@ void testCorePhysicsEdgeCases() {
     std::vector<vg::VG_Vec3> empty_pos;
     grid.build(empty_pos);
 
-    // 3. Closest point sobre triángulo degenerado (0/0) no debe devolver NaN
+    // 3. Closest point sobre triÃ¡ngulo degenerado (0/0) no debe devolver NaN
     vg::VG_Vec3 cp = vg::vg_closestPointOnTriangle(
         {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f});
     if (!std::isfinite(cp.x) || !std::isfinite(cp.y) || !std::isfinite(cp.z)) {
@@ -1549,7 +1549,7 @@ void testCorePhysicsEdgeCases() {
         ok = false;
     }
 
-    // 4. Tetraedro pequeño (1.5 cm) pesado preserva volumen sin NaN
+    // 4. Tetraedro pequeÃ±o (1.5 cm) pesado preserva volumen sin NaN
     vg::VG_ParticleSystem small_p;
     vg::VG_XpbdSolver small_s;
     small_s.m_enable_sphere_collisions = false;
@@ -1606,7 +1606,7 @@ void testRigid260BodiesAndWakeIsland() {
     bodies.reserve(270);
     const vg::VG_Vec3 gravity{0.0f, -9.81f, 0.0f};
 
-    // 256 cajas en rejilla 16x16 (supera el antiguo límite estático de 256 junto con la torre)
+    // 256 cajas en rejilla 16x16 (supera el antiguo lÃ­mite estÃ¡tico de 256 junto con la torre)
     for (int z = 0; z < 16; ++z) {
         for (int x = 0; x < 16; ++x) {
             bodies.addBox({(x - 7.5f) * 1.4f, 0.25f, (z - 7.5f) * 1.4f}, {0.25f, 0.25f, 0.25f}, 1.0f);
@@ -1648,24 +1648,24 @@ void testRigid260BodiesAndWakeIsland() {
 void testBvhEdgeCases() {
     bool ok = true;
 
-    // 1. Muro vertical con cara trasera: una caja acercándose por detrás no debe ser succionada
+    // 1. Muro vertical con cara trasera: una caja acercÃ¡ndose por detrÃ¡s no debe ser succionada
     vg::VG_ObjMesh wall;
     wall.m_vertices = {
         {0.0f, 0.0f, -2.0f}, {0.0f, 0.0f, 2.0f}, {0.0f, 4.0f, 2.0f}, {0.0f, 4.0f, -2.0f}
     };
-    wall.m_indices = {0, 1, 2, 0, 2, 3}; // Normal hacia -X o +X según winding
+    wall.m_indices = {0, 1, 2, 0, 2, 3}; // Normal hacia -X o +X segÃºn winding
     vg::VG_TriangleBvh wall_bvh;
     wall_bvh.build(wall.m_vertices, wall.m_indices, vg::VG_Vec3(0.0f), 1.0f);
-    // Determinar el lado trasero a partir de la normal real del triángulo
+    // Determinar el lado trasero a partir de la normal real del triÃ¡ngulo
     vg::VG_Vec3 tri_n = glm::normalize(glm::cross(wall.m_vertices[1] - wall.m_vertices[0], wall.m_vertices[2] - wall.m_vertices[0]));
     vg::VG_RigidBodySystem bodies;
     bodies.addBox(tri_n * (-0.35f) + vg::VG_Vec3(0.0f, 1.5f, 0.0f), {0.5f, 0.5f, 0.5f}, 1.0f);
     bodies.m_linear_velocities[0] = tri_n * (-0.2f);
     vg::vg_solveRigidBodiesVsStaticBvh(bodies, wall_bvh);
-    // No debe tirar la caja hacia el lado opuesto de donde venía
+    // No debe tirar la caja hacia el lado opuesto de donde venÃ­a
     if (glm::dot(bodies.m_positions[0], tri_n) > 0.2f) ok = false;
 
-    // 2. BVH con 300 triángulos sesgados + raycast casi paralelo con dirección negativa
+    // 2. BVH con 300 triÃ¡ngulos sesgados + raycast casi paralelo con direcciÃ³n negativa
     vg::VG_ObjMesh skew;
     for (int i = 0; i < 300; ++i) {
         const vg::VG_Real x = static_cast<vg::VG_Real>(i) * 0.1f;
@@ -1693,7 +1693,7 @@ void testBvhEdgeCases() {
     vg::VG_Vec3 neg_n = neg_bvh.m_triangles[0].m_normal;
     if (glm::dot(neg_n, tri_n) >= 0.0f) ok = false;
 
-    // 4. Partícula rápida cruzando un suelo plano BVH no debe hacer tunneling
+    // 4. PartÃ­cula rÃ¡pida cruzando un suelo plano BVH no debe hacer tunneling
     vg::VG_ObjMesh floor_mesh;
     floor_mesh.m_vertices = {
         {-5.0f, 1.0f, -5.0f}, {5.0f, 1.0f, -5.0f}, {5.0f, 1.0f, 5.0f}, {-5.0f, 1.0f, 5.0f}
@@ -1704,7 +1704,7 @@ void testBvhEdgeCases() {
     vg::VG_ParticleSystem pts;
     pts.addParticle({0.0f, 1.04f, 0.0f}, 1.0f, {0.0f, -50.0f, 0.0f}, 0.05f);
     pts.m_prev_positions[0] = {0.0f, 1.04f, 0.0f};
-    pts.m_positions[0] = {0.0f, 0.97f, 0.0f}; // Cruzó y=1.0
+    pts.m_positions[0] = {0.0f, 0.97f, 0.0f}; // CruzÃ³ y=1.0
     vg::vg_solveParticlesVsStaticBvh(pts, floor_bvh, 0.05f, 0.0f);
     if (pts.m_positions[0].y < 1.04f) ok = false;
 
@@ -1714,9 +1714,9 @@ void testBvhEdgeCases() {
 void testBiomechAndActiveRagdollEdgeCases() {
     bool ok = true;
 
-    // 1. Hinge ±pi wrap y ConeTwist 180° singularity sin NaN
+    // 1. Hinge Â±pi wrap y ConeTwist 180Â° singularity sin NaN
     vg::VG_RigidBodySystem bodies;
-    bodies.addBox({0.0f, 2.0f, 0.0f}, {0.1f, 0.2f, 0.1f}, 0.0f); // Estático
+    bodies.addBox({0.0f, 2.0f, 0.0f}, {0.1f, 0.2f, 0.1f}, 0.0f); // EstÃ¡tico
     bodies.addBox({0.0f, 1.6f, 0.0f}, {0.1f, 0.2f, 0.1f}, 2.0f);
     bodies.m_orientations[1] = glm::angleAxis(3.14f, vg::VG_Vec3(1.0f, 0.0f, 0.0f));
     bodies.m_prev_orientations[1] = bodies.m_orientations[1];
@@ -1741,7 +1741,7 @@ void testBiomechAndActiveRagdollEdgeCases() {
     }
     if (!std::isfinite(bodies.m_positions[1].y) || !std::isfinite(bodies.m_orientations[1].w)) ok = false;
 
-    // 2. Angular damping frena visiblemente un péndulo
+    // 2. Angular damping frena visiblemente un pÃ©ndulo
     auto swingAmplitude = [&](vg::VG_Real damping) -> vg::VG_Real {
         vg::VG_RigidBodySystem bs;
         bs.addBox({0.0f, 2.0f, 0.0f}, {0.1f, 0.1f, 0.1f}, 0.0f);
@@ -1775,7 +1775,7 @@ void testBiomechAndActiveRagdollEdgeCases() {
         ok = false;
     }
 
-    // 3. ConeTwist 180° singularity
+    // 3. ConeTwist 180Â° singularity
     vg::VG_RigidBodySystem cb;
     cb.addBox({0.0f, 2.0f, 0.0f}, {0.1f, 0.1f, 0.1f}, 0.0f);
     cb.addBox({0.0f, 2.4f, 0.0f}, {0.1f, 0.2f, 0.1f}, 2.0f);
@@ -1843,13 +1843,13 @@ void testBiomechAndActiveRagdollEdgeCases() {
         runRagdollCase({0.0f, 0.0f, 0.0f}, {0.0f, -1.62f, 0.0f}, vg::VG_RagdollBehavior::StandBalance, 1.0f, 0.0f, 0.0f, 120, py, miny);
         if (py > 1.35f || py < 0.4f) { std::printf("  [diag] bio 4b lowG: py=%.3f miny=%.3f\n", py, miny); ok = false; }
 
-        // motor_strength extremo 2.0 y 0.02 sin explosión
+        // motor_strength extremo 2.0 y 0.02 sin explosiÃ³n
         runRagdollCase({0.0f, 0.0f, 0.0f}, {0.0f, -9.81f, 0.0f}, vg::VG_RagdollBehavior::WalkCycle, 2.0f, 2.2f, 1.57f, 90, py, miny);
         if (py < 0.2f || py > 2.0f) { std::printf("  [diag] bio 4c str2: py=%.3f miny=%.3f\n", py, miny); ok = false; }
         runRagdollCase({0.0f, 0.0f, 0.0f}, {0.0f, -9.81f, 0.0f}, vg::VG_RagdollBehavior::WalkCycle, 0.02f, -1.0f, 3.14f, 90, py, miny);
         if (!std::isfinite(py)) { std::printf("  [diag] bio 4d str002 NaN\n"); ok = false; }
 
-        // Passive relaja músculos y deja caer
+        // Passive relaja mÃºsculos y deja caer
         runRagdollCase({0.0f, 0.0f, 0.0f}, {0.0f, -9.81f, 0.0f}, vg::VG_RagdollBehavior::Passive, 1.0f, 0.0f, 0.0f, 120, py, miny);
         if (py > 0.65f) { std::printf("  [diag] bio 4e passive: py=%.3f miny=%.3f\n", py, miny); ok = false; }
     }
@@ -1887,7 +1887,7 @@ void testBiomechAndActiveRagdollEdgeCases() {
 void testVehicleAndFlexbodyEdgeCases() {
     bool ok = true;
 
-    // 1. Coche boca abajo no conduce; coche en el aire no acelera; dirección en parado no gira ni derrapa de lado
+    // 1. Coche boca abajo no conduce; coche en el aire no acelera; direcciÃ³n en parado no gira ni derrapa de lado
     auto makeCar = [](vg::VG_ParticleSystem& pts, vg::VG_VehicleDriveState& st, vg::VG_Real base_y) {
         pts.addParticle({-1.0f, base_y, -0.8f}, 10.0f);
         pts.addParticle({-1.0f, base_y,  0.8f}, 10.0f);
@@ -1911,7 +1911,7 @@ void testVehicleAndFlexbodyEdgeCases() {
     }
     if (std::abs(air_p.m_velocities[0].x) > 1e-4f) ok = false;
 
-    // Dirección en parado
+    // DirecciÃ³n en parado
     vg::VG_ParticleSystem idle_p;
     vg::VG_VehicleDriveState idle_st;
     makeCar(idle_p, idle_st, 0.1f);
@@ -1929,7 +1929,7 @@ void testVehicleAndFlexbodyEdgeCases() {
     vg::vg_stepVehicleDrive(idle_st, idle_p, nan_in, 0.0f, vg::VG_DEFAULT_FIXED_DT_SEC);
     if (!std::isfinite(idle_p.m_velocities[0].x) || !std::isfinite(idle_p.m_velocities[0].z)) ok = false;
 
-    // 2. Flexbody fallido no colapsa a partícula 0
+    // 2. Flexbody fallido no colapsa a partÃ­cula 0
     vg::VG_ObjMesh quad;
     quad.m_vertices = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}};
     quad.m_indices = {0, 1, 2};
@@ -1943,7 +1943,7 @@ void testVehicleAndFlexbodyEdgeCases() {
     flex.m_deformed_vertices[0].x = std::numeric_limits<vg::VG_Real>::quiet_NaN();
     if (!flex.isTriangleTorn(0)) ok = false;
 
-    // 3. Jaula pequeña de 4 cm rota correctamente sin perder orientación
+    // 3. Jaula pequeÃ±a de 4 cm rota correctamente sin perder orientaciÃ³n
     vg::VG_ParticleSystem small_cage;
     small_cage.addParticle({0.0f, 0.0f, 0.0f}, 1.0f);
     small_cage.addParticle({0.04f, 0.0f, 0.0f}, 1.0f);
@@ -1980,7 +1980,7 @@ void testLoadersAndIoEdgeCases() {
     bool ok = true;
     const auto tmp_dir = std::filesystem::temp_directory_path();
 
-    // 1. OBJ con comentarios # e índices fuera de rango
+    // 1. OBJ con comentarios # e Ã­ndices fuera de rango
     const std::string obj_path = (tmp_dir / "vg_test_bad.obj").string();
     {
         std::ofstream f(obj_path);
@@ -2013,7 +2013,7 @@ void testLoadersAndIoEdgeCases() {
     // Para (1,1,0) con escala (4,1,1), normal inversa transpuesta apunta a (0.25, 1, 0) -> y > x
     if (out_n.size() != 2 || !(out_n[0].y > out_n[0].x * 2.0f)) ok = false;
 
-    // 4. Scene JSON roundtrip preservando orientación, IDs, estático y nombres con caracteres especiales
+    // 4. Scene JSON roundtrip preservando orientaciÃ³n, IDs, estÃ¡tico y nombres con caracteres especiales
     vg::VG_Scene sc;
     vg::VG_ParticleSystem pts;
     vg::VG_XpbdSolver slv;
@@ -2061,7 +2061,7 @@ void testLoadersAndIoEdgeCases() {
     std::filesystem::remove(clip_path);
     if (!clip_ok) ok = false;
 
-    // 6. VG_CameraTrack 60 FPS roundtrip, ordenación addKeyframe y rechazo NaN
+    // 6. VG_CameraTrack 60 FPS roundtrip, ordenaciÃ³n addKeyframe y rechazo NaN
     vg::VG_CameraTrack track;
     track.addKeyframe({0.50f, {5.0f, 2.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.0f});
     track.addKeyframe({0.00f, {0.0f, 2.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.0f});
@@ -2151,7 +2151,7 @@ void testBiomechClipRecordApplyAndJtonV2Roundtrip() {
         ok = false;
     }
 
-    // Verificar reconstrucción FK global del último frame contra syncGlobalPoseFromRigids
+    // Verificar reconstrucciÃ³n FK global del Ãºltimo frame contra syncGlobalPoseFromRigids
     {
         const vg::VG_BiomechFrame& last_bf = clip.m_frames.back().m_biomech;
         std::vector<vg::VG_Mat4> local_rec(bone_count, vg::VG_Mat4(1.0f));
@@ -2222,7 +2222,7 @@ void testBiomechClipRecordApplyAndJtonV2Roundtrip() {
             ok = false;
         }
 
-        // Aplicar último frame sobre un rig limpio
+        // Aplicar Ãºltimo frame sobre un rig limpio
         vg::VG_RigidBodySystem rb2;
         vg::VG_BiomechSystem bio2;
         vg::VG_BiomechRigBinding bind2;
@@ -2258,7 +2258,7 @@ void testBiomechClipRecordApplyAndJtonV2Roundtrip() {
         ok = false;
     }
 
-    // CSV biomecánico (cabecera + 20 * 17 filas)
+    // CSV biomecÃ¡nico (cabecera + 20 * 17 filas)
     const std::string csv_path = (tmp_dir / "vg_test_biomech.csv").string();
     const bool csv_ok = clip.exportBiomechCsv(csv_path);
     size_t lines = 0;
@@ -2323,7 +2323,7 @@ void testBiomechGlbExportAndRoundtrip() {
     const bool exported = vg::vg_exportBiomechGlb(tmp_glb, asset, clip);
     bool ok = exported;
 
-    // Validar cabecera binaria GLB y alineación de chunks
+    // Validar cabecera binaria GLB y alineaciÃ³n de chunks
     if (exported) {
         std::ifstream in(tmp_glb, std::ios::binary | std::ios::ate);
         const auto file_size = static_cast<size_t>(in.tellg());
@@ -2362,7 +2362,7 @@ void testBiomechGlbExportAndRoundtrip() {
         }
     }
 
-    // Recargar con vg_loadGlbAsset y verificar geometría, materiales, skin y animación
+    // Recargar con vg_loadGlbAsset y verificar geometrÃ­a, materiales, skin y animaciÃ³n
     vg::VG_GlbAsset reloaded;
     const bool reloaded_ok = ok && vg::vg_loadGlbAsset(tmp_glb, reloaded);
     std::filesystem::remove(tmp_glb);
@@ -2440,7 +2440,7 @@ void testBiomechGlbExportAndRoundtrip() {
             }
         }
 
-        // Skinning del último frame reconstruido desde el GLB recargado vs malla live
+        // Skinning del Ãºltimo frame reconstruido desde el GLB recargado vs malla live
         for (vg::VG_Size b = 0; b < bone_count; ++b) {
             last_local[b] = glm::translate(vg::VG_Mat4(1.0f), lt_last[b]) * glm::mat4_cast(lr_last[b]);
         }
@@ -2467,7 +2467,7 @@ void testGlbExportEdgeCases() {
     bool ok = true;
     const auto tmp_dir = std::filesystem::temp_directory_path();
 
-    // Construir asset mínimo con esqueleto de 2 huesos
+    // Construir asset mÃ­nimo con esqueleto de 2 huesos
     vg::VG_GlbAsset asset;
     asset.m_armature.m_name = "TestRig";
     vg::VG_Bone b0{}, b1{};
@@ -2476,7 +2476,7 @@ void testGlbExportEdgeCases() {
     asset.m_armature.m_bones = {b0, b1};
     asset.m_armature.buildEvalOrder();
 
-    // 1. Clip vacío devuelve false sin crear archivo
+    // 1. Clip vacÃ­o devuelve false sin crear archivo
     const std::string empty_path = (tmp_dir / "vg_test_empty.glb").string();
     std::filesystem::remove(empty_path);
     vg::VG_AnimationClip empty_clip;
@@ -2494,7 +2494,7 @@ void testGlbExportEdgeCases() {
         ok = false;
     }
 
-    // 3. Skeleton-only (sin malla) exporta GLB válido sin crash
+    // 3. Skeleton-only (sin malla) exporta GLB vÃ¡lido sin crash
     vg::VG_AnimationClip skel_clip;
     skel_clip.m_biomech_meta.m_has_biomech = true;
     vg::VG_AnimationFrame sf0{};
@@ -2512,7 +2512,7 @@ void testGlbExportEdgeCases() {
         std::filesystem::remove(skel_glb);
     }
 
-    // 4. Con malla + 1 único frame + timestamps duplicados + NaN/Inf sanitizados
+    // 4. Con malla + 1 Ãºnico frame + timestamps duplicados + NaN/Inf sanitizados
     asset.m_mesh.m_positions = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
     asset.m_mesh.m_normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
     asset.m_mesh.m_joint_indices = {vg::VG_UVec4(0), vg::VG_UVec4(1, 0, 0, 0), vg::VG_UVec4(1, 0, 0, 0)};
@@ -2636,7 +2636,7 @@ void testStanceFootNoSliding() {
     const vg::VG_Real max_slip = std::max(max_slip_l, max_slip_r);
     const vg::VG_Real walk_z = bodies.m_positions[rb_pelvis].z;
 
-    // Verificar que un empujón fuerte libera los pies plantados (no se queda pegado al suelo)
+    // Verificar que un empujÃ³n fuerte libera los pies plantados (no se queda pegado al suelo)
     const vg::VG_Index rb_chest = binding.m_bone_to_rigid[static_cast<vg::VG_Size>(ctrl.m_chest_bone)];
     bodies.m_linear_velocities[rb_chest] += vg::VG_Vec3(5.0f, 0.2f, 0.0f);
     ctrl.m_balance_health = 0.25f;
@@ -2708,7 +2708,7 @@ void testMotionGraphTransitionsBlendAndJsonRoundtrip() {
         ok = false;
     }
 
-    // Ejecutar grafo cargado sobre el humano anatómico real hasta completar la secuencia
+    // Ejecutar grafo cargado sobre el humano anatÃ³mico real hasta completar la secuencia
     vg::VG_RigidBodySystem bodies;
     bodies.reserve(32);
     vg::VG_BiomechSystem biomech;
@@ -2845,7 +2845,7 @@ void testSceneRemoveEntityReindexesCleanly() {
 
     bool ok = (sc.m_entities.size() == 4u && rbs.size() == 2u && pts.size() == 16u);
 
-    // Borrar el padre rígido: Box2 debe re-emparentarse a raíz y reindexarse a rigid_index=0
+    // Borrar el padre rÃ­gido: Box2 debe re-emparentarse a raÃ­z y reindexarse a rigid_index=0
     if (!sc.removeEntity(id_r1, pts, solver, rbs)) ok = false;
     if (sc.m_entities.size() != 3u || rbs.size() != 1u) ok = false;
     if (const vg::VG_Entity* b2 = sc.findEntity(id_r2)) {
@@ -2854,7 +2854,7 @@ void testSceneRemoveEntityReindexesCleanly() {
         ok = false;
     }
 
-    // Borrar el primer soft-cube: Soft2 debe reindexarse a particle_begin=0 y simular sin explosión
+    // Borrar el primer soft-cube: Soft2 debe reindexarse a particle_begin=0 y simular sin explosiÃ³n
     if (!sc.removeEntity(id_s1, pts, solver, rbs)) ok = false;
     if (sc.m_entities.size() != 2u || pts.size() != 8u) ok = false;
     if (const vg::VG_Entity* s2 = sc.findEntity(id_s2)) {
@@ -2892,7 +2892,7 @@ void testBasicAnimPresetsAndPoseCapture() {
     vg::VG_ActiveRagdollController ctrl;
     ctrl.init(bodies, binding);
 
-    // 1. Verificar que los nuevos presets básicos (Wave, Sit, Lie Down, Jump, Crouch Idle, Cheer) se crean y ejecutan estables
+    // 1. Verificar que los nuevos presets bÃ¡sicos (Wave, Sit, Lie Down, Jump, Crouch Idle, Cheer) se crean y ejecutan estables
     bool ok = true;
     const int basic_presets[] = {5, 9, 10, 11, 12, 13};
     vg::VG_Vec3 gravity{0.0f, -9.81f, 0.0f};
@@ -2939,7 +2939,7 @@ void testBasicAnimPresetsAndPoseCapture() {
     }
     std::filesystem::remove(tmp_g);
 
-    // 2. Rotar manualmente un brazo y verificar que capturePoseModifiersFromBodies captura el ángulo
+    // 2. Rotar manualmente un brazo y verificar que capturePoseModifiersFromBodies captura el Ã¡ngulo
     for (vg::VG_Size i = 0; i < ctrl.m_roles.size(); ++i) {
         if (ctrl.m_roles[i] == vg::VG_BoneRole::UpperArmR) {
             const vg::VG_Index rb = binding.m_bone_to_rigid[i];
@@ -2973,7 +2973,7 @@ void testMotionGraphRemoveAllAndRecover() {
         ok = false;
     }
 
-    // 3. Eliminar hasta dejar el grafo completamente vacío (incluso el último estado)
+    // 3. Eliminar hasta dejar el grafo completamente vacÃ­o (incluso el Ãºltimo estado)
     while (!mg.m_states.empty()) {
         if (!mg.removeState(mg.m_states.front().m_id)) {
             ok = false;
@@ -2987,7 +2987,7 @@ void testMotionGraphRemoveAllAndRecover() {
         ok = false;
     }
 
-    // 4. Evaluar un grafo vacío habilitado no crashea ni corrompe gravedad
+    // 4. Evaluar un grafo vacÃ­o habilitado no crashea ni corrompe gravedad
     vg::VG_RigidBodySystem bodies;
     vg::VG_BiomechRigBinding binding;
     vg::VG_ActiveRagdollController ctrl;
@@ -2998,7 +2998,7 @@ void testMotionGraphRemoveAllAndRecover() {
         ok = false;
     }
 
-    // 5. Añadir un nuevo estado tras vaciar recupera entry_state_id automáticamente
+    // 5. AÃ±adir un nuevo estado tras vaciar recupera entry_state_id automÃ¡ticamente
     const vg::VG_Index new_id = mg.addState(vg::vg_makeMotionPreset(5, {40.0f, 60.0f}));
     if (new_id == 0 || mg.m_entry_state_id != new_id || mg.m_states.size() != 1) {
         ok = false;
@@ -3277,7 +3277,7 @@ void testVehicleInputFromMapAndContextIsolation() {
         std::abs(vi.m_steer - 1.0f) < 1e-5f &&
         vi.m_handbrake;
 
-    // En otro contexto (ej. OnFoot) las acciones de vehículo deben permanecer a cero
+    // En otro contexto (ej. OnFoot) las acciones de vehÃ­culo deben permanecer a cero
     input.setContext(vg::VG_InputContext::OnFoot);
     input.update();
     const vg::VG_VehicleInput isolated = vg::vg_vehicleInputFromMap(input);
@@ -3304,6 +3304,124 @@ void testVehicleInputFromMapAndContextIsolation() {
         drive_ok && isolated_ok && remap_ok,
         "vehicle_input_from_map_and_context_isolation",
         "(vg_vehicleInputFromMap mapping, context isolation, or custom binding failed)"
+    );
+}
+
+void testGamepadGrabThrowAndAxes() {
+    const auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+
+    // 1. Grab/Throw: OnFoot, aislados frente a Vehicle/Object
+    vg::VG_InputMap input;
+    const bool ctx_ok =
+        vg::vg_inputActionContext(vg::VG_InputAction::Grab) == vg::VG_InputContext::OnFoot &&
+        vg::vg_inputActionContext(vg::VG_InputAction::Throw) == vg::VG_InputContext::OnFoot &&
+        vg::vg_inputActionFromName("Grab") == vg::VG_InputAction::Grab &&
+        vg::vg_inputActionFromName("Throw") == vg::VG_InputAction::Throw;
+    const bool defaults_ok =
+        input.getBinding(vg::VG_InputAction::Grab).m_primary == vg::VG_KeyCode::E &&
+        input.getBinding(vg::VG_InputAction::Grab).m_gamepad == vg::VG_KeyCode::GamepadWest &&
+        input.getBinding(vg::VG_InputAction::Throw).m_primary == vg::VG_KeyCode::Q &&
+        input.getBinding(vg::VG_InputAction::Throw).m_gamepad == vg::VG_KeyCode::GamepadRB &&
+        input.getBinding(vg::VG_InputAction::Jump).m_primary == vg::VG_KeyCode::Space &&
+        input.getBinding(vg::VG_InputAction::Jump).m_gamepad == vg::VG_KeyCode::GamepadSouth;
+
+    input.setContext(vg::VG_InputContext::OnFoot);
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::E, true);
+    input.setKeyState(vg::VG_KeyCode::GamepadRB, true);
+    input.update();
+    const bool onfoot_ok = input.isDown(vg::VG_InputAction::Grab) && input.isDown(vg::VG_InputAction::Throw);
+
+    input.setContext(vg::VG_InputContext::Vehicle);
+    input.update();
+    const bool veh_iso = !input.isDown(vg::VG_InputAction::Grab) && !input.isDown(vg::VG_InputAction::Throw);
+    input.setContext(vg::VG_InputContext::Object);
+    input.update();
+    const bool obj_iso = !input.isDown(vg::VG_InputAction::Grab) && !input.isDown(vg::VG_InputAction::Throw);
+
+    // 2. BotÃ³n de mando, sin teclado
+    input.setContext(vg::VG_InputContext::OnFoot);
+    input.clearRawKeys();
+    input.setKeyState(vg::VG_KeyCode::GamepadSouth, true);
+    input.update();
+    const bool pad_button_ok = input.isDown(vg::VG_InputAction::Jump) && !input.isDown(vg::VG_InputAction::Grab);
+
+    // 3. Deadzone y ejes
+    input.clearRawKeys();
+    input.setGamepadAxis(vg::VG_GamepadAxis::LeftX, 0.10f);
+    input.setGamepadAxis(vg::VG_GamepadAxis::RightY, -0.05f);
+    const bool dead_ok = approx(input.getGamepadAxis(vg::VG_GamepadAxis::LeftX), 0.0f) &&
+        approx(input.getLookAxis2D().y, 0.0f);
+    input.setGamepadAxis(vg::VG_GamepadAxis::LeftX, 1.0f);
+    input.setGamepadAxis(vg::VG_GamepadAxis::LeftY, -0.575f); // (0.575-0.15)/0.85 = 0.5
+    input.setGamepadAxis(vg::VG_GamepadAxis::RightX, 1.0f);
+    input.setGamepadAxis(vg::VG_GamepadAxis::RightY, 1.0f);
+    input.setGamepadAxis(vg::VG_GamepadAxis::LeftTrigger, 1.5f);
+    const vg::VG_Vec2 mv = input.getMoveAxis2D();
+    const vg::VG_Vec2 lk = input.getLookAxis2D();
+    const bool axes_ok = approx(mv.x, 1.0f) && approx(mv.y, -0.5f) && approx(lk.x, 1.0f) && approx(lk.y, 1.0f) &&
+        approx(input.getGamepadAxis(vg::VG_GamepadAxis::LeftTrigger), 1.0f);
+
+    // Teclado + stick con clamp
+    input.update();
+    input.setKeyState(vg::VG_KeyCode::D, true);
+    input.update();
+    const bool clamp_ok = approx(input.getMoveAxis2D().x, 1.0f);
+    const bool conn_ok = !input.isGamepadConnected();
+    input.setGamepadConnected(true);
+    const bool conn2_ok = conn_ok && input.isGamepadConnected();
+    input.clearRawKeys();
+    const bool clear_ok = approx(input.getGamepadAxis(vg::VG_GamepadAxis::LeftX), 0.0f);
+
+    // 4. VehÃ­culo: gatillos + direcciÃ³n analÃ³gica
+    vg::VG_InputMap veh;
+    veh.setContext(vg::VG_InputContext::Vehicle);
+    veh.clearRawKeys();
+    veh.setGamepadAxis(vg::VG_GamepadAxis::RightTrigger, 0.75f);
+    veh.setGamepadAxis(vg::VG_GamepadAxis::LeftTrigger, 0.25f);
+    veh.setGamepadAxis(vg::VG_GamepadAxis::LeftX, -1.0f);
+    veh.update();
+    const vg::VG_VehicleInput vi = vg::vg_vehicleInputFromMap(veh);
+    const bool veh_ok = approx(vi.m_throttle, 0.5f) && approx(vi.m_steer, -1.0f) && !vi.m_handbrake;
+    veh.setKeyState(vg::VG_KeyCode::W, true);
+    veh.setKeyState(vg::VG_KeyCode::GamepadEast, true);
+    veh.update();
+    const vg::VG_VehicleInput vi2 = vg::vg_vehicleInputFromMap(veh);
+    const bool veh_clamp_ok = approx(vi2.m_throttle, 1.0f) && vi2.m_handbrake;
+
+    // 5. JSON: round-trip con "gamepad" + carga de JSON antiguo
+    const std::filesystem::path p1 = std::filesystem::temp_directory_path() / "vg_test_gamepad_bindings.json";
+    const std::filesystem::path p2 = std::filesystem::temp_directory_path() / "vg_test_gamepad_bindings_old.json";
+    std::error_code ec;
+    vg::VG_InputMap src;
+    src.setBinding(vg::VG_InputAction::Grab, vg::VG_KeyCode::G, vg::VG_KeyCode::None, vg::VG_KeyCode::GamepadLB);
+    src.setGamepadKey(vg::VG_InputAction::Throw, vg::VG_KeyCode::GamepadDpadUp);
+    vg::VG_InputMap dst;
+    const bool rt_ok = src.saveToJson(p1) && dst.loadFromJson(p1) &&
+        dst.getBinding(vg::VG_InputAction::Grab).m_primary == vg::VG_KeyCode::G &&
+        dst.getBinding(vg::VG_InputAction::Grab).m_gamepad == vg::VG_KeyCode::GamepadLB &&
+        dst.getBinding(vg::VG_InputAction::Throw).m_gamepad == vg::VG_KeyCode::GamepadDpadUp;
+    {
+        std::ofstream old(p2, std::ios::binary | std::ios::trunc);
+        old << "{\n  \"version\": 1,\n  \"bindings\": {\n"
+            << "    \"Jump\": { \"context\": \"OnFoot\", \"primary\": \"E\", \"secondary\": \"None\" }\n  }\n}\n";
+    }
+    vg::VG_InputMap legacy;
+    const bool legacy_ok = legacy.loadFromJson(p2) &&
+        legacy.getBinding(vg::VG_InputAction::Jump).m_primary == vg::VG_KeyCode::E &&
+        legacy.getBinding(vg::VG_InputAction::Jump).m_gamepad == vg::VG_KeyCode::GamepadSouth &&
+        legacy.getBinding(vg::VG_InputAction::Grab).m_primary == vg::VG_KeyCode::E &&
+        legacy.getBinding(vg::VG_InputAction::Grab).m_gamepad == vg::VG_KeyCode::GamepadWest &&
+        legacy.getBinding(vg::VG_InputAction::Throw).m_primary == vg::VG_KeyCode::Q &&
+        legacy.getBinding(vg::VG_InputAction::Throw).m_gamepad == vg::VG_KeyCode::GamepadRB;
+    std::filesystem::remove(p1, ec);
+    std::filesystem::remove(p2, ec);
+
+    check(
+        ctx_ok && defaults_ok && onfoot_ok && veh_iso && obj_iso && pad_button_ok && dead_ok && axes_ok &&
+        clamp_ok && conn2_ok && clear_ok && veh_ok && veh_clamp_ok && rt_ok && legacy_ok,
+        "gamepad_grab_throw_axes_and_json",
+        "(gamepad buttons, deadzone, axes, vehicle analog input or JSON compat failed)"
     );
 }
 
@@ -3861,6 +3979,7 @@ int main(int argc, char** argv) {
     testPrefabPhysicalRoundtripSpawnAndCorrupt();
     testPrefabCharacterRigRoundtrip();
     testRecordToggleInput();
+    testGamepadGrabThrowAndAxes();
     testAnimationClipTrim();
 
     if (g_failures == 0) {

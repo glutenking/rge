@@ -74,7 +74,7 @@ ctest --test-dir build -C Release --output-on-failure
 | **Agarrar / arrastrar en `[PLAY]`** | **Clic izquierdo** + arrastrar sobre cajas rígidas o nodos (`[P]` para anclar nodo) |
 | **Grabar clip visual de depuración** | **`F9`** (4 s), **`Shift + F9`** (10 s) en `captures/session_NNN/` |
 | **Captura instantánea PNG** | **`F10`** o botón **`Captura [F10]`** |
-| **Remapear teclas (`VG_InputMap`)** | Botón **`Controls / Keybindings`** en la barra superior (guarda en `config/input_bindings.json`, contextos `Global` / `OnFoot` / `Vehicle` / `Object`) |
+| **Remapear teclas (`VG_InputMap`)** | Botón **`Controls / Keybindings`** en la barra superior (guarda en `config/input_bindings.json`, contextos `Global` / `OnFoot` / `Vehicle` / `Object`). Soporta **mando (Gamepad 0)**: 4.ª columna `Gamepad`, sticks con deadzone, gatillos analógicos en vehículo y acciones `Grab [E / X]` / `Throw [Q / RB]` en `OnFoot` |
 | **Importar assets por Drag & Drop** | Arrastrar archivos **`.glb` / `.gltf` / `.obj`** sobre la ventana de `vg_editor` (o botón **`Import Asset...`** en *Assets*) → copia/convierte en **`assets/imported/`** con ajustes de escala/orientación y refresco automático |
 
 El editor arranca en modo **`[EDIT]`** para colocar objetos y ajustar poses. Al pulsar **`Play`** se guarda un *snapshot* automático; **`Stop/Restore`** devuelve la escena exactamente a como estaba antes de simular.

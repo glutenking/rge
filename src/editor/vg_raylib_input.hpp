@@ -156,6 +156,29 @@ inline int vg_vgKeyToRaylib(VG_KeyCode key) noexcept {
     }
 }
 
+// Botón de mando VG -> GAMEPAD_BUTTON_* de Raylib (-1 si no es un botón de mando).
+inline int vg_vgKeyToRaylibGamepad(VG_KeyCode key) noexcept {
+    switch (key) {
+        case VG_KeyCode::GamepadSouth: return GAMEPAD_BUTTON_RIGHT_FACE_DOWN;
+        case VG_KeyCode::GamepadEast: return GAMEPAD_BUTTON_RIGHT_FACE_RIGHT;
+        case VG_KeyCode::GamepadWest: return GAMEPAD_BUTTON_RIGHT_FACE_LEFT;
+        case VG_KeyCode::GamepadNorth: return GAMEPAD_BUTTON_RIGHT_FACE_UP;
+        case VG_KeyCode::GamepadLB: return GAMEPAD_BUTTON_LEFT_TRIGGER_1;
+        case VG_KeyCode::GamepadRB: return GAMEPAD_BUTTON_RIGHT_TRIGGER_1;
+        case VG_KeyCode::GamepadLT: return GAMEPAD_BUTTON_LEFT_TRIGGER_2;
+        case VG_KeyCode::GamepadRT: return GAMEPAD_BUTTON_RIGHT_TRIGGER_2;
+        case VG_KeyCode::GamepadBack: return GAMEPAD_BUTTON_MIDDLE_LEFT;
+        case VG_KeyCode::GamepadStart: return GAMEPAD_BUTTON_MIDDLE_RIGHT;
+        case VG_KeyCode::GamepadL3: return GAMEPAD_BUTTON_LEFT_THUMB;
+        case VG_KeyCode::GamepadR3: return GAMEPAD_BUTTON_RIGHT_THUMB;
+        case VG_KeyCode::GamepadDpadUp: return GAMEPAD_BUTTON_LEFT_FACE_UP;
+        case VG_KeyCode::GamepadDpadDown: return GAMEPAD_BUTTON_LEFT_FACE_DOWN;
+        case VG_KeyCode::GamepadDpadLeft: return GAMEPAD_BUTTON_LEFT_FACE_LEFT;
+        case VG_KeyCode::GamepadDpadRight: return GAMEPAD_BUTTON_LEFT_FACE_RIGHT;
+        default: return -1;
+    }
+}
+
 // Alimenta un VG_InputMap desde el estado actual de Raylib (cero asignaciones dinámicas).
 inline void vg_pollRaylibInput(VG_InputMap& input_map) noexcept {
     input_map.clearRawKeys();
@@ -172,6 +195,34 @@ inline void vg_pollRaylibInput(VG_InputMap& input_map) noexcept {
     input_map.setKeyState(VG_KeyCode::MouseX1, IsMouseButtonDown(MOUSE_BUTTON_SIDE));
     input_map.setKeyState(VG_KeyCode::MouseX2, IsMouseButtonDown(MOUSE_BUTTON_EXTRA));
 
+    const bool pad = IsGamepadAvailable(0);
+    input_map.setGamepadConnected(pad);
+    if (pad) {
+        for (VG_Size i = 1; i < VG_KEY_CODE_COUNT; ++i) {
+            const auto key = static_cast<VG_KeyCode>(i);
+            const int rl_btn = vg_vgKeyToRaylibGamepad(key);
+            if (rl_btn >= 0) {
+                input_map.setKeyState(key, IsGamepadButtonDown(0, rl_btn));
+            }
+        }
+        // Sticks: Y invertido para que arriba sea +1.
+        input_map.setGamepadAxis(VG_GamepadAxis::LeftX, GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_X));
+        input_map.setGamepadAxis(VG_GamepadAxis::LeftY, -GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_Y));
+        input_map.setGamepadAxis(VG_GamepadAxis::RightX, GetGamepadAxisMovement(0, GAMEPAD_AXIS_RIGHT_X));
+        input_map.setGamepadAxis(VG_GamepadAxis::RightY, -GetGamepadAxisMovement(0, GAMEPAD_AXIS_RIGHT_Y));
+        // Gatillos: [-1, 1] -> [0, 1].
+        const float lt = (GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_TRIGGER) + 1.0f) * 0.5f;
+        const float rt = (GetGamepadAxisMovement(0, GAMEPAD_AXIS_RIGHT_TRIGGER) + 1.0f) * 0.5f;
+        input_map.setGamepadAxis(VG_GamepadAxis::LeftTrigger, lt);
+        input_map.setGamepadAxis(VG_GamepadAxis::RightTrigger, rt);
+        if (lt > 0.5f) {
+            input_map.setKeyState(VG_KeyCode::GamepadLT, true);
+        }
+        if (rt > 0.5f) {
+            input_map.setKeyState(VG_KeyCode::GamepadRT, true);
+        }
+    }
+
     const Vector2 md = GetMouseDelta();
     input_map.setPointerDelta(VG_Vec2(md.x, md.y));
     input_map.setScrollDelta(GetMouseWheelMove());
@@ -185,6 +236,15 @@ inline VG_KeyCode vg_capturePressedRaylibKey() noexcept {
         const int rl_key = vg_vgKeyToRaylib(key);
         if (rl_key != KEY_NULL && IsKeyPressed(rl_key)) {
             return key;
+        }
+    }
+    if (IsGamepadAvailable(0)) {
+        for (VG_Size i = 1; i < VG_KEY_CODE_COUNT; ++i) {
+            const auto key = static_cast<VG_KeyCode>(i);
+            const int rl_btn = vg_vgKeyToRaylibGamepad(key);
+            if (rl_btn >= 0 && IsGamepadButtonPressed(0, rl_btn)) {
+                return key;
+            }
         }
     }
     return VG_KeyCode::None;

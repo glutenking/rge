@@ -20,8 +20,14 @@ struct VG_VehicleInput {
 // Construye la entrada de vehículo desde VG_InputMap (sin dependencias gráficas).
 inline VG_VehicleInput vg_vehicleInputFromMap(const VG_InputMap& input_map) noexcept {
     VG_VehicleInput out{};
-    out.m_throttle = input_map.getAxis(VG_InputAction::BrakeReverse, VG_InputAction::Throttle);
-    out.m_steer = input_map.getAxis(VG_InputAction::SteerLeft, VG_InputAction::SteerRight);
+    const VG_Real analog_throttle =
+        input_map.getGamepadAxis(VG_GamepadAxis::RightTrigger) - input_map.getGamepadAxis(VG_GamepadAxis::LeftTrigger);
+    out.m_throttle = std::clamp(
+        input_map.getAxis(VG_InputAction::BrakeReverse, VG_InputAction::Throttle) + analog_throttle, -1.0f, 1.0f);
+    out.m_steer = std::clamp(
+        input_map.getAxis(VG_InputAction::SteerLeft, VG_InputAction::SteerRight) +
+            input_map.getGamepadAxis(VG_GamepadAxis::LeftX),
+        -1.0f, 1.0f);
     out.m_handbrake = input_map.isDown(VG_InputAction::Handbrake);
     return out;
 }

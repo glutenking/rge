@@ -2,8 +2,10 @@
 
 #include "vg/vg_types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -40,8 +42,19 @@ enum class VG_KeyCode : uint16_t {
     // Botones de ratón
     MouseLeft, MouseRight, MouseMiddle, MouseX1, MouseX2,
 
+    // Mando (layout Xbox: South=A, East=B, West=X, North=Y)
+    GamepadSouth, GamepadEast, GamepadWest, GamepadNorth,
+    GamepadLB, GamepadRB, GamepadLT, GamepadRT,
+    GamepadBack, GamepadStart, GamepadL3, GamepadR3,
+    GamepadDpadUp, GamepadDpadDown, GamepadDpadLeft, GamepadDpadRight,
+
     Count
 };
+
+// Ejes analógicos del mando.
+enum class VG_GamepadAxis : uint8_t { LeftX = 0, LeftY, RightX, RightY, LeftTrigger, RightTrigger, Count };
+
+constexpr VG_Size VG_GAMEPAD_AXIS_COUNT = static_cast<VG_Size>(VG_GamepadAxis::Count);
 
 // Contextos de entrada para aislar acciones según la entidad controlada.
 enum class VG_InputContext : uint8_t {
@@ -69,6 +82,8 @@ enum class VG_InputAction : uint8_t {
     Crouch,
     Sprint,
     Interact,
+    Grab,
+    Throw,
 
     // Vehicle
     Throttle,
@@ -93,6 +108,7 @@ enum class VG_InputAction : uint8_t {
 struct VG_ActionBinding {
     VG_KeyCode m_primary = VG_KeyCode::None;
     VG_KeyCode m_secondary = VG_KeyCode::None;
+    VG_KeyCode m_gamepad = VG_KeyCode::None;
 };
 
 constexpr VG_Size VG_KEY_CODE_COUNT = static_cast<VG_Size>(VG_KeyCode::Count);
@@ -176,6 +192,22 @@ inline constexpr const char* vg_keyCodeName(VG_KeyCode key) noexcept {
         case VG_KeyCode::MouseMiddle: return "MouseMiddle";
         case VG_KeyCode::MouseX1: return "MouseX1";
         case VG_KeyCode::MouseX2: return "MouseX2";
+        case VG_KeyCode::GamepadSouth: return "GamepadSouth";
+        case VG_KeyCode::GamepadEast: return "GamepadEast";
+        case VG_KeyCode::GamepadWest: return "GamepadWest";
+        case VG_KeyCode::GamepadNorth: return "GamepadNorth";
+        case VG_KeyCode::GamepadLB: return "GamepadLB";
+        case VG_KeyCode::GamepadRB: return "GamepadRB";
+        case VG_KeyCode::GamepadLT: return "GamepadLT";
+        case VG_KeyCode::GamepadRT: return "GamepadRT";
+        case VG_KeyCode::GamepadBack: return "GamepadBack";
+        case VG_KeyCode::GamepadStart: return "GamepadStart";
+        case VG_KeyCode::GamepadL3: return "GamepadL3";
+        case VG_KeyCode::GamepadR3: return "GamepadR3";
+        case VG_KeyCode::GamepadDpadUp: return "GamepadDpadUp";
+        case VG_KeyCode::GamepadDpadDown: return "GamepadDpadDown";
+        case VG_KeyCode::GamepadDpadLeft: return "GamepadDpadLeft";
+        case VG_KeyCode::GamepadDpadRight: return "GamepadDpadRight";
         case VG_KeyCode::Count: break;
     }
     return "None";
@@ -226,6 +258,8 @@ inline constexpr const char* vg_inputActionName(VG_InputAction action) noexcept 
         case VG_InputAction::Crouch: return "Crouch";
         case VG_InputAction::Sprint: return "Sprint";
         case VG_InputAction::Interact: return "Interact";
+        case VG_InputAction::Grab: return "Grab";
+        case VG_InputAction::Throw: return "Throw";
         case VG_InputAction::Throttle: return "Throttle";
         case VG_InputAction::BrakeReverse: return "BrakeReverse";
         case VG_InputAction::SteerLeft: return "SteerLeft";
@@ -258,6 +292,8 @@ inline constexpr const char* vg_inputActionLabel(VG_InputAction action) noexcept
         case VG_InputAction::Crouch: return "Crouch";
         case VG_InputAction::Sprint: return "Sprint";
         case VG_InputAction::Interact: return "Interact";
+        case VG_InputAction::Grab: return "Grab";
+        case VG_InputAction::Throw: return "Throw";
         case VG_InputAction::Throttle: return "Throttle";
         case VG_InputAction::BrakeReverse: return "Brake / Reverse";
         case VG_InputAction::SteerLeft: return "Steer Left";
@@ -291,6 +327,8 @@ inline constexpr VG_InputContext vg_inputActionContext(VG_InputAction action) no
         case VG_InputAction::Crouch:
         case VG_InputAction::Sprint:
         case VG_InputAction::Interact:
+        case VG_InputAction::Grab:
+        case VG_InputAction::Throw:
             return VG_InputContext::OnFoot;
         case VG_InputAction::Throttle:
         case VG_InputAction::BrakeReverse:
@@ -416,15 +454,42 @@ public:
         setBinding(VG_InputAction::ObjMoveUp, VG_KeyCode::Q, VG_KeyCode::PageUp);
         setBinding(VG_InputAction::ObjMoveDown, VG_KeyCode::Z, VG_KeyCode::PageDown);
         setBinding(VG_InputAction::ObjImpulse, VG_KeyCode::Space, VG_KeyCode::None);
+
+        // OnFoot: interacciones de gameplay
+        setBinding(VG_InputAction::Grab, VG_KeyCode::E, VG_KeyCode::None, VG_KeyCode::GamepadWest);
+        setBinding(VG_InputAction::Throw, VG_KeyCode::Q, VG_KeyCode::None, VG_KeyCode::GamepadRB);
+
+        // Defaults de mando
+        setGamepadKey(VG_InputAction::Jump, VG_KeyCode::GamepadSouth);
+        setGamepadKey(VG_InputAction::Crouch, VG_KeyCode::GamepadEast);
+        setGamepadKey(VG_InputAction::Sprint, VG_KeyCode::GamepadL3);
+        setGamepadKey(VG_InputAction::Interact, VG_KeyCode::GamepadNorth);
+        setGamepadKey(VG_InputAction::Handbrake, VG_KeyCode::GamepadEast);
+        setGamepadKey(VG_InputAction::Horn, VG_KeyCode::GamepadL3);
+        setGamepadKey(VG_InputAction::ObjImpulse, VG_KeyCode::GamepadSouth);
+        setGamepadKey(VG_InputAction::RecordToggle, VG_KeyCode::GamepadBack);
+        setGamepadKey(VG_InputAction::PossessToggle, VG_KeyCode::GamepadStart);
     }
 
-    void setBinding(VG_InputAction action, VG_KeyCode primary, VG_KeyCode secondary = VG_KeyCode::None) noexcept {
+    void setBinding(
+        VG_InputAction action, VG_KeyCode primary, VG_KeyCode secondary = VG_KeyCode::None,
+        VG_KeyCode gamepad = VG_KeyCode::None
+    ) noexcept {
         const VG_Size idx = static_cast<VG_Size>(action);
         if (idx >= VG_INPUT_ACTION_COUNT) {
             return;
         }
         m_bindings[idx].m_primary = primary;
         m_bindings[idx].m_secondary = secondary;
+        m_bindings[idx].m_gamepad = gamepad;
+    }
+
+    void setGamepadKey(VG_InputAction action, VG_KeyCode key) noexcept {
+        const VG_Size idx = static_cast<VG_Size>(action);
+        if (idx >= VG_INPUT_ACTION_COUNT) {
+            return;
+        }
+        m_bindings[idx].m_gamepad = key;
     }
 
     void setPrimaryKey(VG_InputAction action, VG_KeyCode key) noexcept {
@@ -463,6 +528,45 @@ public:
 
     void clearRawKeys() noexcept {
         m_curr_keys.fill(0);
+        m_gamepad_axes.fill(0.0f);
+    }
+
+    void setGamepadConnected(bool connected) noexcept {
+        m_gamepad_connected = connected;
+    }
+
+    bool isGamepadConnected() const noexcept {
+        return m_gamepad_connected;
+    }
+
+    void setGamepadDeadzone(VG_Real deadzone) noexcept {
+        m_gamepad_deadzone = std::clamp(deadzone, 0.0f, 0.95f);
+    }
+
+    void setGamepadAxis(VG_GamepadAxis axis, VG_Real value) noexcept {
+        const VG_Size idx = static_cast<VG_Size>(axis);
+        if (idx >= VG_GAMEPAD_AXIS_COUNT) {
+            return;
+        }
+        m_gamepad_axes[idx] = value;
+    }
+
+    // Sticks: deadzone reescalada en [-1, 1]. Gatillos: clamp [0, 1].
+    VG_Real getGamepadAxis(VG_GamepadAxis axis) const noexcept {
+        const VG_Size idx = static_cast<VG_Size>(axis);
+        if (idx >= VG_GAMEPAD_AXIS_COUNT) {
+            return 0.0f;
+        }
+        const VG_Real raw = m_gamepad_axes[idx];
+        if (axis == VG_GamepadAxis::LeftTrigger || axis == VG_GamepadAxis::RightTrigger) {
+            return std::clamp(raw, 0.0f, 1.0f);
+        }
+        const VG_Real mag = std::min(std::fabs(raw), 1.0f);
+        if (mag <= m_gamepad_deadzone) {
+            return 0.0f;
+        }
+        const VG_Real scaled = (mag - m_gamepad_deadzone) / (1.0f - m_gamepad_deadzone);
+        return raw < 0.0f ? -scaled : scaled;
     }
 
     void clearAllStates() noexcept {
@@ -470,6 +574,7 @@ public:
         m_prev_keys.fill(0);
         m_curr_actions.fill(0);
         m_prev_actions.fill(0);
+        m_gamepad_axes.fill(0.0f);
         m_pointer_delta = VG_Vec2(0.0f, 0.0f);
         m_scroll_delta = 0.0f;
     }
@@ -512,9 +617,11 @@ public:
             const VG_ActionBinding& b = m_bindings[i];
             const VG_Size p = static_cast<VG_Size>(b.m_primary);
             const VG_Size s = static_cast<VG_Size>(b.m_secondary);
+            const VG_Size g = static_cast<VG_Size>(b.m_gamepad);
             const bool p_down = (p > 0 && p < VG_KEY_CODE_COUNT && m_curr_keys[p] != 0u);
             const bool s_down = (s > 0 && s < VG_KEY_CODE_COUNT && m_curr_keys[s] != 0u);
-            m_curr_actions[i] = (p_down || s_down) ? 1u : 0u;
+            const bool g_down = (g > 0 && g < VG_KEY_CODE_COUNT && m_curr_keys[g] != 0u);
+            m_curr_actions[i] = (p_down || s_down || g_down) ? 1u : 0u;
         }
         m_prev_keys = m_curr_keys;
     }
@@ -550,28 +657,40 @@ public:
         return pos - neg;
     }
 
+    // Teclado + stick izquierdo (Y+ = adelante), clamp [-1, 1].
     VG_Vec2 getMoveAxis2D() const noexcept {
+        VG_Vec2 kb(0.0f, 0.0f);
         switch (m_active_context) {
             case VG_InputContext::OnFoot:
-                return VG_Vec2(
+                kb = VG_Vec2(
                     getAxis(VG_InputAction::MoveLeft, VG_InputAction::MoveRight),
                     getAxis(VG_InputAction::MoveBackward, VG_InputAction::MoveForward)
                 );
+                break;
             case VG_InputContext::Vehicle:
-                return VG_Vec2(
+                kb = VG_Vec2(
                     getAxis(VG_InputAction::SteerLeft, VG_InputAction::SteerRight),
                     getAxis(VG_InputAction::BrakeReverse, VG_InputAction::Throttle)
                 );
+                break;
             case VG_InputContext::Object:
-                return VG_Vec2(
+                kb = VG_Vec2(
                     getAxis(VG_InputAction::ObjMoveLeft, VG_InputAction::ObjMoveRight),
                     getAxis(VG_InputAction::ObjMoveBackward, VG_InputAction::ObjMoveForward)
                 );
+                break;
             case VG_InputContext::Global:
             case VG_InputContext::Count:
-                break;
+                return VG_Vec2(0.0f, 0.0f);
         }
-        return VG_Vec2(0.0f, 0.0f);
+        return VG_Vec2(
+            std::clamp(kb.x + getGamepadAxis(VG_GamepadAxis::LeftX), -1.0f, 1.0f),
+            std::clamp(kb.y + getGamepadAxis(VG_GamepadAxis::LeftY), -1.0f, 1.0f)
+        );
+    }
+
+    VG_Vec2 getLookAxis2D() const noexcept {
+        return VG_Vec2(getGamepadAxis(VG_GamepadAxis::RightX), getGamepadAxis(VG_GamepadAxis::RightY));
     }
 
     bool saveToJson(const std::filesystem::path& path) const {
@@ -592,7 +711,8 @@ public:
             out << "    \"" << detail::vg_jsonEscape(vg_inputActionName(action)) << "\": {"
                 << " \"context\": \"" << vg_inputContextName(vg_inputActionContext(action)) << "\","
                 << " \"primary\": \"" << vg_keyCodeName(b.m_primary) << "\","
-                << " \"secondary\": \"" << vg_keyCodeName(b.m_secondary) << "\" }";
+                << " \"secondary\": \"" << vg_keyCodeName(b.m_secondary) << "\","
+                << " \"gamepad\": \"" << vg_keyCodeName(b.m_gamepad) << "\" }";
             if (i + 1 < VG_INPUT_ACTION_COUNT) {
                 out << ",";
             }
@@ -668,6 +788,7 @@ public:
             VG_ActionBinding binding = (action != VG_InputAction::Count) ? getBinding(action) : VG_ActionBinding{};
             bool has_primary = false;
             bool has_secondary = false;
+            bool has_gamepad = false;
 
             while (pos < sv.size()) {
                 detail::vg_jsonSkipWs(sv, pos);
@@ -703,11 +824,14 @@ public:
                 } else if (field_name == "secondary") {
                     binding.m_secondary = vg_keyCodeFromName(field_val);
                     has_secondary = true;
+                } else if (field_name == "gamepad") {
+                    binding.m_gamepad = vg_keyCodeFromName(field_val);
+                    has_gamepad = true;
                 }
             }
 
-            if (action != VG_InputAction::Count && (has_primary || has_secondary)) {
-                setBinding(action, binding.m_primary, binding.m_secondary);
+            if (action != VG_InputAction::Count && (has_primary || has_secondary || has_gamepad)) {
+                setBinding(action, binding.m_primary, binding.m_secondary, binding.m_gamepad);
                 ++parsed_actions;
             }
         }
@@ -728,6 +852,9 @@ private:
     VG_InputContext m_active_context = VG_InputContext::Global;
     VG_Vec2 m_pointer_delta{0.0f, 0.0f};
     VG_Real m_scroll_delta = 0.0f;
+    bool m_gamepad_connected = false;
+    std::array<VG_Real, VG_GAMEPAD_AXIS_COUNT> m_gamepad_axes{};
+    VG_Real m_gamepad_deadzone = 0.15f;
 };
 
 } // namespace vg
