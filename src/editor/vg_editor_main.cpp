@@ -737,14 +737,19 @@ int main(int argc, char** argv) {
         solver.m_gravity = vg::VG_Vec3(0.0f, -9.81f, 0.0f);
     };
 
-    auto loadCharacterRig = [&](const std::string& rel) {
+    auto loadCharacterRig = [&](const std::string& rel, bool preserve_scene = false) {
         grabbed_part_idx = -1;
         grabbed_rigid_idx = -1;
         pinned_nodes.clear();
         is_playing = false;
         has_play_snapshot = false;
+        const vg::VG_Vec3 saved_gravity = solver.m_gravity;
         clearBiomechAndRigState();
-        scene.clear(particles, solver, rigid_bodies);
+        if (preserve_scene) {
+            solver.m_gravity = saved_gravity;
+        } else {
+            scene.clear(particles, solver, rigid_bodies);
+        }
         rig_preview.m_offset = vg::VG_Vec3(0.0f, 0.0f, 0.0f);
         rig_preview.m_show_bones = false;
         rig_preview.load(rel, rig_preview_gpu);
@@ -1086,21 +1091,73 @@ int main(int argc, char** argv) {
         };
         vg::vg_pollRaylibInput(input_map);
 
+        auto saveFullScene = [&](const std::string& path) {
+            const std::filesystem::path parent_dir = std::filesystem::path(path).parent_path();
+            if (!parent_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(parent_dir, ec);
+            }
+            vg::VG_SceneExtras extras{};
+            extras.m_triggers = &trigger_system;
+            extras.m_static_level_path = static_level_active ? static_level_asset.m_source_path : "";
+            extras.m_character_rig_path = rig_preview.m_active ? rig_preview.m_asset.m_source_path : "";
+            extras.m_environment = env_settings;
+            extras.m_has_environment = true;
+            extras.m_gravity = solver.m_gravity;
+            extras.m_has_gravity = true;
+            extras.m_ground_y_m = solver.m_ground_y_m;
+            extras.m_has_ground_y = true;
+            const bool saved = vg::vg_saveSceneJson(path, scene, particles, rigid_bodies, &extras);
+            assets_panel.m_status_ok = saved;
+            assets_panel.m_status_msg = saved ? ("Escena guardada: " + path) : ("Error al guardar escena: " + path);
+        };
+
+        auto loadFullScene = [&](const std::string& path) {
+            exitPossess();
+            resetGrab();
+            is_playing = false;
+            has_play_snapshot = false;
+            clearBiomechAndRigState();
+            selected_trigger_id = 0;
+
+            vg::VG_SceneExtras extras{};
+            extras.m_triggers = &trigger_system;
+            const bool loaded = vg::vg_loadSceneJson(path, scene, particles, solver, rigid_bodies, &extras);
+            if (!loaded) {
+                assets_panel.m_status_ok = false;
+                assets_panel.m_status_msg = "Error al cargar escena: " + path;
+                return;
+            }
+            if (extras.m_has_environment) {
+                env_settings = extras.m_environment;
+                const vg::VG_Real sun_len = glm::length(env_settings.m_sun_dir);
+                const vg::VG_Vec3 sd = (sun_len > 1e-4f) ? (env_settings.m_sun_dir / sun_len) : vg::VG_Vec3(0.45f, 0.78f, 0.42f);
+                sun_elevation_deg = glm::degrees(std::asin(std::clamp(sd.y, -1.0f, 1.0f)));
+                sun_azimuth_deg = glm::degrees(std::atan2(sd.z, sd.x));
+            }
+            if (!extras.m_static_level_path.empty()) {
+                loadStaticLevel(resolveAssetPath(extras.m_static_level_path));
+            } else {
+                unloadStaticLevel();
+            }
+            if (!extras.m_character_rig_path.empty()) {
+                loadCharacterRig(resolveAssetPath(extras.m_character_rig_path), true);
+            }
+            physics_steps = 0;
+            possess_spring_arm.reset();
+            assets_panel.m_status_ok = true;
+            assets_panel.m_status_msg = "Escena cargada: " + path;
+        };
+
         vg::VG_AssetsPanelCallbacks assets_callbacks{};
         assets_callbacks.m_save_scene_json = [&]() {
-            std::filesystem::create_directories("assets");
-            vg::vg_saveSceneJson("assets/scene.json", scene, particles, rigid_bodies);
+            saveFullScene("assets/scene.json");
         };
         assets_callbacks.m_load_scene_json = [&]() {
-            resetGrab();
-            clearBiomechAndRigState();
-            vg::vg_loadSceneJson("assets/scene.json", scene, particles, solver, rigid_bodies);
-            physics_steps = 0;
+            loadFullScene("assets/scene.json");
         };
         assets_callbacks.m_load_scene_file = [&](const std::string& rel) {
-            resetGrab();
-            vg::vg_loadSceneJson(rel, scene, particles, solver, rigid_bodies);
-            physics_steps = 0;
+            loadFullScene(rel);
         };
         assets_callbacks.m_spawn_asset = [&](const std::string& rel, const std::string& fname, const std::string& ext) {
             if (ext == ".glb" || ext == ".gltf") {
@@ -1915,14 +1972,10 @@ int main(int argc, char** argv) {
         if (ImGui::BeginMainMenuBar()) {
             if (ImGui::BeginMenu("File")) {
                 if (ImGui::MenuItem("Save Scene (assets/scene.json)")) {
-                    std::filesystem::create_directories("assets");
-                    vg::vg_saveSceneJson("assets/scene.json", scene, particles, rigid_bodies);
+                    saveFullScene("assets/scene.json");
                 }
                 if (ImGui::MenuItem("Load Scene (assets/scene.json)")) {
-                    resetGrab();
-                    clearBiomechAndRigState();
-                    vg::vg_loadSceneJson("assets/scene.json", scene, particles, solver, rigid_bodies);
-                    physics_steps = 0;
+                    loadFullScene("assets/scene.json");
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Load Crash Test (BeamNG)")) {

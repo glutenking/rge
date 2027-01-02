@@ -5,6 +5,8 @@
 #include "vg/vg_obj_loader.hpp"
 #include "vg/vg_scene.hpp"
 #include "vg/vg_skeleton.hpp"
+#include "vg/vg_triangle_bvh.hpp"
+#include "vg/vg_trigger_volume.hpp"
 #include "vg/vg_types.hpp"
 
 #include <algorithm>
@@ -23,14 +25,29 @@
 
 namespace vg {
 
+// Optional playable-scene metadata serialized alongside entities in v2 JSON/.vgscene files.
+struct VG_SceneExtras {
+    VG_TriggerSystem* m_triggers = nullptr;
+    std::string m_static_level_path;
+    std::string m_character_rig_path;
+    VG_EnvironmentSettings m_environment = vg_envDaylight();
+    bool m_has_environment = false;
+    VG_Vec3 m_gravity{0.0f, -9.81f, 0.0f};
+    bool m_has_gravity = false;
+    VG_Real m_ground_y_m = 0.0f;
+    bool m_has_ground_y = false;
+};
+
 // Serialización JSON robusta para escenas de motorvg (sin dependencias externas).
 // Reutiliza escape/parsing quote-aware de vg_skeleton.hpp, preserva orientaciones, esqueletos,
-// beam frames y mallas .glb/.obj, y nunca borra la escena actual si el JSON está corrupto.
+// beam frames, mallas .glb/.obj y extras jugables (world, environment, triggers), y nunca borra
+// la escena actual si el JSON está corrupto.
 inline bool vg_saveSceneJson(
     const std::string& path,
     const VG_Scene& scene,
     const VG_ParticleSystem& particles,
-    const VG_RigidBodySystem& rigid_bodies
+    const VG_RigidBodySystem& rigid_bodies,
+    const VG_SceneExtras* extras = nullptr
 ) {
     std::ofstream out(path);
     if (!out.is_open()) {
@@ -41,7 +58,7 @@ inline bool vg_saveSceneJson(
 
     auto sanitizeF = [](VG_Real v) -> VG_Real { return std::isfinite(v) ? v : 0.0f; };
 
-    out << "{\n  \"entities\": [\n";
+    out << "{\n  \"version\": 2,\n  \"entities\": [\n";
     for (VG_Size i = 0; i < scene.m_entities.size(); ++i) {
         const VG_Entity& e = scene.m_entities[i];
         const VG_Vec3 pos = scene.getEntityPosition(e, particles, rigid_bodies);
@@ -80,7 +97,61 @@ inline bool vg_saveSceneJson(
         out << "      \"skeleton\": \"" << detail::skel_io::escapeJson(e.m_skeleton_path) << "\"\n";
         out << "    }" << (i + 1 < scene.m_entities.size() ? "," : "") << "\n";
     }
-    out << "  ]\n}\n";
+    out << "  ]";
+
+    if (extras != nullptr) {
+        out << ",\n  \"world\": {\n";
+        out << "    \"gravity\": [" << sanitizeF(extras->m_gravity.x) << ", "
+            << sanitizeF(extras->m_gravity.y) << ", " << sanitizeF(extras->m_gravity.z) << "],\n";
+        out << "    \"ground_y_m\": " << sanitizeF(extras->m_ground_y_m) << ",\n";
+        out << "    \"static_level_path\": \"" << detail::skel_io::escapeJson(extras->m_static_level_path) << "\",\n";
+        out << "    \"character_rig_path\": \"" << detail::skel_io::escapeJson(extras->m_character_rig_path) << "\"\n";
+        out << "  },\n";
+
+        const VG_EnvironmentSettings& env = extras->m_environment;
+        out << "  \"environment\": {\n";
+        out << "    \"sky_zenith\": [" << sanitizeF(env.m_sky_zenith_rgb.x) << ", "
+            << sanitizeF(env.m_sky_zenith_rgb.y) << ", " << sanitizeF(env.m_sky_zenith_rgb.z) << "],\n";
+        out << "    \"sky_horizon\": [" << sanitizeF(env.m_sky_horizon_rgb.x) << ", "
+            << sanitizeF(env.m_sky_horizon_rgb.y) << ", " << sanitizeF(env.m_sky_horizon_rgb.z) << "],\n";
+        out << "    \"ground_rgb\": [" << sanitizeF(env.m_ground_rgb.x) << ", "
+            << sanitizeF(env.m_ground_rgb.y) << ", " << sanitizeF(env.m_ground_rgb.z) << "],\n";
+        out << "    \"sun_dir\": [" << sanitizeF(env.m_sun_dir.x) << ", "
+            << sanitizeF(env.m_sun_dir.y) << ", " << sanitizeF(env.m_sun_dir.z) << "],\n";
+        out << "    \"sun_intensity\": " << sanitizeF(env.m_sun_intensity) << ",\n";
+        out << "    \"draw_sky_dome\": " << (env.m_draw_sky_dome ? "true" : "false") << "\n";
+        out << "  }";
+
+        if (extras->m_triggers != nullptr) {
+            const auto& trigs = extras->m_triggers->m_triggers;
+            out << ",\n  \"triggers\": [\n";
+            for (VG_Size i = 0; i < trigs.size(); ++i) {
+                const VG_TriggerVolume& t = trigs[i];
+                const VG_Quat q = detail::vg_safeNormalizeQuat(t.m_orientation);
+                out << "    {\n";
+                out << "      \"name\": \"" << detail::skel_io::escapeJson(t.m_name) << "\",\n";
+                out << "      \"enabled\": " << (t.m_enabled ? "true" : "false") << ",\n";
+                out << "      \"one_shot\": " << (t.m_one_shot ? "true" : "false") << ",\n";
+                out << "      \"shape\": " << static_cast<uint32_t>(t.m_shape) << ",\n";
+                out << "      \"pos\": [" << sanitizeF(t.m_position.x) << ", "
+                    << sanitizeF(t.m_position.y) << ", " << sanitizeF(t.m_position.z) << "],\n";
+                out << "      \"rot\": [" << sanitizeF(q.x) << ", "
+                    << sanitizeF(q.y) << ", " << sanitizeF(q.z) << ", " << sanitizeF(q.w) << "],\n";
+                out << "      \"half_extents\": [" << sanitizeF(t.m_half_extents.x) << ", "
+                    << sanitizeF(t.m_half_extents.y) << ", " << sanitizeF(t.m_half_extents.z) << "],\n";
+                out << "      \"radius_m\": " << sanitizeF(t.m_radius_m) << ",\n";
+                out << "      \"fire_on\": " << static_cast<uint32_t>(t.m_fire_on) << ",\n";
+                out << "      \"action\": " << static_cast<uint32_t>(t.m_action) << ",\n";
+                out << "      \"vector\": [" << sanitizeF(t.m_vector.x) << ", "
+                    << sanitizeF(t.m_vector.y) << ", " << sanitizeF(t.m_vector.z) << "],\n";
+                out << "      \"target_state_id\": " << t.m_target_state_id << "\n";
+                out << "    }" << (i + 1 < trigs.size() ? "," : "") << "\n";
+            }
+            out << "  ]";
+        }
+    }
+
+    out << "\n}\n";
     return out.good();
 }
 
@@ -89,7 +160,8 @@ inline bool vg_loadSceneJson(
     VG_Scene& scene,
     VG_ParticleSystem& particles,
     VG_XpbdSolver& solver,
-    VG_RigidBodySystem& rigid_bodies
+    VG_RigidBodySystem& rigid_bodies,
+    VG_SceneExtras* out_extras = nullptr
 ) {
     std::ifstream in(path);
     if (!in.is_open()) {
@@ -120,6 +192,82 @@ inline bool vg_loadSceneJson(
         std::string m_mesh_path;
         std::string m_skel_path;
         VG_BodyMaterial m_mat{};
+    };
+
+    auto extractObjectSection = [](const std::string& src, const char* key, std::string& out_section) -> bool {
+        out_section.clear();
+        size_t pos = detail::skel_io::findTopLevelKeyColon(src, key);
+        if (pos == std::string::npos) return false;
+        while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
+        if (pos >= src.size() || src[pos] != '{') return false;
+        const size_t obj_start = pos;
+
+        int depth = 0;
+        size_t i = obj_start;
+        while (i < src.size()) {
+            const char ch = src[i];
+            if (ch == '"') {
+                std::string dummy;
+                size_t end_i = i + 1;
+                if (!detail::skel_io::readQuotedStringAt(src, i, dummy, end_i)) return false;
+                i = end_i;
+                continue;
+            }
+            if (ch == '{') {
+                ++depth;
+            } else if (ch == '}') {
+                --depth;
+                if (depth == 0) {
+                    out_section = src.substr(obj_start, i - obj_start + 1);
+                    return true;
+                }
+            }
+            ++i;
+        }
+        return false;
+    };
+
+    auto readBool = [](const std::string& block, const char* key, bool fb) -> bool {
+        size_t pos = detail::skel_io::findTopLevelKeyColon(block, key);
+        if (pos == std::string::npos) return fb;
+        while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+        if (block.compare(pos, 4, "true") == 0) return true;
+        if (block.compare(pos, 5, "false") == 0) return false;
+        return fb;
+    };
+
+    auto readFiniteFloat = [](const std::string& block, const char* key, VG_Real& out_val) -> bool {
+        size_t pos = detail::skel_io::findTopLevelKeyColon(block, key);
+        if (pos == std::string::npos) return false;
+        while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+        const char* ptr = block.c_str() + pos;
+        char* endp = nullptr;
+        errno = 0;
+        const float v = std::strtof(ptr, &endp);
+        if (endp == ptr || errno == ERANGE || !std::isfinite(v)) return false;
+        out_val = static_cast<VG_Real>(v);
+        return true;
+    };
+
+    auto readFiniteVec3 = [](const std::string& block, const char* key, VG_Vec3& out_vec) -> bool {
+        size_t pos = detail::skel_io::findTopLevelKeyColon(block, key);
+        if (pos == std::string::npos) return false;
+        while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
+        if (pos >= block.size() || block[pos] != '[') return false;
+        ++pos;
+        VG_Real vals[3] = {0.0f, 0.0f, 0.0f};
+        for (int k = 0; k < 3; ++k) {
+            while (pos < block.size() && (std::isspace(static_cast<unsigned char>(block[pos])) || block[pos] == ',')) ++pos;
+            const char* ptr = block.c_str() + pos;
+            char* endp = nullptr;
+            errno = 0;
+            const float v = std::strtof(ptr, &endp);
+            if (endp == ptr || errno == ERANGE || !std::isfinite(v)) return false;
+            vals[k] = static_cast<VG_Real>(v);
+            pos = static_cast<size_t>(endp - block.c_str());
+        }
+        out_vec = VG_Vec3(vals[0], vals[1], vals[2]);
+        return true;
     };
 
     auto readQuat = [](const std::string& block, const char* key, const VG_Quat& fb) -> VG_Quat {
@@ -247,6 +395,94 @@ inline bool vg_loadSceneJson(
             if (VG_Entity* child = scene.findEntity(pp.first)) {
                 child->m_parent_id = it->second;
             }
+        }
+    }
+
+    if (out_extras != nullptr) {
+        out_extras->m_has_environment = false;
+        out_extras->m_has_gravity = false;
+        out_extras->m_has_ground_y = false;
+        out_extras->m_static_level_path.clear();
+        out_extras->m_character_rig_path.clear();
+
+        std::string world_sec;
+        if (extractObjectSection(content, "world", world_sec)) {
+            out_extras->m_static_level_path = detail::skel_io::extractString(world_sec, "static_level_path");
+            out_extras->m_character_rig_path = detail::skel_io::extractString(world_sec, "character_rig_path");
+            VG_Vec3 grav{0.0f};
+            if (readFiniteVec3(world_sec, "gravity", grav)) {
+                out_extras->m_gravity = grav;
+                out_extras->m_has_gravity = true;
+                solver.m_gravity = grav;
+            }
+            VG_Real ground_y = 0.0f;
+            if (readFiniteFloat(world_sec, "ground_y_m", ground_y)) {
+                out_extras->m_ground_y_m = ground_y;
+                out_extras->m_has_ground_y = true;
+                solver.m_ground_y_m = ground_y;
+            }
+        }
+
+        std::string env_sec;
+        if (extractObjectSection(content, "environment", env_sec)) {
+            VG_EnvironmentSettings env = vg_envDaylight();
+            env.m_sky_zenith_rgb = detail::skel_io::extractVec3(env_sec, "sky_zenith", env.m_sky_zenith_rgb);
+            env.m_sky_horizon_rgb = detail::skel_io::extractVec3(env_sec, "sky_horizon", env.m_sky_horizon_rgb);
+            env.m_ground_rgb = detail::skel_io::extractVec3(env_sec, "ground_rgb", env.m_ground_rgb);
+            const VG_Vec3 raw_sun = detail::skel_io::extractVec3(env_sec, "sun_dir", env.m_sun_dir);
+            const VG_Real sun_len = glm::length(raw_sun);
+            if (std::isfinite(sun_len) && sun_len > 1e-4f) {
+                env.m_sun_dir = raw_sun / sun_len;
+            }
+            env.m_sun_intensity = std::max(0.0f, detail::skel_io::extractFloat(env_sec, "sun_intensity", env.m_sun_intensity));
+            env.m_draw_sky_dome = readBool(env_sec, "draw_sky_dome", env.m_draw_sky_dome);
+            out_extras->m_environment = env;
+            out_extras->m_has_environment = true;
+        }
+
+        if (out_extras->m_triggers != nullptr) {
+            out_extras->m_triggers->clear();
+            std::string triggers_sec;
+            if (detail::skel_io::extractArraySection(content, "triggers", triggers_sec)) {
+                detail::skel_io::forEachObjectInArray(triggers_sec, [&](const std::string& block) {
+                    VG_TriggerVolume vol{};
+                    const std::string tname = detail::skel_io::extractString(block, "name");
+                    if (!tname.empty()) {
+                        vol.m_name = tname;
+                    }
+                    vol.m_enabled = readBool(block, "enabled", true);
+                    vol.m_one_shot = readBool(block, "one_shot", false);
+
+                    VG_Index shape_u = 0;
+                    if (detail::skel_io::extractUint(block, "shape", shape_u) && shape_u <= 1u) {
+                        vol.m_shape = static_cast<VG_TriggerShape>(shape_u);
+                    }
+                    vol.m_position = detail::skel_io::extractVec3(block, "pos", vol.m_position);
+                    vol.m_orientation = readQuat(block, "rot", vol.m_orientation);
+                    vol.m_half_extents = glm::max(
+                        glm::abs(detail::skel_io::extractVec3(block, "half_extents", vol.m_half_extents)),
+                        VG_Vec3(0.05f)
+                    );
+                    vol.m_radius_m = std::max(0.05f, detail::skel_io::extractFloat(block, "radius_m", vol.m_radius_m));
+
+                    VG_Index fire_u = 0;
+                    if (detail::skel_io::extractUint(block, "fire_on", fire_u) && fire_u <= 2u) {
+                        vol.m_fire_on = static_cast<VG_TriggerEventType>(fire_u);
+                    }
+                    VG_Index action_u = 1;
+                    if (detail::skel_io::extractUint(block, "action", action_u) && action_u <= 3u) {
+                        vol.m_action = static_cast<VG_TriggerAction>(action_u);
+                    }
+                    vol.m_vector = detail::skel_io::extractVec3(block, "vector", vol.m_vector);
+
+                    VG_Index target_state_id = 0;
+                    if (detail::skel_io::extractUint(block, "target_state_id", target_state_id)) {
+                        vol.m_target_state_id = target_state_id;
+                    }
+                    out_extras->m_triggers->addTrigger(vol);
+                });
+            }
+            out_extras->m_triggers->resetRuntime();
         }
     }
 

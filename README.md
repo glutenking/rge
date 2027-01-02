@@ -13,7 +13,7 @@ Motor de videojuegos y estudio de simulación **physics-first** en **C++20** (XP
 | `vg_engine` | Librería estática | Núcleo físico y biomecánico puro en C++20 + GLM (XPBD, cuerpos rígidos, BVH, biomecánica, Active Ragdoll, Motion Graph, cargadores `.obj`/`.glb` y exportadores `.glb`/`.jton`/CSV). Sin dependencias gráficas. |
 | `vg_editor` | Ejecutable | **Clysm Physics Studio** (Raylib + Dear ImGui docking + ImGuizmo): editor visual 3D PBR, *Hierarchy*, *Inspector*, *Assets*, *Timeline*, *Motion Graph* y exportación de animaciones. |
 | `vg_sandbox` | Ejecutable | Banco de pruebas ligero de escenas físicas (`[1]`–`[6]`). |
-| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **60/60** tests). |
+| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **62/62** tests). |
 
 ---
 
@@ -70,7 +70,7 @@ ctest --test-dir build -C Release --output-on-failure
 | **Zoom de cámara** | **Rueda del ratón** |
 | **Desplazar cámara (pan)** | **`W` / `A` / `S` / `D`** (con el ratón sobre *Viewport*) |
 | **Conducir vehículo seleccionado** | **`W`/`A`/`S`/`D`** o **Flechas** + **`B`/`Space`** (freno de mano, vía `VG_InputMap`) con *Drive Selected Car* activo |
-| **Modo `[POSSESS]` (Playtest en vivo)** | Botón **`Possess`** / **`Possess Vehicle`** / **`Possess Character`** en *Inspector*; salir con **`Esc`**. Bloquea `ImGuizmo` (`W/E/R`) y selección por clic, activa cámara 3ª persona con colisión BVH (rotable con ratón o **stick derecho** del mando) y en **`OnFoot`** permite agarrar/soltar (**`E` / `X`**) y lanzar (**`Q` / `RB`**) objetos físicos con `VG_BODY_FLAG_PICKABLE` (con HUD en *Viewport* y guía cian 3D). |
+| **Modo `[POSSESS]` (Playtest en vivo)** | Botón **`Possess`** / **`Possess Vehicle`** / **`Possess Character`** en *Inspector*; salir con **`Esc`**. Bloquea `ImGuizmo` (`W/E/R`) y selección por clic, activa cámara 3ª persona *Spring-Arm* (`VG_SpringArmCamera`) con colisión BVH/OBB estático y suavizado asimétrico (rotable con ratón o **stick derecho** del mando) y en **`OnFoot`** permite agarrar/soltar (**`E` / `X`**) y lanzar (**`Q` / `RB`**) objetos físicos con `VG_BODY_FLAG_PICKABLE` (con HUD en *Viewport* y guía cian 3D). |
 | **Agarrar / arrastrar en `[PLAY]`** | **Clic izquierdo** + arrastrar sobre cajas rígidas o nodos (`[P]` para anclar nodo) |
 | **Grabar clip visual de depuración** | **`F9`** (4 s), **`Shift + F9`** (10 s) en `captures/session_NNN/` |
 | **Captura instantánea PNG** | **`F10`** o botón **`Captura [F10]`** |
@@ -113,7 +113,7 @@ También puedes colocar archivos directamente en **`assets/`** o **`assets/impor
 | **`.glb` / `.gltf` / `.obj`** | **`Flexbody`** | Genera un esqueleto Node-Beam deformable alrededor de la malla visual (coches, estructuras). |
 | **`.glb` / `.gltf`** | **`Level`** | Lo carga como escenario estático acelerado con colisión **BVH**. |
 | **`.vgskel`** | **`Spawn`** | Carga un esqueleto deformable en formato JBeam ligero. |
-| **`.json`** *(escena)* | **`Load`** | Carga una escena guardada. Los `.json` con el mismo nombre que un `.glb` se marcan como **`[CLYSM] ... (auto con Rig)`** y se aplican solos al pulsar `Rig`/`Spawn`. |
+| **`.json` / `.vgscene`** *(escena)* | **`Load`** | Carga o guarda (`File -> Save/Load Scene` y panel *Assets*) la escena jugable integral v2: entidades y jerarquías, volúmenes trigger, nivel estático BVH, rig de personaje, entorno/sol, gravedad y suelo (retrocompatible con `.json` v1). Los `.json` con el mismo nombre que un `.glb` se marcan como **`[CLYSM] ... (auto con Rig)`** y se aplican solos al pulsar `Rig`/`Spawn`. |
 
 Ejemplo incluido: **`assets/brisa.glb`** + **`assets/brisa.json`** (pulsa **`Rig`** o **`Spawn`** en `brisa.glb`).
 
@@ -212,7 +212,7 @@ motorvg/
 │   ├── debug_renderer/    # Render de depuración Raylib y grabadora de capturas
 │   ├── editor/            # vg_editor (Clysm Physics Studio + vg_panel_*.hpp)
 │   └── main.cpp           # vg_sandbox
-├── tests/                 # Suite de tests headless (60/60 ctest)
+├── tests/                 # Suite de tests headless (62/62 ctest)
 ├── exports/               # Salida de animaciones exportadas (.glb, .jton, .csv, secuencias PNG) [gitignored]
 └── captures/              # Capturas y sesiones de depuración [F9]/[F10] [gitignored]
 ```

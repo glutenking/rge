@@ -74,7 +74,7 @@ inline void vg_refreshAssetBrowserList(VG_AssetsPanelState& state) {
             const std::string ext = vg_lowercaseAssetExt(p.string());
             if (is_prefab_dir) {
                 if (ext != ".vgprefab") continue;
-            } else if (ext != ".glb" && ext != ".gltf" && ext != ".obj" && ext != ".vgskel" && ext != ".json") {
+            } else if (ext != ".glb" && ext != ".gltf" && ext != ".obj" && ext != ".vgskel" && ext != ".json" && ext != ".vgscene") {
                 continue;
             }
             VG_EditorAssetEntry item{};
@@ -265,8 +265,8 @@ inline void vg_drawAssetsPanel(VG_AssetsPanelState& state, const VG_AssetsPanelC
                 if (ImGui::SmallButton("Spawn") && cb.m_spawn_skeleton) {
                     cb.m_spawn_skeleton(rel);
                 }
-            } else if (ext == ".json") {
-                if (item.m_is_clysm_companion) {
+            } else if (ext == ".json" || ext == ".vgscene") {
+                if (ext == ".json" && item.m_is_clysm_companion) {
                     ImGui::TextDisabled("[CLYSM] %s (auto con Rig)", fname.c_str());
                 } else {
                     ImGui::Text("[SCENE] %s", fname.c_str());

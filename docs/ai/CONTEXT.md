@@ -15,10 +15,10 @@ Motor de videojuegos en **C++20** con enfoque **physics-first** inspirado en arq
 - **Render / Editor:** **Raylib + Dear ImGui (docking) + rlImGui + ImGuizmo** con módulo PBR desacoplado (`src/renderer/vg_pbr_renderer.hpp`: Cook-Torrance GGX, Normal Maps TBN, Metallic-Roughness/AO, Subsurface Scattering, 16-tap Poisson PCF Soft Shadows 2048×2048, IBL hemisférico y ACES).
 
 ## Separación de Targets (Obligatoria)
-- **`vg_engine`** *(librería estática)*: núcleo físico y biomecánico puro en C++20 (XPBD, cuerpos rígidos, colisiones, BVH de niveles, biomecánica, Active Ragdoll, pistas de cámara, eventos de Timeline, volúmenes trigger `vg_trigger_volume.hpp`, agarre/lanzamiento físico `vg_object_grabber.hpp`, cargadores `.obj`/`.glb` con *Armature*, materiales PBR y animaciones, y exportador binario `.glb` animado + `.jton` v2). **Prohibido** depender de Raylib, Dear ImGui o cualquier librería gráfica/de ventana.
+- **`vg_engine`** *(librería estática)*: núcleo físico y biomecánico puro en C++20 (XPBD, cuerpos rígidos, colisiones, BVH de niveles, biomecánica, Active Ragdoll, pistas de cámara, cámara *spring-arm* BVH/OBB `vg_spring_arm.hpp`, eventos de Timeline, volúmenes trigger `vg_trigger_volume.hpp`, agarre/lanzamiento físico `vg_object_grabber.hpp`, serialización integral de escena `vg_scene_io.hpp`, cargadores `.obj`/`.glb` con *Armature*, materiales PBR y animaciones, y exportador binario `.glb` animado + `.jton` v2). **Prohibido** depender de Raylib, Dear ImGui o cualquier librería gráfica/de ventana.
 - **`vg_editor`** *(ejecutable)*: estudio visual estilo Unity/RAGE basado en **Raylib + Dear ImGui (docking)** con *Viewport 3D* PBR embebido en `RenderTexture`, *Hierarchy*, *Inspector*, *Assets*, *Timeline* cinematográfico (exportación `.glb` animado, `.jton` v2 biomecánico, CSV y secuencias PNG HQ) y showcase de Humano Anatómico 3D.
 - **`vg_sandbox`** *(ejecutable ligero)*: banco de pruebas rápido de escenas físicas (`[1]`–`[6]`).
-- **`vg_unit_tests`** *(ejecutable headless)*: suite de tests automáticos ejecutables vía `ctest` (60 tests activos).
+- **`vg_unit_tests`** *(ejecutable headless)*: suite de tests automáticos ejecutables vía `ctest` (62 tests activos).
 
 ## Reglas Estrictas de Código
 1. **Separación de Núcleo:** El módulo `core_physics` / `vg_engine` **NO** puede depender de ninguna librería gráfica ni de ventana. Debe compilar como librería estática pura.
@@ -42,5 +42,5 @@ motorvg/
 │   ├── debug_renderer/    # Renderizado de depuración Raylib y captura visual
 │   ├── editor/            # vg_editor (Raylib + Dear ImGui docking + ImGuizmo)
 │   └── main.cpp           # Punto de entrada de vg_sandbox
-└── tests/                 # Tests unitarios headless (60/60 ctest)
+└── tests/                 # Tests unitarios headless (62/62 ctest)
 ```

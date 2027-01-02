@@ -4295,6 +4295,188 @@ void testSpringArmBvhObbAndSmoothing() {
     );
 }
 
+void testSceneIoFullPlayableRoundtrip() {
+    vg::VG_Scene sc_in;
+    vg::VG_ParticleSystem pts_in;
+    vg::VG_XpbdSolver solver_in;
+    vg::VG_RigidBodySystem rbs_in;
+
+    const vg::VG_Index parent_id = sc_in.addRigidBox(
+        rbs_in, "Platform", {1.5f, 2.0f, -0.5f}, {1.2f, 0.25f, 1.2f}, vg::vg_materialWood()
+    );
+    const vg::VG_Index child_id = sc_in.addRigidBox(
+        rbs_in, "CrateChild", {1.5f, 2.6f, -0.5f}, {0.35f, 0.35f, 0.35f}, vg::vg_materialWood(),
+        glm::angleAxis(0.45f, vg::VG_Vec3(0.0f, 1.0f, 0.0f)), parent_id
+    );
+    (void)child_id;
+    sc_in.addSoftCube(pts_in, solver_in, "GelCube", {-1.0f, 1.5f, 0.5f}, 0.6f, vg::vg_materialRubber());
+
+    vg::VG_TriggerSystem trigs_in;
+    vg::VG_TriggerVolume t_box{};
+    t_box.m_name = "BoostPad";
+    t_box.m_enabled = true;
+    t_box.m_one_shot = false;
+    t_box.m_shape = vg::VG_TriggerShape::Box;
+    t_box.m_position = {2.0f, 0.75f, -3.0f};
+    t_box.m_orientation = glm::normalize(glm::angleAxis(0.75f, vg::VG_Vec3(0.0f, 1.0f, 0.0f)));
+    t_box.m_half_extents = {1.5f, 0.6f, 2.2f};
+    t_box.m_fire_on = vg::VG_TriggerEventType::OnStay;
+    t_box.m_action = vg::VG_TriggerAction::Impulse;
+    t_box.m_vector = {0.0f, 12.5f, 4.0f};
+    trigs_in.addTrigger(t_box);
+
+    vg::VG_TriggerVolume t_sphere{};
+    t_sphere.m_name = "BossCue";
+    t_sphere.m_enabled = true;
+    t_sphere.m_one_shot = true;
+    t_sphere.m_shape = vg::VG_TriggerShape::Sphere;
+    t_sphere.m_position = {-4.0f, 1.2f, 5.5f};
+    t_sphere.m_radius_m = 2.75f;
+    t_sphere.m_fire_on = vg::VG_TriggerEventType::OnEnter;
+    t_sphere.m_action = vg::VG_TriggerAction::MotionGraphTransition;
+    t_sphere.m_target_state_id = 7u;
+    trigs_in.addTrigger(t_sphere);
+
+    vg::VG_SceneExtras extras_in{};
+    extras_in.m_triggers = &trigs_in;
+    extras_in.m_static_level_path = "assets/levels/arena.glb";
+    extras_in.m_character_rig_path = "assets/brisa.glb";
+    extras_in.m_environment = vg::vg_envSunset();
+    extras_in.m_environment.m_draw_sky_dome = false;
+    extras_in.m_has_environment = true;
+    extras_in.m_gravity = {0.25f, -3.71f, -0.10f};
+    extras_in.m_has_gravity = true;
+    extras_in.m_ground_y_m = -1.25f;
+    extras_in.m_has_ground_y = true;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const std::string scene_path = (tmp_dir / "vg_test_full_playable.vgscene").string();
+    const std::string corrupt_path = (tmp_dir / "vg_test_corrupt.vgscene").string();
+    const std::string legacy_path = (tmp_dir / "vg_test_legacy_v1.json").string();
+
+    bool ok = vg::vg_saveSceneJson(scene_path, sc_in, pts_in, rbs_in, &extras_in);
+
+    vg::VG_Scene sc_out;
+    vg::VG_ParticleSystem pts_out;
+    vg::VG_XpbdSolver solver_out;
+    vg::VG_RigidBodySystem rbs_out;
+    vg::VG_TriggerSystem trigs_out;
+    vg::VG_SceneExtras extras_out{};
+    extras_out.m_triggers = &trigs_out;
+
+    if (!vg::vg_loadSceneJson(scene_path, sc_out, pts_out, solver_out, rbs_out, &extras_out)) {
+        ok = false;
+    }
+
+    // Verify entities and parent/child hierarchy
+    if (sc_out.m_entities.size() != 3u) {
+        ok = false;
+    } else {
+        vg::VG_Index loaded_parent = vg::VG_INVALID_ENTITY_ID;
+        vg::VG_Index loaded_child_parent = vg::VG_INVALID_ENTITY_ID;
+        for (const vg::VG_Entity& e : sc_out.m_entities) {
+            if (e.m_name == "Platform") loaded_parent = e.m_id;
+            if (e.m_name == "CrateChild") loaded_child_parent = e.m_parent_id;
+        }
+        if (loaded_parent == vg::VG_INVALID_ENTITY_ID || loaded_child_parent != loaded_parent) {
+            ok = false;
+        }
+    }
+
+    // Verify triggers round-trip
+    if (trigs_out.m_triggers.size() != 2u) {
+        ok = false;
+    } else {
+        const vg::VG_TriggerVolume& r0 = trigs_out.m_triggers[0];
+        const vg::VG_TriggerVolume& r1 = trigs_out.m_triggers[1];
+        const float q_dot = std::abs(glm::dot(r0.m_orientation, t_box.m_orientation));
+        if (r0.m_name != "BoostPad" || !r0.m_enabled || r0.m_one_shot ||
+            r0.m_shape != vg::VG_TriggerShape::Box ||
+            glm::length(r0.m_position - t_box.m_position) > 1e-4f ||
+            q_dot < 0.9999f ||
+            glm::length(r0.m_half_extents - t_box.m_half_extents) > 1e-4f ||
+            r0.m_fire_on != vg::VG_TriggerEventType::OnStay ||
+            r0.m_action != vg::VG_TriggerAction::Impulse ||
+            glm::length(r0.m_vector - t_box.m_vector) > 1e-4f) {
+            ok = false;
+        }
+        if (r1.m_name != "BossCue" || !r1.m_enabled || !r1.m_one_shot ||
+            r1.m_shape != vg::VG_TriggerShape::Sphere ||
+            glm::length(r1.m_position - t_sphere.m_position) > 1e-4f ||
+            std::abs(r1.m_radius_m - t_sphere.m_radius_m) > 1e-4f ||
+            r1.m_fire_on != vg::VG_TriggerEventType::OnEnter ||
+            r1.m_action != vg::VG_TriggerAction::MotionGraphTransition ||
+            r1.m_target_state_id != 7u) {
+            ok = false;
+        }
+    }
+
+    // Verify environment, gravity, ground, and asset paths
+    const vg::VG_EnvironmentSettings sunset = vg::vg_envSunset();
+    if (!extras_out.m_has_environment ||
+        glm::length(extras_out.m_environment.m_sky_horizon_rgb - sunset.m_sky_horizon_rgb) > 1e-4f ||
+        glm::length(extras_out.m_environment.m_sun_dir - sunset.m_sun_dir) > 1e-4f ||
+        std::abs(extras_out.m_environment.m_sun_intensity - sunset.m_sun_intensity) > 1e-4f ||
+        extras_out.m_environment.m_draw_sky_dome != false ||
+        !extras_out.m_has_gravity ||
+        glm::length(extras_out.m_gravity - extras_in.m_gravity) > 1e-4f ||
+        glm::length(solver_out.m_gravity - extras_in.m_gravity) > 1e-4f ||
+        !extras_out.m_has_ground_y ||
+        std::abs(extras_out.m_ground_y_m - extras_in.m_ground_y_m) > 1e-4f ||
+        std::abs(solver_out.m_ground_y_m - extras_in.m_ground_y_m) > 1e-4f ||
+        extras_out.m_static_level_path != "assets/levels/arena.glb" ||
+        extras_out.m_character_rig_path != "assets/brisa.glb") {
+        ok = false;
+    }
+
+    // Verify corrupt JSON returns false without clearing existing entities or triggers
+    {
+        std::ofstream bad(corrupt_path);
+        bad << "{ \"version\": 2, \"world\": { \"gravity\": [0, -1, 0] ";
+    }
+    if (vg::vg_loadSceneJson(corrupt_path, sc_out, pts_out, solver_out, rbs_out, &extras_out)) {
+        ok = false;
+    }
+    if (sc_out.m_entities.size() != 3u || trigs_out.m_triggers.size() != 2u) {
+        ok = false;
+    }
+
+    // Verify legacy v1 JSON (only "entities") loads cleanly, clears old triggers, and keeps m_has_environment == false
+    {
+        std::ofstream v1(legacy_path);
+        v1 << "{\n  \"entities\": [\n"
+           << "    {\n"
+           << "      \"id\": 10,\n"
+           << "      \"parent_id\": -1,\n"
+           << "      \"name\": \"LegacyBox\",\n"
+           << "      \"type\": 1,\n"
+           << "      \"flags\": 3,\n"
+           << "      \"active\": true,\n"
+           << "      \"pos\": [0.0, 1.0, 0.0],\n"
+           << "      \"rot\": [0.0, 0.0, 0.0, 1.0],\n"
+           << "      \"half_extents\": [0.5, 0.5, 0.5],\n"
+           << "      \"mass\": 2.0\n"
+           << "    }\n"
+           << "  ]\n}\n";
+    }
+    if (!vg::vg_loadSceneJson(legacy_path, sc_out, pts_out, solver_out, rbs_out, &extras_out)) {
+        ok = false;
+    }
+    if (sc_out.m_entities.size() != 1u || sc_out.m_entities[0].m_name != "LegacyBox" ||
+        !trigs_out.m_triggers.empty() || extras_out.m_has_environment ||
+        extras_out.m_has_gravity || extras_out.m_has_ground_y ||
+        !extras_out.m_static_level_path.empty() || !extras_out.m_character_rig_path.empty()) {
+        ok = false;
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(scene_path, ec);
+    std::filesystem::remove(corrupt_path, ec);
+    std::filesystem::remove(legacy_path, ec);
+
+    check(ok, "scene_io_full_playable_roundtrip", "(full .vgscene roundtrip, corrupt guard, or legacy v1 fallback failed)");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -4361,9 +4543,10 @@ int main(int argc, char** argv) {
     testTriggerVolumeEventsAndActions();
     testObjectGrabberPickHoldAndThrow();
     testSpringArmBvhObbAndSmoothing();
+    testSceneIoFullPlayableRoundtrip();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (61/61)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (62/62)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);

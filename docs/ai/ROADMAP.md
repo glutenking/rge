@@ -114,8 +114,8 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 ## Hito 25: Interacciones de Gameplay y Soporte Gamepad (Completado)
 - [x] `feat/gameplay-interactions`: soporte Gamepad + stick derecho en `VG_InputMap` (`vg_input.hpp`), volúmenes trigger de colisión (`vg_trigger_volume.hpp`) y agarre/lanzamiento de objetos físicos en `[POSSESS]` (`vg_object_grabber.hpp`).
 
-## Hito 26: Escena Jugable Completa (Spring-Arm BVH y Escena Integral)
-- [ ] `feat/playable-scene-camera`: cámara *spring-arm* con colisión BVH/OBB y suavizado asimétrico en `[POSSESS]`, más serialización integral de escena con triggers, nivel estático, entorno y gravedad.
+## Hito 26: Escena Jugable Completa (Spring-Arm BVH y Escena Integral) (Completado)
+- [x] `feat/playable-scene-camera`: cámara *spring-arm* con colisión BVH/OBB y suavizado asimétrico en `[POSSESS]`, más serialización integral de escena (`.json`/`.vgscene`) con triggers, nivel estático, entorno y gravedad.
 
 ## Hito 27: Euphoria / Biomecánica 2.0 (Agarre con Brazos y Hit Reactions)
 - [ ] `feat/euphoria-biomech-v2`: acople de `VG_ObjectGrabber` con pose de brazos del *Active Ragdoll*, reacciones direccionales a impactos y *reach-for-ground* al caer.
