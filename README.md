@@ -13,7 +13,7 @@ Motor de videojuegos y estudio de simulación **physics-first** en **C++20** (XP
 | `vg_engine` | Librería estática | Núcleo físico y biomecánico puro en C++20 + GLM (XPBD, cuerpos rígidos, BVH, biomecánica, Active Ragdoll, Motion Graph, cargadores `.obj`/`.glb` y exportadores `.glb`/`.jton`/CSV). Sin dependencias gráficas. |
 | `vg_editor` | Ejecutable | **Clysm Physics Studio** (Raylib + Dear ImGui docking + ImGuizmo): editor visual 3D PBR, *Hierarchy*, *Inspector*, *Assets*, *Timeline*, *Motion Graph* y exportación de animaciones. |
 | `vg_sandbox` | Ejecutable | Banco de pruebas ligero de escenas físicas (`[1]`–`[6]`). |
-| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **56/56** tests). |
+| `vg_unit_tests` | Ejecutable | Suite headless de tests automáticos (`ctest`, **60/60** tests). |
 
 ---
 
@@ -70,11 +70,11 @@ ctest --test-dir build -C Release --output-on-failure
 | **Zoom de cámara** | **Rueda del ratón** |
 | **Desplazar cámara (pan)** | **`W` / `A` / `S` / `D`** (con el ratón sobre *Viewport*) |
 | **Conducir vehículo seleccionado** | **`W`/`A`/`S`/`D`** o **Flechas** + **`B`/`Space`** (freno de mano, vía `VG_InputMap`) con *Drive Selected Car* activo |
-| **Modo `[POSSESS]` (Playtest en vivo)** | Botón **`Possess`** / **`Possess Vehicle`** / **`Possess Character`** en *Inspector*; salir con **`Esc`**. Bloquea `ImGuizmo` (`W/E/R`) y selección por clic, y activa cámara 3ª persona con colisión por raycast contra el BVH de nivel. |
+| **Modo `[POSSESS]` (Playtest en vivo)** | Botón **`Possess`** / **`Possess Vehicle`** / **`Possess Character`** en *Inspector*; salir con **`Esc`**. Bloquea `ImGuizmo` (`W/E/R`) y selección por clic, activa cámara 3ª persona con colisión BVH (rotable con ratón o **stick derecho** del mando) y en **`OnFoot`** permite agarrar/soltar (**`E` / `X`**) y lanzar (**`Q` / `RB`**) objetos físicos con `VG_BODY_FLAG_PICKABLE` (con HUD en *Viewport* y guía cian 3D). |
 | **Agarrar / arrastrar en `[PLAY]`** | **Clic izquierdo** + arrastrar sobre cajas rígidas o nodos (`[P]` para anclar nodo) |
 | **Grabar clip visual de depuración** | **`F9`** (4 s), **`Shift + F9`** (10 s) en `captures/session_NNN/` |
 | **Captura instantánea PNG** | **`F10`** o botón **`Captura [F10]`** |
-| **Remapear teclas (`VG_InputMap`)** | Botón **`Controls / Keybindings`** en la barra superior (guarda en `config/input_bindings.json`, contextos `Global` / `OnFoot` / `Vehicle` / `Object`). Soporta **mando (Gamepad 0)**: 4.ª columna `Gamepad`, sticks con deadzone, gatillos analógicos en vehículo y acciones `Grab [E / X]` / `Throw [Q / RB]` en `OnFoot` |
+| **Remapear teclas (`VG_InputMap`)** | Botón **`Controls / Keybindings`** en la barra superior (guarda en `config/input_bindings.json`, contextos `Global` / `OnFoot` / `Vehicle` / `Object`). Soporta **mando (Gamepad 0)**: 4.ª columna `Gamepad`, stick izquierdo de movimiento y **stick derecho** de cámara (`getLookAxis2D`) con deadzone, gatillos analógicos en vehículo y acciones `Grab [E / X]` / `Throw [Q / RB]` en `OnFoot` |
 | **Importar assets por Drag & Drop** | Arrastrar archivos **`.glb` / `.gltf` / `.obj`** sobre la ventana de `vg_editor` (o botón **`Import Asset...`** en *Assets*) → copia/convierte en **`assets/imported/`** con ajustes de escala/orientación y refresco automático |
 
 El editor arranca en modo **`[EDIT]`** para colocar objetos y ajustar poses. Al pulsar **`Play`** se guarda un *snapshot* automático; **`Stop/Restore`** devuelve la escena exactamente a como estaba antes de simular.
@@ -89,6 +89,7 @@ En el panel izquierdo (**Hierarchy**) puedes crear y gestionar los objetos de la
 - **`+ Beam Frame`**: estructura deformable con plasticidad y rotura estilo BeamNG.
 - **`+ Skeleton`**: esqueleto Node-Beam editable en el *Viewport*.
 - **`+ Ramp`**: rampa estática para pruebas de vehículos o física.
+- **`+ Trigger` (`VG_TriggerVolume`)**: volumen trigger de colisión (`Box` orientado o `Sphere`) visible en *Viewport* y editable en *Inspector* (acciones `Impulse`, `GravityChange`, `MotionGraphTransition`, modo `one_shot` y reset automático al restaurar `[PLAY]`).
 - **Borrar elementos:**
   - Cualquier entidad rígida, soft-body o esqueleto: botón **`x`** a la derecha, **clic derecho → `Delete`**, o tecla **`Supr` (`Delete`)**.
   - Personaje con esqueleto (`[Rig]`): botón **`x`** en su fila.
@@ -211,7 +212,7 @@ motorvg/
 │   ├── debug_renderer/    # Render de depuración Raylib y grabadora de capturas
 │   ├── editor/            # vg_editor (Clysm Physics Studio + vg_panel_*.hpp)
 │   └── main.cpp           # vg_sandbox
-├── tests/                 # Suite de tests headless (56/56 ctest)
+├── tests/                 # Suite de tests headless (60/60 ctest)
 ├── exports/               # Salida de animaciones exportadas (.glb, .jton, .csv, secuencias PNG) [gitignored]
 └── captures/              # Capturas y sesiones de depuración [F9]/[F10] [gitignored]
 ```

@@ -111,5 +111,5 @@ Guía incremental para construir el motor desde cero. Cada hito debe compilar y 
 ## Hito 24: Captura Física en Vivo ([POSSESS] -> Timeline para Clysm) (Completado)
 - [x] `feat/possess-to-timeline`: acción remapeable `RecordToggle` en `VG_InputMap`, recorte `VG_AnimationClip::trim()` con renormalización temporal, grabación directa desde `[POSSESS]` con HUD REC, controles In/Out en Timeline y muestreo opcional de `VG_CameraTrack`.
 
-## Hito 25: Interacciones de Gameplay y Soporte Gamepad
-- [ ] `feat/gameplay-interactions`: agarrar/lanzar objetos físicos en `[POSSESS]`, volúmenes trigger de colisión y soporte Gamepad en `VG_InputMap`.
+## Hito 25: Interacciones de Gameplay y Soporte Gamepad (Completado)
+- [x] `feat/gameplay-interactions`: soporte Gamepad + stick derecho en `VG_InputMap` (`vg_input.hpp`), volúmenes trigger de colisión (`vg_trigger_volume.hpp`) y agarre/lanzamiento de objetos físicos en `[POSSESS]` (`vg_object_grabber.hpp`).

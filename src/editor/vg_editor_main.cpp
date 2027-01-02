@@ -8,6 +8,7 @@
 #include "vg/vg_input.hpp"
 #include "vg/vg_motion_graph.hpp"
 #include "vg/vg_obj_loader.hpp"
+#include "vg/vg_object_grabber.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_prefab.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -464,6 +465,8 @@ int main(int argc, char** argv) {
     vg::VG_Real possess_cam_dist_m = 4.5f;
     vg::VG_Real possess_cam_height_m = 0.7f;
     vg::VG_Real possess_jump_cooldown_sec = 0.0f;
+    vg::VG_ObjectGrabber possess_grabber;
+    vg::VG_Vec3 possess_hold_point{0.0f};
     vg::VG_AnimationClip anim_clip;
     bool anim_recording = false;
     bool anim_playing_back = false;
@@ -711,6 +714,7 @@ int main(int argc, char** argv) {
     };
 
     auto clearBiomechAndRigState = [&]() {
+        possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
         biomech_system.clear();
         biomech_binding.clear();
         biomech_flesh.clear();
@@ -922,6 +926,7 @@ int main(int argc, char** argv) {
     auto resetGrab = [&]() {
         grabbed_part_idx = -1;
         grabbed_rigid_idx = -1;
+        possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
     };
 
     auto restorePlaySnapshot = [&]() {
@@ -959,6 +964,7 @@ int main(int argc, char** argv) {
         }
         auto exitPossess = [&]() {
             if (!possess_active) return;
+            possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
             if (possess_context == vg::VG_InputContext::Vehicle) {
                 drive_mode = false;
             }
@@ -968,6 +974,7 @@ int main(int argc, char** argv) {
             input_map.setContext(vg::VG_InputContext::Global);
         };
         auto enterPossess = [&](vg::VG_InputContext ctx, vg::VG_Index ent_id) {
+            possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
             possess_active = true;
             possess_context = ctx;
             possess_entity_id = ent_id;
@@ -1237,6 +1244,26 @@ int main(int argc, char** argv) {
             }
 
             // Control en vivo por VG_InputMap en modo [POSSESS] (Personaje / Objeto)
+            auto getPossessGrabOriginAndFwd = [&](vg::VG_Vec3& out_origin, vg::VG_Vec3& out_fwd_xz) -> bool {
+                if (!active_ragdoll.m_active || !biomech_binding.m_active) {
+                    return false;
+                }
+                vg::VG_SignedIndex bone_idx = active_ragdoll.m_chest_bone;
+                if (bone_idx < 0 || static_cast<vg::VG_Size>(bone_idx) >= biomech_binding.m_bone_to_rigid.size()) {
+                    bone_idx = active_ragdoll.m_pelvis_bone;
+                }
+                if (bone_idx < 0 || static_cast<vg::VG_Size>(bone_idx) >= biomech_binding.m_bone_to_rigid.size()) {
+                    return false;
+                }
+                const vg::VG_Index rb_idx = biomech_binding.m_bone_to_rigid[static_cast<vg::VG_Size>(bone_idx)];
+                if (rb_idx >= rigid_bodies.size()) {
+                    return false;
+                }
+                out_origin = rigid_bodies.m_positions[rb_idx];
+                const vg::VG_Real yaw = active_ragdoll.m_current_yaw_rad;
+                out_fwd_xz = vg::VG_Vec3(std::sin(yaw), 0.0f, std::cos(yaw));
+                return true;
+            };
             bool possess_jump_requested = false;
             vg::VG_Vec3 possess_obj_push(0.0f);
             vg::VG_Vec3 possess_obj_torque_axis(0.0f);
@@ -1272,6 +1299,28 @@ int main(int argc, char** argv) {
                                 const vg::VG_Real boost = (static_cast<vg::VG_SignedIndex>(bi) == active_ragdoll.m_pelvis_bone) ? 4.4f : 3.2f;
                                 rigid_bodies.m_linear_velocities[rb_idx].y += boost;
                             }
+                        }
+                    }
+
+                    vg::VG_Vec3 grab_origin(0.0f), char_fwd_xz(0.0f, 0.0f, 1.0f);
+                    if (getPossessGrabOriginAndFwd(grab_origin, char_fwd_xz)) {
+                        const vg::VG_Vec3 blend_dir = (glm::dot(cam_fwd_xz, char_fwd_xz) > -0.2f)
+                            ? (char_fwd_xz * 0.55f + cam_fwd_xz * 0.45f)
+                            : char_fwd_xz;
+                        const vg::VG_Real blend_len = glm::length(blend_dir);
+                        const vg::VG_Vec3 throw_dir = (blend_len > 1e-4f) ? (blend_dir / blend_len) : char_fwd_xz;
+
+                        if (input_map.wasPressed(vg::VG_InputAction::Grab)) {
+                            if (possess_grabber.isHolding()) {
+                                possess_grabber.release(throw_dir, false, scene, particles, rigid_bodies);
+                            } else if (possess_grabber.tryGrabNearest(
+                                           grab_origin, char_fwd_xz, scene, particles, rigid_bodies,
+                                           biomech_binding.m_no_collide_group)) {
+                                possess_hold_point = possess_grabber.computeHoldPoint(grab_origin, char_fwd_xz);
+                            }
+                        }
+                        if (input_map.wasPressed(vg::VG_InputAction::Throw) && possess_grabber.isHolding()) {
+                            possess_grabber.release(throw_dir, true, scene, particles, rigid_bodies);
                         }
                     }
                 } else if (possess_context == vg::VG_InputContext::Object) {
@@ -1346,6 +1395,15 @@ int main(int argc, char** argv) {
                                 possess_jump_requested = false;
                             }
                         }
+                    }
+                }
+                if (possess_active && possess_context == vg::VG_InputContext::OnFoot && possess_grabber.isHolding()) {
+                    vg::VG_Vec3 grab_origin(0.0f), char_fwd_xz(0.0f, 0.0f, 1.0f);
+                    if (getPossessGrabOriginAndFwd(grab_origin, char_fwd_xz)) {
+                        possess_hold_point = possess_grabber.computeHoldPoint(grab_origin, char_fwd_xz);
+                        possess_grabber.stepHold(possess_hold_point, fixed_dt_sec, scene, particles, rigid_bodies);
+                    } else {
+                        possess_grabber.release(vg::VG_Vec3(0.0f), false, scene, particles, rigid_bodies);
                     }
                 }
                 const vg::VG_Real sub_dt = fixed_dt_sec / static_cast<vg::VG_Real>(substeps);
@@ -1821,6 +1879,15 @@ int main(int argc, char** argv) {
             DrawLine3D(gp, tp, ORANGE);
             DrawSphere(tp, solver.m_particle_radius_m * 0.7f, YELLOW);
             DrawSphereWires(gp, solver.m_particle_radius_m * 1.5f, 8, 8, ORANGE);
+        }
+        if (possess_active && possess_context == vg::VG_InputContext::OnFoot && possess_grabber.isHolding()) {
+            vg::VG_Vec3 held_pos(0.0f);
+            if (possess_grabber.getHeldWorldPosition(scene, particles, rigid_bodies, held_pos)) {
+                const Vector3 hp_rl = vg::vg_toRaylib(possess_hold_point);
+                const Vector3 obj_rl = vg::vg_toRaylib(held_pos);
+                DrawLine3D(hp_rl, obj_rl, Color{70, 235, 255, 210});
+                DrawSphereWires(hp_rl, 0.09f, 8, 8, Color{60, 220, 255, 230});
+            }
         }
         for (const PinnedNode& pn : pinned_nodes) {
             if (pn.m_idx < particles.size()) {
@@ -2433,6 +2500,25 @@ int main(int argc, char** argv) {
                 rec_dl->AddText(ImVec2(p0.x + 28.0f, p0.y + 5.0f), IM_COL32(255, 90, 90, 255), rec_buf);
             }
 
+            if (possess_active && possess_context == vg::VG_InputContext::OnFoot) {
+                ImDrawList* hud_dl = ImGui::GetWindowDrawList();
+                char grab_buf[160];
+                if (possess_grabber.isHolding()) {
+                    const vg::VG_Entity* held_ent = scene.findEntity(possess_grabber.m_held_entity_id);
+                    const char* held_name = (held_ent && !held_ent->m_name.empty()) ? held_ent->m_name.c_str() : "Object";
+                    std::snprintf(grab_buf, sizeof(grab_buf), "Holding: %s | [E/X] Drop  [Q/RB] Throw", held_name);
+                } else {
+                    std::snprintf(grab_buf, sizeof(grab_buf), "[E/X] Grab");
+                }
+                const ImVec2 txt_sz = ImGui::CalcTextSize(grab_buf);
+                const ImVec2 p0(vp_screen_pos.x + 10.0f, vp_screen_pos.y + vp_screen_size.y - txt_sz.y - 20.0f);
+                const ImVec2 p1(p0.x + txt_sz.x + 18.0f, p0.y + txt_sz.y + 10.0f);
+                hud_dl->AddRectFilled(p0, p1, IM_COL32(10, 16, 22, 165), 4.0f);
+                hud_dl->AddText(ImVec2(p0.x + 9.0f, p0.y + 5.0f),
+                    possess_grabber.isHolding() ? IM_COL32(90, 235, 255, 255) : IM_COL32(220, 230, 240, 235),
+                    grab_buf);
+            }
+
             // Gizmo 3D (ImGuizmo) sobre la entidad seleccionada (desactivado en [POSSESS])
             bool gizmo_blocking = false;
             if (vg::VG_Entity* sel = possess_active ? nullptr : scene.findEntity(scene.m_selected_id)) {
@@ -2938,6 +3024,14 @@ int main(int argc, char** argv) {
                         if (IsKeyDown(KEY_S)) { camera.target.x -= forward_xz.x * pan_speed; camera.target.z -= forward_xz.z * pan_speed; }
                         if (IsKeyDown(KEY_D)) { camera.target.x += right_xz.x * pan_speed; camera.target.z += right_xz.z * pan_speed; }
                         if (IsKeyDown(KEY_A)) { camera.target.x -= right_xz.x * pan_speed; camera.target.z -= right_xz.z * pan_speed; }
+                    }
+                }
+                if (possess_active && !io.WantTextInput) {
+                    const vg::VG_Vec2 look2d = input_map.getLookAxis2D();
+                    if (std::abs(look2d.x) > 1e-4f || std::abs(look2d.y) > 1e-4f) {
+                        constexpr vg::VG_Real look_speed_rad_s = 2.4f;
+                        cam_yaw_rad -= look2d.x * look_speed_rad_s * frame_dt_sec;
+                        cam_pitch_rad = std::clamp(cam_pitch_rad - look2d.y * look_speed_rad_s * frame_dt_sec, -1.2f, 1.45f);
                     }
                 }
             }

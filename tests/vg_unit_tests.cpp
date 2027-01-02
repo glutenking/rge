@@ -11,6 +11,7 @@
 #include "vg/vg_job_system.hpp"
 #include "vg/vg_motion_graph.hpp"
 #include "vg/vg_obj_loader.hpp"
+#include "vg/vg_object_grabber.hpp"
 #include "vg/vg_particle_system.hpp"
 #include "vg/vg_prefab.hpp"
 #include "vg/vg_rigid_body.hpp"
@@ -4096,6 +4097,119 @@ static void testTriggerVolumeEventsAndActions() {
     );
 }
 
+void testObjectGrabberPickHoldAndThrow() {
+    vg::VG_Scene scene;
+    vg::VG_ParticleSystem particles;
+    vg::VG_XpbdSolver solver;
+    vg::VG_RigidBodySystem bodies;
+    bodies.reserve(16);
+
+    const vg::VG_SignedIndex holder_group = 7;
+    const vg::VG_Vec3 origin{0.0f, 1.0f, 0.0f};
+    const vg::VG_Vec3 forward{0.0f, 0.0f, 1.0f};
+
+    // 1. Non-grabbable candidates: out-of-range, static, non-pickable, and holder's own bone group
+    scene.addRigidBox(bodies, "FarBox", {0.0f, 1.0f, 5.0f}, {0.25f, 0.25f, 0.25f}, vg::vg_materialWood());
+    scene.addRigidBox(bodies, "StaticBox", {0.0f, 1.0f, 0.8f}, {0.25f, 0.25f, 0.25f}, vg::vg_materialStatic());
+    const vg::VG_Index non_pick_id =
+        scene.addRigidBox(bodies, "NonPickable", {0.0f, 1.0f, 0.9f}, {0.25f, 0.25f, 0.25f}, vg::vg_materialWood());
+    scene.findEntity(non_pick_id)->m_descriptor.setFlag(vg::VG_BODY_FLAG_PICKABLE, false);
+    const vg::VG_Index own_bone_id =
+        scene.addRigidBox(bodies, "OwnBone", {0.0f, 1.0f, 0.5f}, {0.15f, 0.15f, 0.15f}, vg::vg_materialWood());
+    bodies.m_no_collide_group[static_cast<vg::VG_Size>(scene.findEntity(own_bone_id)->m_rigid_index)] = holder_group;
+
+    vg::VG_ObjectGrabber grabber;
+    const bool reject_all_ok =
+        !grabber.tryGrabNearest(origin, forward, scene, particles, bodies, holder_group) &&
+        !grabber.isHolding();
+
+    // 2. Pickable dynamic rigid within range
+    const vg::VG_Index crate_id =
+        scene.addRigidBox(bodies, "PickableCrate", {0.2f, 0.6f, 1.6f}, {0.25f, 0.25f, 0.25f}, vg::vg_materialWood());
+    const vg::VG_Size crate_rb = static_cast<vg::VG_Size>(scene.findEntity(crate_id)->m_rigid_index);
+    bodies.m_no_collide_group[crate_rb] = 2;
+    bodies.m_angular_velocities[crate_rb] = {4.0f, -3.0f, 2.0f};
+
+    const bool rigid_grabbed = grabber.tryGrabNearest(origin, forward, scene, particles, bodies, holder_group);
+    const bool rigid_group_swapped =
+        rigid_grabbed &&
+        grabber.isHolding() &&
+        !grabber.m_is_soft &&
+        grabber.m_held_entity_id == crate_id &&
+        bodies.m_no_collide_group[crate_rb] == holder_group;
+
+    const vg::VG_Vec3 hold_pt = grabber.computeHoldPoint(origin, forward);
+    const vg::VG_Real initial_dist = glm::length(hold_pt - bodies.m_positions[crate_rb]);
+    const vg::VG_Real dt = vg::VG_DEFAULT_FIXED_DT_SEC;
+    bool rigid_finite = true;
+    for (int f = 0; f < 30; ++f) {
+        grabber.stepHold(hold_pt, dt, scene, particles, bodies);
+        vg::vg_stepRigidBodies(bodies, {0.0f, -9.81f, 0.0f}, 0.0f, dt, 4);
+        const vg::VG_Vec3 p = bodies.m_positions[crate_rb];
+        const vg::VG_Vec3 v = bodies.m_linear_velocities[crate_rb];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+            !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+            rigid_finite = false;
+        }
+    }
+    const vg::VG_Real final_dist = glm::length(hold_pt - bodies.m_positions[crate_rb]);
+    const bool rigid_hold_ok = rigid_finite && (final_dist < initial_dist) && (final_dist < 0.25f);
+
+    const vg::VG_Vec3 pre_throw_vel = bodies.m_linear_velocities[crate_rb];
+    const bool rigid_released = grabber.release(forward, true, scene, particles, bodies);
+    const vg::VG_Vec3 post_throw_vel = bodies.m_linear_velocities[crate_rb];
+    const bool rigid_throw_ok =
+        rigid_released &&
+        !grabber.isHolding() &&
+        bodies.m_no_collide_group[crate_rb] == 2 &&
+        (post_throw_vel.z > pre_throw_vel.z + 5.0f) &&
+        (post_throw_vel.y > pre_throw_vel.y + 1.0f);
+
+    // 3. Pickable soft-body
+    scene.clear(particles, solver, bodies);
+    const vg::VG_Index soft_id =
+        scene.addSoftCube(particles, solver, "PickableSoft", {0.0f, 0.6f, 1.7f}, 0.4f, vg::vg_materialRubber());
+    const vg::VG_Entity* soft_ent = scene.findEntity(soft_id);
+
+    const bool soft_grabbed =
+        grabber.tryGrabNearest(origin, forward, scene, particles, bodies, holder_group) &&
+        grabber.isHolding() &&
+        grabber.m_is_soft &&
+        grabber.m_held_entity_id == soft_id;
+
+    auto softCentroid = [&]() -> vg::VG_Vec3 {
+        vg::VG_Vec3 c(0.0f);
+        for (vg::VG_Index i = 0; i < soft_ent->m_particle_count; ++i) {
+            c += particles.m_positions[soft_ent->m_particle_begin + i];
+        }
+        return c / static_cast<vg::VG_Real>(soft_ent->m_particle_count);
+    };
+
+    const vg::VG_Real soft_dist0 = glm::length(hold_pt - softCentroid());
+    for (int f = 0; f < 30; ++f) {
+        grabber.stepHold(hold_pt, dt, scene, particles, bodies);
+        solver.step(particles, dt, 4);
+    }
+    const vg::VG_Real soft_dist1 = glm::length(hold_pt - softCentroid());
+    const bool soft_hold_ok = std::isfinite(soft_dist1) && (soft_dist1 < soft_dist0) && (soft_dist1 < 0.35f);
+
+    const vg::VG_Vec3 soft_v_before = particles.m_velocities[soft_ent->m_particle_begin];
+    const bool soft_released = grabber.release(forward, true, scene, particles, bodies);
+    const vg::VG_Vec3 soft_v_after = particles.m_velocities[soft_ent->m_particle_begin];
+    const bool soft_throw_ok =
+        soft_released &&
+        !grabber.isHolding() &&
+        (soft_v_after.z > soft_v_before.z + 5.0f) &&
+        (soft_v_after.y > soft_v_before.y + 1.0f);
+
+    check(
+        reject_all_ok && rigid_group_swapped && rigid_hold_ok && rigid_throw_ok &&
+        soft_grabbed && soft_hold_ok && soft_throw_ok,
+        "object_grabber_pick_hold_and_throw",
+        "(rigid/soft pick, no_collide_group swap/restore, rejection filter, stepHold, or throw failed)"
+    );
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--export-square-demo") {
         return runExportSquarePatrolDemo();
@@ -4160,9 +4274,10 @@ int main(int argc, char** argv) {
     testAnimationClipTrim();
     testInputSetBindingOverloads();
     testTriggerVolumeEventsAndActions();
+    testObjectGrabberPickHoldAndThrow();
 
     if (g_failures == 0) {
-        std::printf("[motorvg] TODOS LOS TESTS PASARON (58/58)\n");
+        std::printf("[motorvg] TODOS LOS TESTS PASARON (60/60)\n");
         return 0;
     }
     std::printf("[motorvg] FALLARON %d TESTS\n", g_failures);
